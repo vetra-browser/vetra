@@ -6,7 +6,7 @@ license.workspace = true
 build = "build.rs"
 
 [dependencies]
-cef = { workspace = true, default-features = false, features = ["resources"] }
+cef = { workspace = true, features = ["resources"] }
 raw-window-handle.workspace = true
 tracing.workspace = true
 vetra-core = { path = "../vetra-core" }

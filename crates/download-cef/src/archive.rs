@@ -110,7 +110,7 @@ where
         .ok_or(Error::InvalidArchiveFile(extracted_dir))?;
     let extracted_dir = location.as_ref().join(extracted_dir);
 
-    let os_and_arch = OsAndArch::try_from(target)?;
+    let os_and_arch: OsAndArch = target.parse()?;
     let OsAndArch { os, arch } = os_and_arch;
     let cef_dir = location.as_ref().join(os_and_arch.to_string());
 
@@ -257,10 +257,10 @@ impl Display for OsAndArch {
     }
 }
 
-impl TryFrom<&str> for OsAndArch {
-    type Error = Error;
+impl core::str::FromStr for OsAndArch {
+    type Err = Error;
 
-    fn try_from(target: &str) -> Result<Self> {
+    fn from_str(target: &str) -> Result<Self> {
         match target {
             "aarch64-apple-darwin" => Ok(OsAndArch {
                 os: "macos",
@@ -296,6 +296,14 @@ impl TryFrom<&str> for OsAndArch {
             }),
             v => Err(Error::UnsupportedTarget(v.to_string())),
         }
+    }
+}
+
+impl TryFrom<&str> for OsAndArch {
+    type Error = Error;
+
+    fn try_from(target: &str) -> Result<Self> {
+        target.parse()
     }
 }
 

@@ -335,7 +335,7 @@ fn evict_stale_stock_cef_in_build_env(cef_version: &str) {
     let Ok(target) = env::var("TARGET") else {
         return;
     };
-    let Ok(os_arch) = OsAndArch::try_from(target.as_str()) else {
+    let Ok(os_arch) = target.parse::<OsAndArch>() else {
         return;
     };
     let dir_name = os_arch.to_string();
