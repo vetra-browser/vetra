@@ -110,9 +110,10 @@ pub use tabs::{
 };
 pub use text_input::TextInputState;
 pub use url::{
-    InternalPage, SearchEngine, SettingsSection, encode_search_query, format_url_for_display,
-    normalize_favicon_url_key, normalize_url, normalize_url_with_search_engine,
-    sanitize_address_bar_paste, strip_view_source_prefix, url_origin_key,
+    InternalPage, SearchEngine, SettingsSection, encode_search_query, file_path_to_url,
+    format_url_for_display, normalize_favicon_url_key, normalize_url,
+    normalize_url_with_search_engine, sanitize_address_bar_paste, strip_view_source_prefix,
+    url_origin_key,
 };
 pub use zoom::{
     DEFAULT_PAGE_ZOOM_PERCENT, MAX_PAGE_ZOOM_PERCENT, MIN_PAGE_ZOOM_PERCENT, PAGE_ZOOM_PRESETS,

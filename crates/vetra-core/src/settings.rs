@@ -1857,6 +1857,7 @@ mod tests {
                 ShortcutAction::GoForward,
                 ShortcutAction::FocusAddressBar,
                 ShortcutAction::DeleteAddressSuggestion,
+                ShortcutAction::OpenFile,
                 ShortcutAction::OpenHistory,
                 ShortcutAction::OpenDownloads,
                 ShortcutAction::OpenSettings,

@@ -627,9 +627,111 @@ fn is_safe_unicode_host(unicode_host: &str) -> bool {
     true
 }
 
-/// Formats an HTTP(S) URL for safe display in the address bar, forcing suspicious
-/// mixed-script or confusable IDN hostnames (such as Cyrillic homographs under `.com`)
-/// to Punycode (`xn--...`) while preserving legitimate single-script domains (e.g. `.рф`).
+fn decode_hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_percent_byte(bytes: &[u8], index: usize) -> Option<u8> {
+    if index + 2 >= bytes.len() || bytes[index] != b'%' {
+        return None;
+    }
+    let hi = decode_hex_nibble(bytes[index + 1])?;
+    let lo = decode_hex_nibble(bytes[index + 2])?;
+    Some((hi << 4) | lo)
+}
+
+fn is_safe_display_unicode_char(ch: char) -> bool {
+    if ch.is_control() || ch.is_whitespace() {
+        return false;
+    }
+    !matches!(
+        ch,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{17B4}'..='\u{17B5}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{3164}'
+            | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{FFF9}'..='\u{FFFC}'
+    )
+}
+
+fn decode_percent_utf8_char(bytes: &[u8], index: usize, first: u8) -> Option<(char, usize)> {
+    let seq_len = match first {
+        0xC2..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        0xF0..=0xF4 => 4,
+        _ => return None,
+    };
+    let mut buf = [0u8; 4];
+    buf[0] = first;
+    for (offset, slot) in buf[..seq_len].iter_mut().enumerate().skip(1) {
+        *slot = decode_percent_byte(bytes, index + offset * 3)?;
+    }
+    let decoded = std::str::from_utf8(&buf[..seq_len]).ok()?;
+    let ch = decoded.chars().next()?;
+    if ch.len_utf8() != seq_len || !is_safe_display_unicode_char(ch) {
+        return None;
+    }
+    Some((ch, seq_len * 3))
+}
+
+fn decode_percent_for_display(input: &str, decode_spaces: bool) -> String {
+    if !input.contains('%') {
+        return input.to_string();
+    }
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'%' {
+            if let Some(ch) = input[i..].chars().next() {
+                out.push(ch);
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
+            continue;
+        }
+        let Some(first) = decode_percent_byte(bytes, i) else {
+            out.push('%');
+            i += 1;
+            continue;
+        };
+        if first == b' ' && decode_spaces && i + 3 < bytes.len() {
+            out.push(' ');
+            i += 3;
+            continue;
+        }
+        if first >= 0x80
+            && let Some((ch, consumed)) = decode_percent_utf8_char(bytes, i, first)
+        {
+            out.push(ch);
+            i += consumed;
+            continue;
+        }
+        out.push_str(&input[i..i + 3]);
+        i += 3;
+    }
+    out
+}
+
+/// Formats a URL for safe, readable display in the address bar:
+/// - Forces suspicious mixed-script or confusable IDN hostnames (such as Cyrillic homographs
+///   under `.com`) to Punycode (`xn--...`) while preserving legitimate single-script domains.
+/// - Decodes readable non-ASCII UTF-8 percent-escapes in `http(s)://` and `file://` paths
+///   (and `%20` spaces in `file://` paths) while keeping reserved/control/bidi escapes intact.
 #[must_use]
 pub fn format_url_for_display(url: &str) -> String {
     let trimmed = url.trim();
@@ -643,6 +745,10 @@ pub fn format_url_for_display(url: &str) -> String {
     let Some((scheme, rest)) = trimmed.split_once("://") else {
         return trimmed.to_string();
     };
+    if scheme.eq_ignore_ascii_case("file") {
+        let display_rest = decode_percent_for_display(rest, true);
+        return format!("{scheme}://{display_rest}");
+    }
     if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
         return trimmed.to_string();
     }
@@ -652,13 +758,14 @@ pub fn format_url_for_display(url: &str) -> String {
     if authority.is_empty() {
         return trimmed.to_string();
     }
+    let display_suffix = decode_percent_for_display(suffix, false);
 
     let (userinfo_prefix, host_port) = match authority.rsplit_once('@') {
         Some((user, hp)) => (&authority[..=user.len()], hp),
         None => ("", authority),
     };
     if host_port.starts_with('[') {
-        return trimmed.to_string();
+        return format!("{scheme}://{authority}{display_suffix}");
     }
     let (host, port_suffix) = match host_port.rsplit_once(':') {
         Some((h, p)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => {
@@ -668,12 +775,12 @@ pub fn format_url_for_display(url: &str) -> String {
     };
 
     if host.is_ascii() && !host.to_ascii_lowercase().contains("xn--") {
-        return trimmed.to_string();
+        return format!("{scheme}://{userinfo_prefix}{host}{port_suffix}{display_suffix}");
     }
 
     let ascii_host = match idna::domain_to_ascii_cow(host.as_bytes(), idna::AsciiDenyList::URL) {
         Ok(h) => h.into_owned(),
-        Err(_) => return trimmed.to_string(),
+        Err(_) => return format!("{scheme}://{authority}{display_suffix}"),
     };
     let (unicode_host, unicode_res) = idna::domain_to_unicode(&ascii_host);
     let display_host = if unicode_res.is_ok() && is_safe_unicode_host(&unicode_host) {
@@ -682,7 +789,7 @@ pub fn format_url_for_display(url: &str) -> String {
         ascii_host
     };
 
-    format!("{scheme}://{userinfo_prefix}{display_host}{port_suffix}{suffix}")
+    format!("{scheme}://{userinfo_prefix}{display_host}{port_suffix}{display_suffix}")
 }
 
 #[must_use]
@@ -698,6 +805,120 @@ pub fn is_recordable_history_url(url: &str) -> bool {
     !lower.starts_with("vetra://")
         && !lower.starts_with("javascript:")
         && !lower.starts_with("view-source:")
+}
+
+fn push_percent_encoded_path_segment(out: &mut String, segment: &str) {
+    for &byte in segment.as_bytes() {
+        match byte {
+            b'A'..=b'Z'
+            | b'a'..=b'z'
+            | b'0'..=b'9'
+            | b'-'
+            | b'_'
+            | b'.'
+            | b'~'
+            | b'!'
+            | b'$'
+            | b'&'
+            | b'\''
+            | b'('
+            | b')'
+            | b'*'
+            | b'+'
+            | b','
+            | b';'
+            | b'='
+            | b'@' => out.push(byte as char),
+            other => {
+                use std::fmt::Write;
+                let _ = write!(out, "%{other:02X}");
+            }
+        }
+    }
+}
+
+/// Converts an absolute local filesystem path (Windows drive, extended-length `\\?\`,
+/// UNC `\\server\share\...`, or POSIX `/...`) into a properly percent-encoded `file://` URL.
+/// Returns `None` for empty or relative paths.
+#[must_use]
+pub fn file_path_to_url(path: &std::path::Path) -> Option<String> {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    // Handle Windows extended-length UNC (`\\?\UNC\server\share\...`) and regular UNC (`\\server\share\...`).
+    if let Some(unc_rest) = trimmed
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| trimmed.strip_prefix(r"\\?\unc\"))
+        .or_else(|| trimmed.strip_prefix("//?/UNC/"))
+        .or_else(|| trimmed.strip_prefix("//?/unc/"))
+        .or_else(|| trimmed.strip_prefix(r"\\").filter(|r| !r.starts_with('?')))
+        .or_else(|| trimmed.strip_prefix("//").filter(|r| !r.starts_with('/')))
+    {
+        let mut parts = unc_rest.split(['\\', '/']).filter(|s| !s.is_empty());
+        let host = parts.next()?;
+        let mut out = String::with_capacity(trimmed.len() + 16);
+        out.push_str("file://");
+        out.push_str(host);
+        let mut has_segment = false;
+        for seg in parts {
+            out.push('/');
+            push_percent_encoded_path_segment(&mut out, seg);
+            has_segment = true;
+        }
+        if !has_segment {
+            out.push('/');
+        }
+        return Some(out);
+    }
+
+    // Strip Windows extended-length drive prefix (`\\?\C:\...`).
+    let normalized = trimmed
+        .strip_prefix(r"\\?\")
+        .or_else(|| trimmed.strip_prefix("//?/"))
+        .unwrap_or(trimmed);
+
+    let bytes = normalized.as_bytes();
+    if bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes.len() == 2 || bytes[2] == b'\\' || bytes[2] == b'/')
+    {
+        let drive = bytes[0] as char;
+        let rest = &normalized[2..];
+        let mut out = String::with_capacity(normalized.len() + 16);
+        out.push_str("file:///");
+        out.push(drive);
+        out.push(':');
+        let mut has_segment = false;
+        for seg in rest.split(['\\', '/']).filter(|s| !s.is_empty()) {
+            out.push('/');
+            push_percent_encoded_path_segment(&mut out, seg);
+            has_segment = true;
+        }
+        if !has_segment {
+            out.push('/');
+        }
+        return Some(out);
+    }
+
+    if let Some(posix_rest) = normalized.strip_prefix('/') {
+        let mut out = String::with_capacity(normalized.len() + 16);
+        out.push_str("file:///");
+        let mut first = true;
+        for seg in posix_rest.split('/').filter(|s| !s.is_empty()) {
+            if !first {
+                out.push('/');
+            }
+            first = false;
+            push_percent_encoded_path_segment(&mut out, seg);
+        }
+        return Some(out);
+    }
+
+    None
 }
 
 #[cfg(test)]
@@ -814,6 +1035,85 @@ mod tests {
             format_url_for_display("https://example.com:8443/path?a=1#frag"),
             "https://example.com:8443/path?a=1#frag"
         );
+    }
+
+    #[test]
+    fn decodes_readable_percent_escapes_for_file_and_http_display_urls() {
+        assert_eq!(
+            format_url_for_display(
+                "file:///D:/Downloads/js%20download%20demo%20-%20Google%20mekl%C4%93%C5%A1ana.mhtml"
+            ),
+            "file:///D:/Downloads/js download demo - Google mekl\u{0113}\u{0161}ana.mhtml"
+        );
+        assert_eq!(
+            format_url_for_display("file:///C:/Users/alexw/Desktop/photo%20100%25%20%232.png"),
+            "file:///C:/Users/alexw/Desktop/photo 100%25 %232.png"
+        );
+        assert_eq!(
+            format_url_for_display(
+                "file:///D:/Projects/%D1%81%D1%82%D1%80%D0%B0%D0%BD%D0%B8%D1%86%D0%B0%3F.mhtml"
+            ),
+            "file:///D:/Projects/\u{0441}\u{0442}\u{0440}\u{0430}\u{043d}\u{0438}\u{0446}\u{0430}%3F.mhtml"
+        );
+        // Trailing %20 stays encoded so trimming on address-bar submit does not drop it.
+        assert_eq!(
+            format_url_for_display("file:///D:/Downloads/trailing%20"),
+            "file:///D:/Downloads/trailing%20"
+        );
+        assert_eq!(
+            format_url_for_display(
+                "view-source:file:///D:/Downloads/my%20file%20%D1%82%D0%B5%D1%81%D1%82.html"
+            ),
+            "view-source:file:///D:/Downloads/my file \u{0442}\u{0435}\u{0441}\u{0442}.html"
+        );
+        // HTTP(S) decodes non-ASCII UTF-8 paths while keeping %20 encoded.
+        assert_eq!(
+            format_url_for_display(
+                "https://ru.wikipedia.org/wiki/%D0%9F%D1%80%D0%B8%D0%B2%D0%B5%D1%82_%D0%BC%D0%B8%D1%80"
+            ),
+            "https://ru.wikipedia.org/wiki/\u{041f}\u{0440}\u{0438}\u{0432}\u{0435}\u{0442}_\u{043c}\u{0438}\u{0440}"
+        );
+        assert_eq!(
+            format_url_for_display("https://example.com/a%20b/%D1%82%D0%B5%D1%81%D1%82"),
+            "https://example.com/a%20b/\u{0442}\u{0435}\u{0441}\u{0442}"
+        );
+        // Bidi override (U+202E) and invalid UTF-8 bytes stay percent-encoded.
+        assert_eq!(
+            format_url_for_display("file:///D:/Downloads/test%E2%80%AEfdp.exe"),
+            "file:///D:/Downloads/test%E2%80%AEfdp.exe"
+        );
+        assert_eq!(
+            format_url_for_display("https://example.com/bad%FFpath"),
+            "https://example.com/bad%FFpath"
+        );
+    }
+
+    #[test]
+    fn converts_local_paths_to_percent_encoded_file_urls() {
+        use std::path::Path;
+
+        assert_eq!(
+            file_path_to_url(Path::new(r"C:\Users\alexw\Desktop\photo 100% #2.png")).as_deref(),
+            Some("file:///C:/Users/alexw/Desktop/photo%20100%25%20%232.png")
+        );
+        assert_eq!(
+            file_path_to_url(Path::new(r"\\?\D:\Projects\страница?.mhtml")).as_deref(),
+            Some("file:///D:/Projects/%D1%81%D1%82%D1%80%D0%B0%D0%BD%D0%B8%D1%86%D0%B0%3F.mhtml")
+        );
+        assert_eq!(
+            file_path_to_url(Path::new(r"\\fileserver\share\app.js")).as_deref(),
+            Some("file://fileserver/share/app.js")
+        );
+        assert_eq!(
+            file_path_to_url(Path::new(r"\\?\UNC\fileserver\share\my doc.html")).as_deref(),
+            Some("file://fileserver/share/my%20doc.html")
+        );
+        assert_eq!(
+            file_path_to_url(Path::new("/home/user/test file.js")).as_deref(),
+            Some("file:///home/user/test%20file.js")
+        );
+        assert_eq!(file_path_to_url(Path::new("relative/file.txt")), None);
+        assert_eq!(file_path_to_url(Path::new("")), None);
     }
 
     #[test]

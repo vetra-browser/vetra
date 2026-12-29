@@ -285,6 +285,7 @@ pub enum ShortcutAction {
     ZoomOut,
     ResetZoom,
     ToggleFullscreen,
+    OpenFile,
     OpenHistory,
     OpenDownloads,
     OpenSettings,
@@ -351,6 +352,7 @@ impl ShortcutAction {
         Self::GoForward,
         Self::FocusAddressBar,
         Self::DeleteAddressSuggestion,
+        Self::OpenFile,
         Self::OpenHistory,
         Self::OpenDownloads,
         Self::OpenSettings,
@@ -394,6 +396,7 @@ impl ShortcutAction {
             | Self::GoForward
             | Self::FocusAddressBar
             | Self::DeleteAddressSuggestion
+            | Self::OpenFile
             | Self::OpenHistory
             | Self::OpenDownloads
             | Self::OpenSettings => ShortcutGroup::Navigation,
@@ -441,6 +444,7 @@ impl ShortcutAction {
             Self::ZoomOut => "zoom_out",
             Self::ResetZoom => "reset_zoom",
             Self::ToggleFullscreen => "toggle_fullscreen",
+            Self::OpenFile => "open_file",
             Self::OpenHistory => "open_history",
             Self::OpenDownloads => "open_downloads",
             Self::OpenSettings => "open_settings",
@@ -498,6 +502,7 @@ impl ShortcutAction {
             Self::ZoomOut => &["ctrl+-"],
             Self::ResetZoom => &["ctrl+0"],
             Self::ToggleFullscreen => &["f11"],
+            Self::OpenFile => &["ctrl+o"],
             Self::OpenHistory => &["ctrl+h"],
             Self::OpenDownloads => &["ctrl+j"],
             Self::OpenSettings => &["ctrl+,"],
@@ -562,6 +567,7 @@ impl ShortcutAction {
             Self::ZoomOut => s.shortcut_zoom_out,
             Self::ResetZoom => s.shortcut_reset_zoom,
             Self::ToggleFullscreen => s.shortcut_toggle_fullscreen,
+            Self::OpenFile => s.shortcut_open_file,
             Self::OpenHistory => s.shortcut_open_history,
             Self::OpenDownloads => s.shortcut_open_downloads,
             Self::OpenSettings => s.shortcut_open_settings,
