@@ -139,13 +139,30 @@ fn raw_handle_hwnd(handle: Option<raw_window_handle::RawWindowHandle>) -> Option
 }
 
 #[cfg(target_os = "windows")]
+fn lock_shared_bounded(
+    shared: &Mutex<SharedState>,
+) -> Option<std::sync::MutexGuard<'_, SharedState>> {
+    if let Ok(guard) = shared.try_lock() {
+        return Some(guard);
+    }
+    let deadline = Instant::now() + std::time::Duration::from_millis(5);
+    while Instant::now() < deadline {
+        std::thread::yield_now();
+        if let Ok(guard) = shared.try_lock() {
+            return Some(guard);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
 fn resolve_claiming_gpui_host_for_child(child_hwnd: HWND) -> Option<HWND> {
     if child_hwnd.is_null() {
         return None;
     }
     let shared =
         CONTEXT_MENU_SHARED_STATE.with(|slot| slot.borrow().as_ref().and_then(Weak::upgrade))?;
-    let state = shared.try_lock().ok()?;
+    let state = lock_shared_bounded(&shared)?;
     for host in state.hosts.values() {
         if host_should_hold_win32_focus(host.active_tab, host.chrome_claims_focus)
             && let Some(host_hwnd) = raw_handle_hwnd(host.handle)
@@ -355,7 +372,7 @@ fn handle_child_pointer_down(msg: &MSG) {
         return;
     };
     let mut notify_focus = false;
-    let stale_menus = shared.try_lock().ok().map(|mut state| {
+    let stale_menus = lock_shared_bounded(&shared).map(|mut state| {
         let menus = if msg.message == WM_RBUTTONDOWN {
             state
                 .active_context_menus
@@ -410,10 +427,7 @@ fn handle_ctrl_mouse_wheel(msg: &MSG) {
     let ui_sched = CONTEXT_MENU_SHARED_STATE
         .with(|slot| slot.borrow().as_ref().and_then(Weak::upgrade))
         .and_then(|shared| {
-            shared
-                .try_lock()
-                .ok()
-                .and_then(|state| state.ui_work_scheduler())
+            lock_shared_bounded(&shared).and_then(|state| state.ui_work_scheduler())
         });
     trigger_ui_work(ui_sched);
 }

@@ -432,52 +432,57 @@ wrap_dev_tools_message_observer! {
             if message_id != self.expected_msg_id {
                 return;
             }
-            let registration = if let Some(shared) = self.shared.upgrade() {
-                let mut state = shared.lock().expect("cef state lock");
-                if state.shutting_down {
-                    state.pending_devtools_registrations.remove(&(self.tab_id, message_id));
+            let tab_id = self.tab_id;
+            let target_path = self.target_path.clone();
+            // Keep `CefRegistration` alive until `on_dev_tools_method_result` returns: CEF holds
+            // the observer's sole reference inside `Registration` while iterating raw observer
+            // pointers, so dropping `Registration` mid-callback frees `self` immediately.
+            let (_keep_registration_alive, shutting_down) =
+                if let Some(shared) = self.shared.upgrade() {
+                    let mut state = shared.lock().expect("cef state lock");
+                    let reg = state
+                        .pending_devtools_registrations
+                        .remove(&(tab_id, message_id));
+                    (reg, state.shutting_down)
+                } else {
                     return;
-                }
-                state
-                    .pending_devtools_registrations
-                    .remove(&(self.tab_id, message_id))
-            } else {
+                };
+            if shutting_down {
                 return;
-            };
-            drop(registration);
+            }
 
             if success == 0 {
                 let msg = result
                     .and_then(|b| std::str::from_utf8(b).ok())
                     .unwrap_or("<empty>");
                 warn!(
-                    tab_id = ?self.tab_id,
-                    path = %self.target_path.display(),
+                    ?tab_id,
+                    path = %target_path.display(),
                     error = %msg,
                     "CEF Page.captureSnapshot MHTML method failed"
                 );
                 return;
             }
             let Some(raw_bytes) = result else {
-                warn!(tab_id = ?self.tab_id, "CEF Page.captureSnapshot returned empty result");
+                warn!(?tab_id, "CEF Page.captureSnapshot returned empty result");
                 return;
             };
             let Some(mhtml) = extract_cdp_snapshot_data(raw_bytes) else {
                 warn!(
-                    tab_id = ?self.tab_id,
+                    ?tab_id,
                     raw_len = raw_bytes.len(),
                     "Failed to decode Page.captureSnapshot MHTML JSON"
                 );
                 return;
             };
-            if let Some(parent) = self.target_path.parent() {
+            if let Some(parent) = target_path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            match std::fs::write(&self.target_path, mhtml.as_bytes()) {
+            match std::fs::write(&target_path, mhtml.as_bytes()) {
                 Ok(()) => {
                     debug!(
-                        tab_id = ?self.tab_id,
-                        path = %self.target_path.display(),
+                        ?tab_id,
+                        path = %target_path.display(),
                         bytes = mhtml.len(),
                         "Saved page snapshot as MHTML"
                     );
@@ -485,8 +490,8 @@ wrap_dev_tools_message_observer! {
                 Err(err) => {
                     warn!(
                         %err,
-                        tab_id = ?self.tab_id,
-                        path = %self.target_path.display(),
+                        ?tab_id,
+                        path = %target_path.display(),
                         "Failed to write MHTML snapshot file"
                     );
                 }
