@@ -68,6 +68,9 @@
           return Boolean(t && t.enabled !== false && t.readyState !== 'ended');
         });
       }
+      if (typeof el.webkitAudioDecodedByteCount === 'number' && el.webkitAudioDecodedByteCount === 0) {
+        return false;
+      }
       return true;
     } catch (_) {
       return false;
