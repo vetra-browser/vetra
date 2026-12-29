@@ -63,10 +63,15 @@ To keep root `AGENTS.md` fast and well below agent rule-size limits (`24 KB`), d
    - **Meaningful function decomposition (`too_many_lines`)**: decompose long functions by responsibility into domain-named helpers or sub-components—never slice them mechanically into numbered fragments (`render_part_1`/`render_part_2`). When multiple extracted helpers repeatedly pass the same bundle of arguments, extract a focused context or view struct with methods instead of threading long parameter lists.
    - **Isolate OS/Win32 FFI**: keep Win32/OS FFI code strictly inside `crates/vetra-ui/src/platform/` (plus `fullscreen_anim/`) and `crates/vetra-engine-cef/src/win32/` instead of scattering `#[cfg(target_os = "windows")]` calls into UI/render logic.
    - **Reuse shared plumbing (DRY)**: reuse `TextInputController` (`vetra-ui/src/text_input.rs`), `widgets/`, and `dialogs/` for UI controls, and reuse the RAII helpers in `crates/vetra-app/tests/smoke/common.rs` (`SmokeWorkDir`, `VetraSession`, `LocalHttpServer`) instead of copy-pasting process/HTTP scaffolding in tests.
-   - **Workspace dependencies & doc paths**: declare crate dependencies in root `[workspace.dependencies]` (`Cargo.toml`), and whenever adding, renaming, or splitting modules, update the corresponding paths in `AGENTS.md` and `docs/agents/` in the same change.
+   - **Workspace dependencies & doc paths**: declare crate dependencies in root `[workspace.dependencies]` (`Cargo.toml`); whenever adding, renaming, or splitting modules, update the corresponding paths in `AGENTS.md` and `docs/agents/` in the same change, and update `README.md` whenever adding user-visible features, `vetra://` pages, or platform support.
 
 ## Git & Commit Conventions
 
 - Use Conventional Commits in English: `<type>(<scope>): <imperative summary>` (or `<type>: <summary>` for repo-wide changes), lowercase summary without a trailing period — types `feat`, `fix`, `perf`, `refactor`, `test`, `docs`, `build`, `chore`; scopes matching crates or areas (`core`, `engine`, `cef`, `ui`, `app`, `download-cef`, `i18n`, `smoke`, `agents`).
 - Do not run `git log` before committing just to check commit message style.
 - Edits limited to project rule files (`AGENTS.md`, `docs/agents/*.md`) may be staged by name, committed, and pushed without asking for confirmation first, as long as no unrelated code changes are included.
+
+## Deferred Until First Release
+
+- **README visuals**: add screenshots and/or a short GIF to `README.md` once the UI and core feature set stabilize.
+- **GitHub Releases workflow**: add a release/packaging workflow under `.github/workflows/` when ready to publish prebuilt binaries (currently the repo is made public primarily for CI while still pre-release).
