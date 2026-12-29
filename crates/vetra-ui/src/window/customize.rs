@@ -460,7 +460,7 @@ impl VetraWindow {
             let mut next = self.settings.clone();
             if snapshot.apply_to(&mut next) {
                 self.apply_loaded_settings(next, cx);
-                self.persist_and_sync_settings(cx);
+                self.broadcast_settings_to_sibling_windows(cx);
             }
         }
         self.set_customize_toolbar_active(false, cx);

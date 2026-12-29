@@ -276,6 +276,9 @@ impl VetraWindow {
 
     pub(super) fn persist_and_sync_settings(&self, cx: &mut Context<Self>) {
         self.broadcast_settings_to_sibling_windows(cx);
+        if self.toolbar.customize_active {
+            return;
+        }
         let persistence = self.window_hub.borrow().settings_persistence.clone();
         if persistence.stage_for_background_write(self.settings.clone()) {
             cx.background_executor()
@@ -890,6 +893,9 @@ impl VetraWindow {
         self.close_toolbar_context_menu(true, cx);
         self.close_fullscreen_toast(cx);
         self.close_page_context_menu(false, cx);
+        if self.toolbar.customize_active {
+            self.cancel_customize_toolbar(cx);
+        }
         self.close_customize_toolbar_bar(cx);
         let close_now = Instant::now();
         let mine = self.current_window_session();

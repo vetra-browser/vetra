@@ -150,14 +150,17 @@ impl VetraWindow {
             *self.nav_history.hold_task.borrow_mut() = None;
             let _ = self.engine.focus_host();
         } else {
+            let committing = self.toolbar.customize_snapshot.take().is_some();
             self.toolbar.customize_started_at = None;
-            self.toolbar.customize_snapshot = None;
             self.widget_popover.pending_open_target = None;
             self.close_widget_popover(false, cx);
             self.close_customize_toolbar_bar(cx);
             if self.settings.auto_hide_tabs {
                 self.state
                     .set_panel_visible("tab-bar", self.chrome_metrics.pointer_near_top);
+            }
+            if committing {
+                self.persist_and_sync_settings(cx);
             }
         }
         if let Some(menu) = self.main_menu.window {
