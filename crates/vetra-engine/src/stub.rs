@@ -210,6 +210,34 @@ impl WebEngine for StubEngine {
         self.state.borrow_mut().defer_background_tab_media = enabled;
     }
 
+    fn request_site_cookies_count(&self, tab_id: TabId, url: &str) -> Result<(), EngineError> {
+        if let Some(origin) = vetra_core::url_origin_key(url) {
+            self.state
+                .borrow_mut()
+                .events
+                .push(EngineEvent::SiteCookiesCountReceived {
+                    tab_id,
+                    origin,
+                    count: 0,
+                });
+        }
+        Ok(())
+    }
+
+    fn clear_site_data(&self, tab_id: TabId, url: &str) -> Result<(), EngineError> {
+        if let Some(origin) = vetra_core::url_origin_key(url) {
+            self.state
+                .borrow_mut()
+                .events
+                .push(EngineEvent::SiteDataCleared {
+                    tab_id,
+                    origin,
+                    deleted_cookies: 0,
+                });
+        }
+        Ok(())
+    }
+
     fn tick(&self) {}
 
     fn drain_events(&self) -> Vec<EngineEvent> {

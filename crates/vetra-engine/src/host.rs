@@ -222,6 +222,14 @@ impl WebEngine for HostEngine {
         self.inner.start_download(tab_id, url)
     }
 
+    fn request_site_cookies_count(&self, tab_id: TabId, url: &str) -> Result<(), EngineError> {
+        self.inner.request_site_cookies_count(tab_id, url)
+    }
+
+    fn clear_site_data(&self, tab_id: TabId, url: &str) -> Result<(), EngineError> {
+        self.inner.clear_site_data(tab_id, url)
+    }
+
     fn fetch_standalone_favicon_for(
         &self,
         host_id: EngineHostId,

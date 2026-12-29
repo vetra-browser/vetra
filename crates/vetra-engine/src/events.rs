@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use thiserror::Error;
 use vetra_core::{
     DownloadState, JsDialogRequest, LinkClickGesture, LinkOpenAction, PageContextMenuRequest,
-    SitePermission, TabId,
+    SitePermission, TabId, TabSecurityInfo,
 };
 
 #[derive(Debug, Error)]
@@ -218,6 +218,20 @@ pub enum EngineEvent {
     ZoomChanged {
         tab_id: TabId,
         zoom_percent: u16,
+    },
+    SecurityInfoChanged {
+        tab_id: TabId,
+        security: TabSecurityInfo,
+    },
+    SiteCookiesCountReceived {
+        tab_id: TabId,
+        origin: String,
+        count: usize,
+    },
+    SiteDataCleared {
+        tab_id: TabId,
+        origin: String,
+        deleted_cookies: usize,
     },
     DownloadUpdated(DownloadUpdateEvent),
 }

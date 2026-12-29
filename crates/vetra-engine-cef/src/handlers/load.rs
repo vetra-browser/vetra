@@ -33,9 +33,10 @@ wrap_load_handler! {
             can_go_back: i32,
             can_go_forward: i32,
         ) {
+            let mut browser = browser;
             {
                 let state = self.shared.lock().expect("cef state lock");
-                if !is_current_tab_browser(&state, self.tab_id, browser) {
+                if !is_current_tab_browser(&state, self.tab_id, browser.as_deref_mut()) {
                     return;
                 }
             }
@@ -46,6 +47,19 @@ wrap_load_handler! {
                 can_go_back != 0,
                 can_go_forward != 0,
             );
+            if is_loading == 0 && let Some(b) = browser.as_deref() {
+                let (vis_url, vis_disp) =
+                    crate::handlers::navigation::inspect_visible_navigation_urls(Some(b));
+                let resolved_url =
+                    crate::handlers::navigation::resolve_navigation_entry_url(&vis_url, &vis_disp);
+                crate::handlers::security::sync_tab_security_info(
+                    &self.shared,
+                    None,
+                    self.tab_id,
+                    Some(b),
+                    &resolved_url,
+                );
+            }
             debug!(
                 tab_id = ?self.tab_id,
                 is_loading = is_loading != 0,
@@ -100,6 +114,15 @@ wrap_load_handler! {
                     None,
                     true,
                 );
+                if let Some(ref url) = frame_url {
+                    crate::handlers::security::sync_tab_security_info(
+                        &self.shared,
+                        None,
+                        self.tab_id,
+                        Some(b),
+                        url,
+                    );
+                }
             }
         }
 
@@ -153,6 +176,15 @@ wrap_load_handler! {
                     None,
                     true,
                 );
+                if let Some(ref url) = frame_url {
+                    crate::handlers::security::sync_tab_security_info(
+                        &self.shared,
+                        None,
+                        self.tab_id,
+                        Some(b),
+                        url,
+                    );
+                }
             }
         }
 

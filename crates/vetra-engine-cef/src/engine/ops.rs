@@ -190,6 +190,12 @@ impl CefRuntime {
                 path,
                 format,
             } => crate::page_ops::save_page_now(&self.shared, tab_id, &path, format),
+            other => self.dispatch_site_and_download_op(other),
+        }
+    }
+
+    fn dispatch_site_and_download_op(&self, op: EngineOp) {
+        match op {
             EngineOp::PauseDownload { engine_download_id } => {
                 if let Some(cb) = self.download_callback(engine_download_id) {
                     cef::ImplDownloadItemCallback::pause(&cb);
@@ -245,6 +251,26 @@ impl CefRuntime {
                 anonymous,
                 permissions,
             } => self.handle_sync_all_site_permissions_op(anonymous, &permissions),
+            EngineOp::RequestSiteCookiesCount { tab_id, url } => {
+                let browser = self.browser_for_tab(tab_id);
+                crate::handlers::security::request_site_cookies_count_now(
+                    &self.shared,
+                    &self.pump_wake,
+                    browser.as_ref(),
+                    tab_id,
+                    &url,
+                );
+            }
+            EngineOp::ClearSiteData { tab_id, url } => {
+                let browser = self.browser_for_tab(tab_id);
+                crate::handlers::security::clear_site_data_now(
+                    &self.shared,
+                    &self.pump_wake,
+                    browser.as_ref(),
+                    tab_id,
+                    &url,
+                );
+            }
             _ => {}
         }
     }

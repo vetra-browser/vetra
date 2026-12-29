@@ -958,6 +958,7 @@ impl CefRuntime {
                 state.pending_creates.remove(&tab_id);
                 state.pending_navigations.remove(&tab_id);
                 state.favicon_generations.remove(&tab_id);
+                state.last_security_info.remove(&tab_id);
                 state.tab_loads.remove(&tab_id);
                 state.fullscreen_tabs.remove(&tab_id);
                 state.media_deferred_tabs.remove(&tab_id);
@@ -1283,6 +1284,7 @@ fn clear_tab_ephemeral_state(state: &mut SharedState, tab_id: TabId) {
     state.pending_reload_ignore_cache.remove(&tab_id);
     state.pending_navigations.remove(&tab_id);
     state.favicon_generations.remove(&tab_id);
+    state.last_security_info.remove(&tab_id);
     state.tab_loads.remove(&tab_id);
     state.fullscreen_tabs.remove(&tab_id);
     state.media_deferred_tabs.remove(&tab_id);

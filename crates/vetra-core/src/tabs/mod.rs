@@ -7,6 +7,7 @@ pub use navigation::{
 pub use unload::{AwakeClock, IdleUnloadTimeout, SLEEP_GAP_THRESHOLD, UnloadPolicy};
 
 use crate::i18n::Language;
+use crate::site_info::TabSecurityInfo;
 use crate::url::{InternalPage, url_origin_key};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -55,6 +56,8 @@ pub struct Tab {
     #[serde(skip)]
     pub is_audio_muted: bool,
     #[serde(skip)]
+    pub security: TabSecurityInfo,
+    #[serde(skip)]
     pub last_active_awake: Duration,
     #[serde(skip, default = "Instant::now")]
     pub last_active_at: Instant,
@@ -85,6 +88,7 @@ impl Tab {
                 title: title.clone(),
             }]
         };
+        let security = TabSecurityInfo::from_url_fallback(&url);
         Self {
             id,
             title,
@@ -102,6 +106,7 @@ impl Tab {
             is_playing_media: false,
             is_audible: false,
             is_audio_muted: false,
+            security,
             last_active_awake: Duration::ZERO,
             last_active_at: Instant::now(),
         }

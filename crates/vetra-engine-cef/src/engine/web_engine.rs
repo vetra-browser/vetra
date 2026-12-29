@@ -636,6 +636,40 @@ impl WebEngine for CefEngine {
         Ok(())
     }
 
+    fn request_site_cookies_count(&self, tab_id: TabId, url: &str) -> Result<(), EngineError> {
+        let host_id = {
+            let mut state = self.runtime.shared.lock().expect("cef state lock");
+            state.pending_ops.push(EngineOp::RequestSiteCookiesCount {
+                tab_id,
+                url: url.to_string(),
+            });
+            state.tab_hosts.get(&tab_id).copied()
+        };
+        if let Some(hid) = host_id {
+            self.runtime.schedule_ui_pump_for(hid);
+        } else {
+            self.runtime.schedule_ui_pump();
+        }
+        Ok(())
+    }
+
+    fn clear_site_data(&self, tab_id: TabId, url: &str) -> Result<(), EngineError> {
+        let host_id = {
+            let mut state = self.runtime.shared.lock().expect("cef state lock");
+            state.pending_ops.push(EngineOp::ClearSiteData {
+                tab_id,
+                url: url.to_string(),
+            });
+            state.tab_hosts.get(&tab_id).copied()
+        };
+        if let Some(hid) = host_id {
+            self.runtime.schedule_ui_pump_for(hid);
+        } else {
+            self.runtime.schedule_ui_pump();
+        }
+        Ok(())
+    }
+
     fn fetch_standalone_favicon_for(
         &self,
         host_id: EngineHostId,

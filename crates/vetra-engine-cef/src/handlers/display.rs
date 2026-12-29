@@ -213,6 +213,13 @@ wrap_display_handler! {
                         None,
                         true,
                     );
+                    crate::handlers::security::sync_tab_security_info(
+                        &self.shared,
+                        Some(&self.pump_wake),
+                        self.tab_id,
+                        Some(b),
+                        &resolved_url,
+                    );
                 }
                 notify_pump_wake_ui(&self.pump_wake);
             }

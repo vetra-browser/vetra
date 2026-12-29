@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use vetra_core::{
     JsDialogKind, JsDialogResponse, PageSaveFormat, PermissionDecision, SitePermission,
-    SitePermissions, TabId,
+    SitePermissions, TabId, TabSecurityInfo,
 };
 use vetra_engine::{
     EngineContextCommand, EngineEvent, EngineHostId, PermissionPromptResponse, ViewportRect,
@@ -184,6 +184,14 @@ pub(crate) enum EngineOp {
     SyncAllSitePermissions {
         anonymous: bool,
         permissions: SitePermissions,
+    },
+    RequestSiteCookiesCount {
+        tab_id: TabId,
+        url: String,
+    },
+    ClearSiteData {
+        tab_id: TabId,
+        url: String,
     },
 }
 
@@ -379,6 +387,7 @@ pub(crate) struct SharedState {
     pub(crate) next_context_menu_id: u64,
     pub(crate) next_devtools_msg_id: i32,
     pub(crate) pending_devtools_registrations: HashMap<(TabId, i32), Registration>,
+    pub(crate) last_security_info: HashMap<TabId, TabSecurityInfo>,
     pub(crate) events: Vec<EngineEvent>,
     pub(crate) pending_ops: Vec<EngineOp>,
     pub(crate) pending_detached_browsers: Vec<Browser>,
@@ -444,6 +453,7 @@ impl SharedState {
             next_context_menu_id: 1,
             next_devtools_msg_id: 1,
             pending_devtools_registrations: HashMap::new(),
+            last_security_info: HashMap::new(),
             events: Vec::new(),
             pending_ops: Vec::new(),
             pending_detached_browsers: Vec::new(),
@@ -486,6 +496,7 @@ impl SharedState {
             self.pending_reload_ignore_cache.remove(&tab_id);
             self.pending_navigations.remove(&tab_id);
             self.favicon_generations.remove(&tab_id);
+            self.last_security_info.remove(&tab_id);
             self.tab_loads.remove(&tab_id);
             self.fullscreen_tabs.remove(&tab_id);
             self.media_deferred_tabs.remove(&tab_id);

@@ -532,6 +532,29 @@ pub trait WebEngine {
         let _ = allocator;
     }
 
+    /// Queries the number of cookies stored for `url` in `tab_id`'s request context.
+    /// Result arrives asynchronously via `EngineEvent::SiteCookiesCountReceived`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] if the backend cannot query cookies for `tab_id`.
+    fn request_site_cookies_count(&self, tab_id: TabId, url: &str) -> Result<(), EngineError> {
+        let _ = (tab_id, url);
+        Ok(())
+    }
+
+    /// Clears cookies and origin site storage (`localStorage`, `IndexedDB`, `CacheStorage`,
+    /// service workers) for `url` in `tab_id`'s request context.
+    /// Completion arrives asynchronously via `EngineEvent::SiteDataCleared`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] if the backend cannot clear site data for `tab_id`.
+    fn clear_site_data(&self, tab_id: TabId, url: &str) -> Result<(), EngineError> {
+        let _ = (tab_id, url);
+        Ok(())
+    }
+
     /// Pumps the engine message loop (no-op for backends running on their own thread).
     /// Must never hold internal locks across OS message dispatch.
     fn tick(&self);

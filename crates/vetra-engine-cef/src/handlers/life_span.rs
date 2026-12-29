@@ -420,6 +420,7 @@ wrap_life_span_handler! {
                     state.pending_reload_ignore_cache.remove(&self.tab_id);
                     state.pending_navigations.remove(&self.tab_id);
                     state.favicon_generations.remove(&self.tab_id);
+                    state.last_security_info.remove(&self.tab_id);
                     state.tab_loads.remove(&self.tab_id);
                     state.fullscreen_tabs.remove(&self.tab_id);
                     state.js_dialog_counts.remove(&self.tab_id);

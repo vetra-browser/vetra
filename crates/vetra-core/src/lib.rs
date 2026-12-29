@@ -15,6 +15,7 @@ pub mod search_suggestions;
 pub mod session;
 pub mod settings;
 pub mod shortcuts;
+pub mod site_info;
 mod storage;
 pub mod style;
 pub mod tabs;
@@ -93,6 +94,11 @@ pub use settings::{
 pub use shortcuts::{
     ShortcutAction, ShortcutBindings, ShortcutGroup, format_shortcut, format_shortcut_display,
     map_key_to_us_qwerty, normalize_shortcut, parse_browser_shortcut,
+};
+pub use site_info::{
+    CertErrorKind, CertificateInfo, SiteSecurityState, TabSecurityInfo, TlsVersion,
+    cef_basetime_us_to_unix_secs, classify_url_security_fallback, format_cert_date,
+    format_cookie_count, format_hex_colon, sha256_digest,
 };
 pub use storage::{
     ProfileShutdownGuard, ensure_private_dir, restrict_file_permissions, wait_for_profile_shutdown,
