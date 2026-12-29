@@ -674,6 +674,42 @@ impl VetraWindow {
         (active_ghosts, closing_ghosts_dp / scale_factor)
     }
 
+    fn resolve_tab_strip_chrome_metrics(&self, scale_factor: f32) -> (f32, f32, f32, f32) {
+        let (min_tab_width_px, max_tab_width_px) = self.resolve_tab_width_bounds();
+        let new_tab_style = resolve_interactive_style(&self.stylesheet, None, &["new-tab-button"]);
+        let new_tab_btn_width_px = self.resolve_new_tab_button_width(&new_tab_style, scale_factor);
+        let tab_bar_gap_px = self
+            .stylesheet
+            .resolve(None, &["tab-bar"])
+            .gap
+            .unwrap_or(6.0)
+            .max(0.0);
+        (
+            min_tab_width_px,
+            max_tab_width_px,
+            tab_bar_gap_px,
+            new_tab_btn_width_px,
+        )
+    }
+
+    pub(super) fn resolve_tab_strip_min_width_px(&self, scale_factor: f32) -> f32 {
+        let (min_tab_width_px, _, tab_bar_gap_px, new_tab_btn_width_px) =
+            self.resolve_tab_strip_chrome_metrics(scale_factor);
+        // Reserve room for at least one minimum-width tab plus the new-tab button.
+        let one_tab_min_px = min_tab_width_px.min(180.0);
+        one_tab_min_px + tab_bar_gap_px + new_tab_btn_width_px
+    }
+
+    pub(super) fn resolve_tab_strip_preferred_width_px(&self, scale_factor: f32) -> f32 {
+        let (_, max_tab_width_px, tab_bar_gap_px, new_tab_btn_width_px) =
+            self.resolve_tab_strip_chrome_metrics(scale_factor);
+        let tab_count = self.state.tabs.len().max(1);
+        let count_f = vetra_core::num::usize_to_f32(tab_count);
+        let tabs_w = count_f * max_tab_width_px + (count_f - 1.0) * tab_bar_gap_px;
+        let preferred = tabs_w + tab_bar_gap_px + new_tab_btn_width_px;
+        preferred.max(self.resolve_tab_strip_min_width_px(scale_factor))
+    }
+
     fn resolve_tab_width_bounds(&self) -> (f32, f32) {
         let theme_min_u16 = resolve_theme_min_tab_width_px(&self.stylesheet);
         let theme_min_tab_width_px = f32::from(theme_min_u16);

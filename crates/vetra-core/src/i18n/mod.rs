@@ -277,6 +277,7 @@ pub struct UiStrings {
     pub toolbar_item_window_controls: &'static str,
     pub toolbar_item_separator: &'static str,
     pub toolbar_item_spacer: &'static str,
+    pub toolbar_item_flexible_spacer: &'static str,
     pub toolbar_item_repeatable_badge: &'static str,
     pub toolbar_new_panel: &'static str,
     pub toolbar_panel_auto_hide: &'static str,

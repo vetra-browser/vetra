@@ -928,6 +928,7 @@ fn palette_lists_repeatable_and_removed_items_with_unique_spacer_keys() {
 
     let palette_frameless = available_palette_items(&panels, true);
     assert!(palette_frameless.contains(&ToolbarItem::Spacer));
+    assert!(palette_frameless.contains(&ToolbarItem::FlexibleSpacer));
     assert!(palette_frameless.contains(&ToolbarItem::Separator));
     assert!(palette_frameless.contains(&ToolbarItem::WindowControls));
     assert!(palette_frameless.contains(&ToolbarItem::Back));
@@ -1156,7 +1157,7 @@ fn palette_drag_retains_dragged_unique_item_until_drop_preventing_mid_drag_row_j
     use super::super::available_palette_items_with_active_drag;
     use vetra_core::{ChromePanelConfig, PanelEdge};
 
-    // Start with 5 items in the palette (2 rows: History, Downloads, Menu, Separator, Spacer).
+    // Start with 6 items in the palette (2 rows: History, Downloads, Menu, Separator, Spacer, FlexibleSpacer).
     let mut panels = vec![ChromePanelConfig {
         id: "url-bar".to_string(),
         edge: PanelEdge::Top,
@@ -1171,11 +1172,11 @@ fn palette_drag_retains_dragged_unique_item_until_drop_preventing_mid_drag_row_j
         ],
     }];
     let before = available_palette_items_with_active_drag(&panels, true, None);
-    assert_eq!(before.len(), 5);
+    assert_eq!(before.len(), 6);
 
     // Mid-drag: user drags `Menu` onto `#url-bar` (`placed = Some`), temporarily inserting `Menu`
-    // into `panels[0].items` for live toolbar preview. Palette item list MUST remain 5 items
-    // (keeping `Menu` in its slot) so the palette window does not shrink from 2 rows to 1 row mid-drag.
+    // into `panels[0].items` for live toolbar preview. Palette item list MUST remain 6 items
+    // (keeping `Menu` in its slot) so the palette window does not shift mid-drag.
     panels[0].items.push(ToolbarItem::Menu);
     let during_drag =
         available_palette_items_with_active_drag(&panels, true, Some(ToolbarItem::Menu));
@@ -1183,7 +1184,7 @@ fn palette_drag_retains_dragged_unique_item_until_drop_preventing_mid_drag_row_j
 
     // Once mouse button is released (`active_palette_drag_item = None`), `Menu` leaves the palette.
     let after_drop = available_palette_items_with_active_drag(&panels, true, None);
-    assert_eq!(after_drop.len(), 4);
+    assert_eq!(after_drop.len(), 5);
     assert!(!after_drop.contains(&ToolbarItem::Menu));
 }
 
@@ -1285,4 +1286,216 @@ fn toolbar_drag_drop_target_treats_scrim_outside_panels_and_seams_as_remove_zone
     assert!(make_drag(true, false).is_over_remove_zone());
     assert!(make_drag(false, true).is_over_remove_zone());
     assert!(make_drag(true, true).is_over_remove_zone());
+}
+
+#[derive(Clone)]
+struct FlexRowLayoutProbe {
+    specs: Vec<(&'static str, super::super::render_chrome::ToolbarSlotFlex)>,
+    widths: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<&'static str, f32>>>,
+}
+
+impl gpui::Render for FlexRowLayoutProbe {
+    fn render(
+        &mut self,
+        _window: &mut gpui::Window,
+        _cx: &mut gpui::Context<Self>,
+    ) -> impl gpui::IntoElement {
+        use super::super::render_chrome::ToolbarSlotFlex;
+        use gpui::{div, prelude::*, px};
+
+        let mut row = div().w_full().h(px(40.0)).flex().flex_row();
+        for &(name, flex_spec) in &self.specs {
+            let widths = self.widths.clone();
+            let mut slot = match flex_spec {
+                ToolbarSlotFlex::Fixed => div().flex_shrink_0(),
+                ToolbarSlotFlex::Grow {
+                    weight,
+                    min_width_px,
+                } => div()
+                    .flex_grow(weight)
+                    .flex_shrink_0()
+                    .flex_basis(px(0.0))
+                    .min_w(px(min_width_px)),
+                ToolbarSlotFlex::Preferred {
+                    basis_px,
+                    min_width_px,
+                } => div()
+                    .flex_grow_0()
+                    .flex_shrink_1()
+                    .flex_basis(px(basis_px))
+                    .min_w(px(min_width_px)),
+                ToolbarSlotFlex::GrowFromMin {
+                    weight,
+                    min_width_px,
+                } => div()
+                    .flex_grow(weight)
+                    .flex_shrink_0()
+                    .flex_basis(px(min_width_px))
+                    .min_w(px(min_width_px)),
+            };
+            slot = slot.h_full().child(
+                gpui::canvas(
+                    move |bounds, _w, _cx| {
+                        widths
+                            .borrow_mut()
+                            .insert(name, f32::from(bounds.size.width));
+                    },
+                    |_, (), _, _| {},
+                )
+                .size_full(),
+            );
+            row = row.child(slot);
+        }
+        row
+    }
+}
+
+fn measure_flex_row_widths(
+    cx: &mut gpui::TestAppContext,
+    total_w: f32,
+    specs: Vec<(&'static str, super::super::render_chrome::ToolbarSlotFlex)>,
+) -> std::collections::HashMap<&'static str, f32> {
+    let widths = std::rc::Rc::new(std::cell::RefCell::new(std::collections::HashMap::new()));
+    let widths_ref = widths.clone();
+    let (_view, cx) = cx.add_window_view(move |_w, _cx| FlexRowLayoutProbe {
+        specs,
+        widths: widths_ref,
+    });
+    cx.simulate_resize(gpui::size(gpui::px(total_w), gpui::px(40.0)));
+    cx.run_until_parked();
+    widths.borrow().clone()
+}
+
+#[gpui::test]
+fn flexible_spacer_shares_width_four_to_one_and_respects_minimums(cx: &mut gpui::TestAppContext) {
+    use super::super::WINDOW_DRAG_HANDLE_MIN_WIDTH_PX;
+    use super::super::render_chrome::{
+        ADDRESS_BAR_FLEX_WEIGHT, ADDRESS_BAR_MIN_WIDTH_PX, FLEXIBLE_SPACER_FLEX_WEIGHT,
+        TAB_STRIP_FLEX_WEIGHT, ToolbarSlotFlex,
+    };
+
+    assert!((FLEXIBLE_SPACER_FLEX_WEIGHT - 1.0).abs() < f32::EPSILON);
+    assert!((ADDRESS_BAR_FLEX_WEIGHT - 4.0).abs() < f32::EPSILON);
+    assert!((TAB_STRIP_FLEX_WEIGHT - 4.0).abs() < f32::EPSILON);
+    assert!((ADDRESS_BAR_MIN_WIDTH_PX - 200.0).abs() < f32::EPSILON);
+
+    let flex = ToolbarSlotFlex::Grow {
+        weight: FLEXIBLE_SPACER_FLEX_WEIGHT,
+        min_width_px: WINDOW_DRAG_HANDLE_MIN_WIDTH_PX,
+    };
+    let addr = ToolbarSlotFlex::Grow {
+        weight: ADDRESS_BAR_FLEX_WEIGHT,
+        min_width_px: ADDRESS_BAR_MIN_WIDTH_PX,
+    };
+    let tabs = ToolbarSlotFlex::Grow {
+        weight: TAB_STRIP_FLEX_WEIGHT,
+        min_width_px: 120.0,
+    };
+
+    // [flex] [address_bar] [flex] on 900px -> 150 | 600 | 150
+    let w = measure_flex_row_widths(cx, 900.0, vec![("f1", flex), ("addr", addr), ("f2", flex)]);
+    assert!((w["f1"] - 150.0).abs() < 1.5, "got {w:?}");
+    assert!((w["addr"] - 600.0).abs() < 1.5, "got {w:?}");
+    assert!((w["f2"] - 150.0).abs() < 1.5, "got {w:?}");
+
+    // [flex] [address_bar] [tab_strip] [flex] on 900px -> 90 | 360 | 360 | 90
+    let w = measure_flex_row_widths(
+        cx,
+        900.0,
+        vec![("f1", flex), ("addr", addr), ("tabs", tabs), ("f2", flex)],
+    );
+    assert!((w["f1"] - 90.0).abs() < 1.5, "got {w:?}");
+    assert!((w["addr"] - 360.0).abs() < 1.5, "got {w:?}");
+    assert!((w["tabs"] - 360.0).abs() < 1.5, "got {w:?}");
+    assert!((w["f2"] - 90.0).abs() < 1.5, "got {w:?}");
+
+    // [flex] [address_bar] [flex] [tab_strip] [flex] on 900px -> 82 | 327 | 82 | 327 | 82
+    let w = measure_flex_row_widths(
+        cx,
+        900.0,
+        vec![
+            ("f1", flex),
+            ("addr", addr),
+            ("f2", flex),
+            ("tabs", tabs),
+            ("f3", flex),
+        ],
+    );
+    assert!((w["f1"] - 81.8).abs() < 1.5, "got {w:?}");
+    assert!((w["addr"] - 327.3).abs() < 1.5, "got {w:?}");
+    assert!((w["f2"] - 81.8).abs() < 1.5, "got {w:?}");
+    assert!((w["tabs"] - 327.3).abs() < 1.5, "got {w:?}");
+    assert!((w["f3"] - 81.8).abs() < 1.5, "got {w:?}");
+
+    // Narrow 376px: all clamp to minimums (28 | 200 | 120 | 28).
+    let w = measure_flex_row_widths(
+        cx,
+        376.0,
+        vec![("f1", flex), ("addr", addr), ("tabs", tabs), ("f2", flex)],
+    );
+    assert!((w["f1"] - 28.0).abs() < 1.5, "got {w:?}");
+    assert!((w["addr"] - 200.0).abs() < 1.5, "got {w:?}");
+    assert!((w["tabs"] - 120.0).abs() < 1.5, "got {w:?}");
+    assert!((w["f2"] - 28.0).abs() < 1.5, "got {w:?}");
+}
+
+#[gpui::test]
+fn tab_strip_reclaims_space_from_flexible_spacers_when_tabs_overflow(
+    cx: &mut gpui::TestAppContext,
+) {
+    use super::super::WINDOW_DRAG_HANDLE_MIN_WIDTH_PX;
+    use super::super::render_chrome::{
+        ADDRESS_BAR_FLEX_WEIGHT, ADDRESS_BAR_MIN_WIDTH_PX, FLEXIBLE_SPACER_FLEX_WEIGHT,
+        ToolbarSlotFlex,
+    };
+
+    let flex = ToolbarSlotFlex::GrowFromMin {
+        weight: FLEXIBLE_SPACER_FLEX_WEIGHT,
+        min_width_px: WINDOW_DRAG_HANDLE_MIN_WIDTH_PX,
+    };
+    let addr = ToolbarSlotFlex::Grow {
+        weight: ADDRESS_BAR_FLEX_WEIGHT,
+        min_width_px: ADDRESS_BAR_MIN_WIDTH_PX,
+    };
+
+    // 9 tabs (preferred 2012px) with a flexible spacer on the left at 900px:
+    // spacer must collapse to its 28px minimum so tabs get 872px (no empty gap).
+    let crowded_tabs = ToolbarSlotFlex::Preferred {
+        basis_px: 2012.0,
+        min_width_px: 120.0,
+    };
+    let w = measure_flex_row_widths(cx, 900.0, vec![("f1", flex), ("tabs", crowded_tabs)]);
+    assert!((w["f1"] - 28.0).abs() < 1.5, "got {w:?}");
+    assert!((w["tabs"] - 872.0).abs() < 1.5, "got {w:?}");
+
+    // 2 tabs (preferred 484px) with a flexible spacer on the left at 900px:
+    // tabs stay at full 484px and spacer takes the remaining 416px.
+    let two_tabs = ToolbarSlotFlex::Preferred {
+        basis_px: 484.0,
+        min_width_px: 120.0,
+    };
+    let w = measure_flex_row_widths(cx, 900.0, vec![("f1", flex), ("tabs", two_tabs)]);
+    assert!((w["f1"] - 416.0).abs() < 1.5, "got {w:?}");
+    assert!((w["tabs"] - 484.0).abs() < 1.5, "got {w:?}");
+
+    // 2 tabs centered between two flexible spacers at 900px: 208 | 484 | 208.
+    let w = measure_flex_row_widths(
+        cx,
+        900.0,
+        vec![("f1", flex), ("tabs", two_tabs), ("f2", flex)],
+    );
+    assert!((w["f1"] - 208.0).abs() < 1.5, "got {w:?}");
+    assert!((w["tabs"] - 484.0).abs() < 1.5, "got {w:?}");
+    assert!((w["f2"] - 208.0).abs() < 1.5, "got {w:?}");
+
+    // Narrow 376px with crowded tabs + flexible spacer + address bar:
+    // spacer clamps to 28px, address bar clamps to 200px, tabs get 148px.
+    let w = measure_flex_row_widths(
+        cx,
+        376.0,
+        vec![("f1", flex), ("tabs", crowded_tabs), ("addr", addr)],
+    );
+    assert!((w["f1"] - 28.0).abs() < 1.5, "got {w:?}");
+    assert!((w["addr"] - 200.0).abs() < 1.5, "got {w:?}");
+    assert!((w["tabs"] - 148.0).abs() < 1.5, "got {w:?}");
 }

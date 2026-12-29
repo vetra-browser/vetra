@@ -425,6 +425,13 @@ impl ChromePanelRenderCtx<'_> {
                 .hover_spring(self.input_hover_spring)
                 .active_spring(self.input_active_spring),
             );
-        self.wrap_toolbar_item(item_state, addr_box.into_any_element(), true)
+        self.wrap_toolbar_item(
+            item_state,
+            addr_box.into_any_element(),
+            super::ToolbarSlotFlex::Grow {
+                weight: super::ADDRESS_BAR_FLEX_WEIGHT,
+                min_width_px: super::ADDRESS_BAR_MIN_WIDTH_PX + item_state.leading_gap,
+            },
+        )
     }
 }

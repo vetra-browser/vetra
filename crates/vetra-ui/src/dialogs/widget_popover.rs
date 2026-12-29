@@ -72,7 +72,8 @@ pub fn toolbar_widget_popover_width(item: ToolbarItem) -> f32 {
         | ToolbarItem::History
         | ToolbarItem::WindowControls
         | ToolbarItem::Separator
-        | ToolbarItem::Spacer => 200.0,
+        | ToolbarItem::Spacer
+        | ToolbarItem::FlexibleSpacer => 200.0,
     }
 }
 

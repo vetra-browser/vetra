@@ -96,10 +96,11 @@ pub enum ToolbarItem {
     WindowControls,
     Separator,
     Spacer,
+    FlexibleSpacer,
 }
 
 impl ToolbarItem {
-    pub const ALL_ITEMS: [Self; 11] = [
+    pub const ALL_ITEMS: [Self; 12] = [
         Self::TabStrip,
         Self::Back,
         Self::Forward,
@@ -111,6 +112,7 @@ impl ToolbarItem {
         Self::WindowControls,
         Self::Separator,
         Self::Spacer,
+        Self::FlexibleSpacer,
     ];
 
     pub const DEFAULT_TAB_BAR_ORDER: [Self; 2] = [Self::TabStrip, Self::WindowControls];
@@ -127,7 +129,7 @@ impl ToolbarItem {
 
     #[must_use]
     pub const fn is_repeatable(self) -> bool {
-        matches!(self, Self::Spacer | Self::Separator)
+        matches!(self, Self::Spacer | Self::FlexibleSpacer | Self::Separator)
     }
 
     #[must_use]
@@ -144,6 +146,7 @@ impl ToolbarItem {
             Self::WindowControls => "window_controls",
             Self::Separator => "separator",
             Self::Spacer => "spacer",
+            Self::FlexibleSpacer => "flexible_spacer",
         }
     }
 
@@ -161,6 +164,9 @@ impl ToolbarItem {
             "window_controls" | "window-controls" => Some(Self::WindowControls),
             "separator" | "divider" => Some(Self::Separator),
             "spacer" | "space" => Some(Self::Spacer),
+            "flexible_spacer" | "flexible-spacer" | "flex_spacer" | "flex-spacer" => {
+                Some(Self::FlexibleSpacer)
+            }
             _ => None,
         }
     }
@@ -1997,6 +2003,50 @@ mod tests {
             parsed.panels[4].items,
             vec![ToolbarItem::Downloads, ToolbarItem::WindowControls]
         );
+    }
+
+    #[test]
+    fn flexible_spacer_is_repeatable_round_trips_and_has_distinct_labels() {
+        assert!(ToolbarItem::ALL_ITEMS.contains(&ToolbarItem::FlexibleSpacer));
+        assert!(ToolbarItem::Spacer.is_repeatable());
+        assert!(ToolbarItem::FlexibleSpacer.is_repeatable());
+        assert_eq!(ToolbarItem::FlexibleSpacer.config_key(), "flexible_spacer");
+        for alias in [
+            "flexible_spacer",
+            "flexible-spacer",
+            "flex_spacer",
+            "flex-spacer",
+        ] {
+            assert_eq!(
+                ToolbarItem::from_config_key(alias),
+                Some(ToolbarItem::FlexibleSpacer)
+            );
+        }
+
+        let en = Language::English.strings();
+        assert_eq!(en.toolbar_item_spacer, "Fixed spacer");
+        assert_eq!(en.toolbar_item_flexible_spacer, "Flexible spacer");
+        let ru = Language::Russian.strings();
+        assert_eq!(ru.toolbar_item_spacer, "Фиксированный отступ");
+        assert_eq!(ru.toolbar_item_flexible_spacer, "Гибкий отступ");
+
+        let parsed = AppSettings::parse(
+            "panel.0 = top | url-bar | fixed | back, flexible_spacer, address_bar, spacer, flexible_spacer, menu\n",
+        );
+        assert_eq!(
+            parsed.panels[0].items,
+            vec![
+                ToolbarItem::Back,
+                ToolbarItem::FlexibleSpacer,
+                ToolbarItem::AddressBar,
+                ToolbarItem::Spacer,
+                ToolbarItem::FlexibleSpacer,
+                ToolbarItem::Menu,
+            ]
+        );
+        let serialized = parsed.serialize();
+        assert!(serialized.contains("flexible_spacer"));
+        assert_eq!(AppSettings::parse(&serialized).panels, parsed.panels);
     }
 
     #[test]

@@ -469,7 +469,8 @@ impl VetraWindow {
             | ToolbarItem::History
             | ToolbarItem::WindowControls
             | ToolbarItem::Separator
-            | ToolbarItem::Spacer => ToolbarWidgetSettingsState::None,
+            | ToolbarItem::Spacer
+            | ToolbarItem::FlexibleSpacer => ToolbarWidgetSettingsState::None,
         }
     }
 

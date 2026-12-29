@@ -17,7 +17,8 @@ use super::{
     ToolbarWidgetPopoverView, ToolbarWidgetSettingsState, address_suggestions_popup_height,
     blocked_popups_popup_height, compute_customize_palette_height, downloads_popup_height,
     modal::ModalConfirmDialogView, page_zoom_popup_height, permission_prompt_height,
-    toolbar_context_menu_height, toolbar_widget_popover_height, toolbar_widget_popover_width,
+    toolbar_context_menu_height, toolbar_drag_ghost_size_for, toolbar_widget_popover_height,
+    toolbar_widget_popover_width,
 };
 use crate::test_support::{click_selector, sample_download_record as sample_download};
 use crate::widgets::{ButtonVariant, UiPalette};
@@ -202,6 +203,46 @@ fn customize_toolbar_bar_done_cancel_reset_and_palette_drag_work(cx: &mut TestAp
 
     click_selector(cx, "customize-palette-item-spacer");
     assert_eq!(*dragged.borrow(), vec![ToolbarItem::Spacer]);
+}
+
+#[gpui::test]
+fn customize_palette_exposes_flexible_spacer_with_wider_drag_ghost(cx: &mut TestAppContext) {
+    let dragged = Rc::new(RefCell::new(Vec::<ToolbarItem>::new()));
+    let dragged_cb = dragged.clone();
+    let items = vec![ToolbarItem::Spacer, ToolbarItem::FlexibleSpacer];
+    let h = compute_customize_palette_height(items.len(), MenuButtonIconConfig::default());
+
+    let (_view, cx) = cx.add_window_view(move |window, cx| {
+        CustomizeToolbarBarView::new(
+            &UiPalette::dark(),
+            Language::English,
+            true,
+            items,
+            MenuButtonIconConfig::default(),
+            Rc::new(move |item, _| dragged_cb.borrow_mut().push(item)),
+            Rc::new(|_| {}),
+            Rc::new(|_| {}),
+            Rc::new(|_| {}),
+            Rc::new(|_| {}),
+            Rc::new(|_| {}),
+            window,
+            cx,
+        )
+    });
+    cx.simulate_resize(size(px(CUSTOMIZE_TOOLBAR_PALETTE_WIDTH), px(h)));
+    cx.run_until_parked();
+
+    click_selector(cx, "customize-palette-item-flexible_spacer");
+    assert_eq!(*dragged.borrow(), vec![ToolbarItem::FlexibleSpacer]);
+
+    let fixed_size =
+        toolbar_drag_ghost_size_for(ToolbarItem::Spacer, MenuButtonIconConfig::default());
+    let flex_size =
+        toolbar_drag_ghost_size_for(ToolbarItem::FlexibleSpacer, MenuButtonIconConfig::default());
+    assert!(
+        flex_size.0 > fixed_size.0,
+        "flexible spacer drag ghost must be wider than fixed spacer: flex={flex_size:?}, fixed={fixed_size:?}"
+    );
 }
 
 #[gpui::test]

@@ -1,6 +1,7 @@
 use super::super::*;
 use super::{
-    ChromeMouseDownHandler, ChromeMouseUpHandler, ChromePanelRenderCtx, ToolbarItemRenderState,
+    ChromeMouseDownHandler, ChromeMouseUpHandler, ChromePanelRenderCtx,
+    FLEXIBLE_SPACER_FLEX_WEIGHT, TAB_STRIP_FLEX_WEIGHT, ToolbarItemRenderState, ToolbarSlotFlex,
 };
 
 struct NavHistoryListeners {
@@ -75,7 +76,25 @@ impl ChromePanelRenderCtx<'_> {
             .min_w_0()
             .pl(px(item_state.leading_gap))
             .child(strip_wrap);
-        self.wrap_toolbar_item(item_state, strip_slot.into_any_element(), true)
+        let min_width_px = self
+            .window_ref
+            .resolve_tab_strip_min_width_px(self.scale_factor)
+            + item_state.leading_gap;
+        let flex = if self.has_flexible_spacer {
+            ToolbarSlotFlex::Preferred {
+                basis_px: self
+                    .window_ref
+                    .resolve_tab_strip_preferred_width_px(self.scale_factor)
+                    + item_state.leading_gap,
+                min_width_px,
+            }
+        } else {
+            ToolbarSlotFlex::Grow {
+                weight: TAB_STRIP_FLEX_WEIGHT,
+                min_width_px,
+            }
+        };
+        self.wrap_toolbar_item(item_state, strip_slot.into_any_element(), flex)
     }
 
     fn build_nav_history_listeners(
@@ -277,7 +296,11 @@ impl ChromePanelRenderCtx<'_> {
         let revealed =
             AnimatedHorizontalReveal::new(desc.reveal_id, item_state.item_visible, move || btn)
                 .leading_gap_px(item_state.leading_gap);
-        self.wrap_toolbar_item(item_state, revealed.into_any_element(), false)
+        self.wrap_toolbar_item(
+            item_state,
+            revealed.into_any_element(),
+            ToolbarSlotFlex::Fixed,
+        )
     }
 
     fn render_reload_icon_slot(
@@ -463,7 +486,7 @@ impl ChromePanelRenderCtx<'_> {
             .flex_shrink_0()
             .pl(px(item_state.leading_gap))
             .child(btn);
-        self.wrap_toolbar_item(item_state, slot.into_any_element(), false)
+        self.wrap_toolbar_item(item_state, slot.into_any_element(), ToolbarSlotFlex::Fixed)
     }
 
     pub(super) fn render_history_button(
@@ -558,7 +581,7 @@ impl ChromePanelRenderCtx<'_> {
             .flex_shrink_0()
             .pl(px(item_state.leading_gap))
             .child(btn);
-        self.wrap_toolbar_item(item_state, slot.into_any_element(), false)
+        self.wrap_toolbar_item(item_state, slot.into_any_element(), ToolbarSlotFlex::Fixed)
     }
 
     fn render_downloads_button_indicator(
@@ -716,7 +739,11 @@ impl ChromePanelRenderCtx<'_> {
             move || btn,
         )
         .leading_gap_px(item_state.leading_gap);
-        self.wrap_toolbar_item(item_state, revealed.into_any_element(), false)
+        self.wrap_toolbar_item(
+            item_state,
+            revealed.into_any_element(),
+            ToolbarSlotFlex::Fixed,
+        )
     }
 
     pub(super) fn render_menu_button(
@@ -811,7 +838,7 @@ impl ChromePanelRenderCtx<'_> {
             .flex_shrink_0()
             .pl(px(item_state.leading_gap))
             .child(btn);
-        self.wrap_toolbar_item(item_state, slot.into_any_element(), false)
+        self.wrap_toolbar_item(item_state, slot.into_any_element(), ToolbarSlotFlex::Fixed)
     }
 
     pub(super) fn render_window_controls_item(
@@ -880,7 +907,7 @@ impl ChromePanelRenderCtx<'_> {
             .flex_shrink_0()
             .pl(px(item_state.leading_gap))
             .child(wrap);
-        Some(self.wrap_toolbar_item(item_state, slot.into_any_element(), false))
+        Some(self.wrap_toolbar_item(item_state, slot.into_any_element(), ToolbarSlotFlex::Fixed))
     }
 
     pub(super) fn render_separator_item(
@@ -912,12 +939,13 @@ impl ChromePanelRenderCtx<'_> {
             .flex_shrink_0()
             .pl(px(item_state.leading_gap))
             .child(sep);
-        self.wrap_toolbar_item(item_state, slot.into_any_element(), false)
+        self.wrap_toolbar_item(item_state, slot.into_any_element(), ToolbarSlotFlex::Fixed)
     }
 
     pub(super) fn render_spacer_item(
         &self,
         item_state: &ToolbarItemRenderState,
+        is_flexible: bool,
         cx: &mut Context<VetraWindow>,
     ) -> AnyElement {
         let bounds_probe = self.make_bounds_probe(item_state.key, item_state.visual_dx, None);
@@ -925,10 +953,15 @@ impl ChromePanelRenderCtx<'_> {
         let is_dragged = item_state.is_dragged;
         let customize_border = self.customize_border;
         let item_customize_border = item_state.item_customize_border;
-        let spacer = div()
-            .id(("nav-spacer", item_state.key.occurrence))
+        let icon_color = self.window_ref.ui_palette().text_muted.opacity(0.65);
+        let id_prefix = if is_flexible {
+            "nav-flexible-spacer"
+        } else {
+            "nav-spacer"
+        };
+        let mut spacer = div()
+            .id((id_prefix, item_state.key.occurrence))
             .relative()
-            .w(px(WINDOW_DRAG_HANDLE_MIN_WIDTH_PX))
             .h(px(NAV_CONTROL_INNER_HEIGHT_PX + 10.0))
             .rounded(px(6.0))
             .flex()
@@ -945,13 +978,39 @@ impl ChromePanelRenderCtx<'_> {
                         !is_dragged,
                         Some(customize_border.opacity(if is_dragged { 0.14 } else { 0.06 })),
                     ))
+                    .when(is_flexible, |el| {
+                        el.child(
+                            div()
+                                .text_color(icon_color)
+                                .child(VectorIcon::new(IconGlyph::FlexibleSpacer).size(14.0)),
+                        )
+                    })
             })
             .child(bounds_probe);
-        let slot = div()
-            .flex_shrink_0()
-            .pl(px(item_state.leading_gap))
-            .child(spacer);
-        self.wrap_toolbar_item(item_state, slot.into_any_element(), false)
+        let (slot, flex) = if is_flexible {
+            spacer = spacer.w_full().min_w(px(WINDOW_DRAG_HANDLE_MIN_WIDTH_PX));
+            (
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .pl(px(item_state.leading_gap))
+                    .child(spacer),
+                ToolbarSlotFlex::GrowFromMin {
+                    weight: FLEXIBLE_SPACER_FLEX_WEIGHT,
+                    min_width_px: WINDOW_DRAG_HANDLE_MIN_WIDTH_PX + item_state.leading_gap,
+                },
+            )
+        } else {
+            spacer = spacer.w(px(WINDOW_DRAG_HANDLE_MIN_WIDTH_PX));
+            (
+                div()
+                    .flex_shrink_0()
+                    .pl(px(item_state.leading_gap))
+                    .child(spacer),
+                ToolbarSlotFlex::Fixed,
+            )
+        };
+        self.wrap_toolbar_item(item_state, slot.into_any_element(), flex)
     }
 }
 

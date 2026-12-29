@@ -414,6 +414,7 @@ pub(crate) fn toolbar_item_label(item: ToolbarItem, language: Language) -> &'sta
         ToolbarItem::WindowControls => s.toolbar_item_window_controls,
         ToolbarItem::Separator => s.toolbar_item_separator,
         ToolbarItem::Spacer => s.toolbar_item_spacer,
+        ToolbarItem::FlexibleSpacer => s.toolbar_item_flexible_spacer,
     }
 }
 
@@ -430,6 +431,7 @@ pub(crate) fn toolbar_item_icon(item: ToolbarItem) -> IconGlyph {
         ToolbarItem::WindowControls => IconGlyph::WindowControls,
         ToolbarItem::Separator => IconGlyph::SeparatorVertical,
         ToolbarItem::Spacer => IconGlyph::Spacer,
+        ToolbarItem::FlexibleSpacer => IconGlyph::FlexibleSpacer,
     }
 }
 
@@ -1234,6 +1236,7 @@ pub fn toolbar_drag_ghost_size_for(
         ToolbarItem::WindowControls => (114.0, 30.0),
         ToolbarItem::Separator => (16.0, 28.0),
         ToolbarItem::Spacer => (28.0, 28.0),
+        ToolbarItem::FlexibleSpacer => (84.0, 28.0),
         ToolbarItem::AddressBar | ToolbarItem::TabStrip => (148.0, 30.0),
     }
 }
@@ -1343,14 +1346,10 @@ impl Render for ToolbarDragGhostView {
                 .items_center()
                 .justify_center()
                 .child(div().w(px(1.0)).h(px(16.0)).bg(p.text_muted)),
-            ToolbarItem::Spacer => div()
-                .id("toolbar-drag-ghost")
-                .size_full()
-                .rounded(px(8.0))
-                .border_1()
-                .border_dashed()
-                .border_color(accent)
-                .bg(bg.opacity(0.65)),
+            ToolbarItem::Spacer => render_spacer_drag_ghost(None, accent, bg, p.text_strong),
+            ToolbarItem::FlexibleSpacer => {
+                render_spacer_drag_ghost(Some(icon), accent, bg, p.text_strong)
+            }
             ToolbarItem::AddressBar | ToolbarItem::TabStrip => {
                 let label = toolbar_item_label(self.item, self.language);
                 div()
@@ -1380,4 +1379,29 @@ impl Render for ToolbarDragGhostView {
             }
         }
     }
+}
+
+fn render_spacer_drag_ghost(
+    icon: Option<IconGlyph>,
+    accent: gpui::Hsla,
+    bg: gpui::Hsla,
+    icon_color: gpui::Hsla,
+) -> gpui::Stateful<gpui::Div> {
+    let mut el = div()
+        .id("toolbar-drag-ghost")
+        .size_full()
+        .rounded(px(8.0))
+        .border_1()
+        .border_dashed()
+        .border_color(accent)
+        .bg(bg.opacity(0.65));
+    if let Some(glyph) = icon {
+        el = el
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_color(icon_color)
+            .child(VectorIcon::new(glyph).size(14.0));
+    }
+    el
 }

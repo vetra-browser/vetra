@@ -64,9 +64,23 @@ pub(super) struct ChromePanelRenderCtx<'a> {
     pub(super) show_back: bool,
     pub(super) show_forward: bool,
     pub(super) bar_gap_px: f32,
+    pub(super) has_flexible_spacer: bool,
     pub(super) scale_factor: f32,
     pub(super) now: Instant,
     pub(super) reduce_motion: bool,
+}
+
+pub(in crate::window) const FLEXIBLE_SPACER_FLEX_WEIGHT: f32 = 1.0;
+pub(in crate::window) const ADDRESS_BAR_FLEX_WEIGHT: f32 = 4.0;
+pub(in crate::window) const TAB_STRIP_FLEX_WEIGHT: f32 = 4.0;
+pub(in crate::window) const ADDRESS_BAR_MIN_WIDTH_PX: f32 = 200.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(in crate::window) enum ToolbarSlotFlex {
+    Fixed,
+    Grow { weight: f32, min_width_px: f32 },
+    Preferred { basis_px: f32, min_width_px: f32 },
+    GrowFromMin { weight: f32, min_width_px: f32 },
 }
 
 impl<'a> ChromePanelRenderCtx<'a> {
@@ -107,6 +121,11 @@ impl<'a> ChromePanelRenderCtx<'a> {
         let show_forward = customizing
             || should_show_nav_button(can_go_forward, window_ref.settings.hide_forward_when_empty);
         let bar_gap_px = bar_style.gap.unwrap_or(6.0).max(0.0);
+        let has_flexible_spacer = window_ref
+            .settings
+            .panels
+            .get(panel)
+            .is_some_and(|p| p.items.contains(&ToolbarItem::FlexibleSpacer));
         let menu_inactive_style =
             window_ref.resolve_chrome_interactive(Some("nav-menu"), &["nav-btn"]);
         let menu_active_style =
@@ -136,6 +155,7 @@ impl<'a> ChromePanelRenderCtx<'a> {
             show_back,
             show_forward,
             bar_gap_px,
+            has_flexible_spacer,
             scale_factor,
             now,
             reduce_motion,
@@ -217,10 +237,11 @@ impl<'a> ChromePanelRenderCtx<'a> {
         &self,
         item_state: &ToolbarItemRenderState,
         el: AnyElement,
-        is_flex_grow: bool,
+        flex: ToolbarSlotFlex,
     ) -> AnyElement {
         let mut inner = div().relative().left(px(item_state.visual_dx));
-        if is_flex_grow {
+        let is_grow = !matches!(flex, ToolbarSlotFlex::Fixed);
+        if is_grow {
             inner = inner.w_full();
         }
         if item_state.is_dragged {
@@ -233,12 +254,33 @@ impl<'a> ChromePanelRenderCtx<'a> {
                 inner = inner.cursor_grab();
             }
         }
-        let mut slot = div();
-        if is_flex_grow {
-            slot = slot.flex_1().min_w_0();
-        } else {
-            slot = slot.flex_shrink_0();
-        }
+        let slot = match flex {
+            ToolbarSlotFlex::Fixed => div().flex_shrink_0(),
+            ToolbarSlotFlex::Grow {
+                weight,
+                min_width_px,
+            } => div()
+                .flex_grow(weight)
+                .flex_shrink_0()
+                .flex_basis(px(0.0))
+                .min_w(px(min_width_px)),
+            ToolbarSlotFlex::Preferred {
+                basis_px,
+                min_width_px,
+            } => div()
+                .flex_grow_0()
+                .flex_shrink_1()
+                .flex_basis(px(basis_px))
+                .min_w(px(min_width_px)),
+            ToolbarSlotFlex::GrowFromMin {
+                weight,
+                min_width_px,
+            } => div()
+                .flex_grow(weight)
+                .flex_shrink_0()
+                .flex_basis(px(min_width_px))
+                .min_w(px(min_width_px)),
+        };
         slot.child(inner.child(el)).into_any_element()
     }
 
@@ -299,7 +341,8 @@ impl<'a> ChromePanelRenderCtx<'a> {
             | ToolbarItem::History
             | ToolbarItem::Menu
             | ToolbarItem::Separator
-            | ToolbarItem::Spacer => true,
+            | ToolbarItem::Spacer
+            | ToolbarItem::FlexibleSpacer => true,
         };
         ToolbarItemRenderState {
             key,
@@ -604,7 +647,10 @@ impl VetraWindow {
                     cx,
                 ),
                 ToolbarItem::Separator => Some(render_ctx.render_separator_item(&item_state, cx)),
-                ToolbarItem::Spacer => Some(render_ctx.render_spacer_item(&item_state, cx)),
+                ToolbarItem::Spacer => Some(render_ctx.render_spacer_item(&item_state, false, cx)),
+                ToolbarItem::FlexibleSpacer => {
+                    Some(render_ctx.render_spacer_item(&item_state, true, cx))
+                }
             };
             if let Some(el) = built {
                 bar_items.push(el);

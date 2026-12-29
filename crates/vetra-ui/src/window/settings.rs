@@ -309,7 +309,7 @@ impl VetraWindow {
         let Some(prev) = prev else {
             return;
         };
-        if key.item != ToolbarItem::Spacer {
+        if !matches!(key.item, ToolbarItem::Spacer | ToolbarItem::FlexibleSpacer) {
             let initial_opacity = self
                 .toolbar
                 .item_fade_in
