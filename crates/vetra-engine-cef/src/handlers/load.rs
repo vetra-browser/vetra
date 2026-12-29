@@ -8,6 +8,7 @@ use cef::{
     TransitionType, WrapLoadHandler, wrap_load_handler,
 };
 use std::sync::{Arc, Mutex};
+use tracing::debug;
 use vetra_core::TabId;
 
 pub(crate) fn is_main_cef_frame(frame: Option<&mut Frame>) -> bool {
@@ -38,12 +39,18 @@ wrap_load_handler! {
                     return;
                 }
             }
-            let _ = record_loading_state_change(
+            let changed = record_loading_state_change(
                 &self.shared,
                 self.tab_id,
                 is_loading != 0,
                 can_go_back != 0,
                 can_go_forward != 0,
+            );
+            debug!(
+                tab_id = ?self.tab_id,
+                is_loading = is_loading != 0,
+                changed,
+                "CEF on_loading_state_change"
             );
         }
 
@@ -81,6 +88,9 @@ wrap_load_handler! {
                 None
             };
             let _ = record_frame_load_start(&self.shared, self.tab_id, is_main, nav_caps);
+            if is_main {
+                debug!(tab_id = ?self.tab_id, "CEF main frame on_load_start");
+            }
             if is_main && let Some(b) = browser.as_deref() {
                 crate::engine::sync_browser_zoom_for_url(
                     &self.shared,
@@ -97,7 +107,7 @@ wrap_load_handler! {
             &self,
             browser: Option<&mut Browser>,
             frame: Option<&mut Frame>,
-            _http_status_code: ::std::os::raw::c_int,
+            http_status_code: ::std::os::raw::c_int,
         ) {
             let mut browser = browser;
             let (valid, should_release_media) = {
@@ -127,6 +137,13 @@ wrap_load_handler! {
                 None
             };
             let _ = record_frame_load_end(&self.shared, self.tab_id, is_main, nav_caps);
+            if is_main {
+                debug!(
+                    tab_id = ?self.tab_id,
+                    http_status_code,
+                    "CEF main frame on_load_end"
+                );
+            }
             if is_main && let Some(b) = browser.as_deref() {
                 crate::engine::sync_browser_zoom_for_url(
                     &self.shared,
@@ -143,7 +160,7 @@ wrap_load_handler! {
             &self,
             browser: Option<&mut Browser>,
             frame: Option<&mut Frame>,
-            _error_code: Errorcode,
+            error_code: Errorcode,
             _error_text: Option<&CefString>,
             _failed_url: Option<&CefString>,
         ) {
@@ -161,6 +178,13 @@ wrap_load_handler! {
                 None
             };
             let _ = record_frame_load_error(&self.shared, self.tab_id, is_main, nav_caps);
+            if is_main {
+                debug!(
+                    tab_id = ?self.tab_id,
+                    ?error_code,
+                    "CEF main frame on_load_error"
+                );
+            }
         }
     }
 }

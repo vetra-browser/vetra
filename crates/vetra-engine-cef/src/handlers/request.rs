@@ -7,10 +7,11 @@ use crate::state::{
 use crate::win32::{RecordedMouseGesture, take_recent_mouse_gesture_for_browser};
 use cef::rc::Rc;
 use cef::{
-    Browser, CefString, Frame, ImplRequestHandler, Request, RequestHandler, WindowOpenDisposition,
-    WrapRequestHandler, wrap_request_handler,
+    Browser, CefString, Frame, ImplRequest, ImplRequestHandler, Request, RequestHandler,
+    WindowOpenDisposition, WrapRequestHandler, wrap_request_handler,
 };
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use vetra_core::{LinkClickGesture, TabId};
 use vetra_engine::{EngineEvent, OpenTabDisposition};
 
@@ -86,6 +87,14 @@ pub(crate) fn handle_open_url_from_tab_with_gesture(
         return 1;
     }
     let trimmed = raw_url.trim();
+    if maybe_intercept_dropped_file_browse(shared, tab_id, true, trimmed, false, Instant::now()) {
+        tracing::debug!(
+            ?tab_id,
+            url = %trimmed,
+            "Opened dropped file from on_open_urlfrom_tab in new tab"
+        );
+        return 1;
+    }
     if !is_allowed_open_from_tab_url(trimmed) {
         tracing::debug!(
             ?tab_id,
@@ -109,6 +118,49 @@ pub(crate) fn handle_open_url_from_tab_with_gesture(
     1
 }
 
+pub(crate) const EXTERNAL_FILE_DROP_NAV_WINDOW: Duration = Duration::from_secs(60);
+
+pub(crate) fn maybe_intercept_dropped_file_browse(
+    shared: &Mutex<SharedState>,
+    tab_id: TabId,
+    is_main: bool,
+    url: &str,
+    is_link_transition: bool,
+    now: Instant,
+) -> bool {
+    if !is_main || is_link_transition {
+        return false;
+    }
+    let trimmed = url.trim();
+    if !trimmed
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"file://"))
+    {
+        return false;
+    }
+    let mut state = shared.lock().expect("cef state lock");
+    if state.shutting_down {
+        return false;
+    }
+    let Some(entered_at) = state.recent_file_drag_enter.get(&tab_id).copied() else {
+        return false;
+    };
+    if now.saturating_duration_since(entered_at) > EXTERNAL_FILE_DROP_NAV_WINDOW {
+        state.recent_file_drag_enter.remove(&tab_id);
+        return false;
+    }
+    state.recent_file_drag_enter.remove(&tab_id);
+    state.push_event_for_tab(
+        tab_id,
+        EngineEvent::ExternalFileDropped {
+            source_tab_id: tab_id,
+            url: trimmed.to_string(),
+        },
+    );
+    true
+}
+
 wrap_request_handler! {
     struct VetraRequestHandler {
         tab_id: TabId,
@@ -121,7 +173,7 @@ wrap_request_handler! {
             &self,
             browser: Option<&mut Browser>,
             frame: Option<&mut Frame>,
-            _request: Option<&mut Request>,
+            request: Option<&mut Request>,
             _user_gesture: ::std::os::raw::c_int,
             _is_redirect: ::std::os::raw::c_int,
         ) -> ::std::os::raw::c_int {
@@ -133,6 +185,31 @@ wrap_request_handler! {
                 }
             }
             let is_main = is_main_cef_frame(frame);
+            if is_main && let Some(req) = request.as_deref() {
+                let url = CefString::from(&req.url()).to_string();
+                let raw_tt: cef::sys::cef_transition_type_t = req.transition_type().into();
+                let tt_bits = raw_tt as u32;
+                let is_link_transition = (tt_bits
+                    & (cef::sys::cef_transition_type_t::TT_SOURCE_MASK as u32))
+                    == (cef::sys::cef_transition_type_t::TT_LINK as u32);
+                if maybe_intercept_dropped_file_browse(
+                    &self.shared,
+                    self.tab_id,
+                    is_main,
+                    &url,
+                    is_link_transition,
+                    Instant::now(),
+                ) {
+                    tracing::debug!(
+                        tab_id = ?self.tab_id,
+                        %url,
+                        transition = tt_bits,
+                        "Intercepted unhandled file drop navigation on page; opening in new tab"
+                    );
+                    notify_pump_wake_ui(&self.pump_wake);
+                    return 1;
+                }
+            }
             let nav_caps = if is_main {
                 browser_nav_caps(browser)
             } else {

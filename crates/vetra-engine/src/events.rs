@@ -181,6 +181,13 @@ pub enum EngineEvent {
     WebViewFocused {
         tab_id: TabId,
     },
+    ExternalFileDragEntered {
+        tab_id: TabId,
+    },
+    ExternalFileDropped {
+        source_tab_id: TabId,
+        url: String,
+    },
     ContextMenuRequested {
         tab_id: TabId,
         request: PageContextMenuRequest,

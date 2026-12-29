@@ -1412,3 +1412,151 @@ fn defers_background_tab_media_until_first_activated_or_policy_disabled() {
             .contains(&bg_disabled)
     );
 }
+
+#[test]
+fn intercepts_dropped_file_navigation_on_page_without_breaking_normal_links() {
+    use crate::handlers::request::{
+        EXTERNAL_FILE_DROP_NAV_WINDOW, maybe_intercept_dropped_file_browse,
+    };
+
+    let tab = TabId(77);
+    let shared = test_shared_state(&[]);
+    shared
+        .lock()
+        .unwrap()
+        .tab_hosts
+        .insert(tab, vetra_engine::EngineHostId(0));
+    let t0 = std::time::Instant::now();
+
+    // Without a preceding file drag enter, `file:///` navigation is NOT intercepted.
+    assert!(!maybe_intercept_dropped_file_browse(
+        &shared,
+        tab,
+        true,
+        "file:///D:/Downloads/demo.png",
+        false,
+        t0,
+    ));
+
+    // With a recent file drag enter:
+    shared
+        .lock()
+        .unwrap()
+        .recent_file_drag_enter
+        .insert(tab, t0);
+    // - Subframes, non-file URLs, and link clicks are ignored (preserving the drag marker).
+    assert!(!maybe_intercept_dropped_file_browse(
+        &shared,
+        tab,
+        false,
+        "file:///D:/Downloads/demo.png",
+        false,
+        t0,
+    ));
+    assert!(!maybe_intercept_dropped_file_browse(
+        &shared,
+        tab,
+        true,
+        "https://example.com/",
+        false,
+        t0,
+    ));
+    assert!(!maybe_intercept_dropped_file_browse(
+        &shared,
+        tab,
+        true,
+        "file:///D:/Downloads/demo.png",
+        true,
+        t0,
+    ));
+    // - Main-frame unhandled file drop navigation is intercepted and emits ExternalFileDropped.
+    assert!(maybe_intercept_dropped_file_browse(
+        &shared,
+        tab,
+        true,
+        "file:///D:/Downloads/demo.png",
+        false,
+        t0 + std::time::Duration::from_millis(500),
+    ));
+    {
+        let st = shared.lock().unwrap();
+        assert!(!st.recent_file_drag_enter.contains_key(&tab));
+        assert!(st.events.iter().any(|ev| matches!(
+            ev,
+            EngineEvent::ExternalFileDropped { source_tab_id, url }
+            if *source_tab_id == tab && url == "file:///D:/Downloads/demo.png"
+        )));
+    }
+
+    // Stale drag markers past EXTERNAL_FILE_DROP_NAV_WINDOW are ignored and cleaned up.
+    shared
+        .lock()
+        .unwrap()
+        .recent_file_drag_enter
+        .insert(tab, t0);
+    assert!(!maybe_intercept_dropped_file_browse(
+        &shared,
+        tab,
+        true,
+        "file:///D:/Downloads/demo.png",
+        false,
+        t0 + EXTERNAL_FILE_DROP_NAV_WINDOW + std::time::Duration::from_secs(1),
+    ));
+    assert!(
+        !shared
+            .lock()
+            .unwrap()
+            .recent_file_drag_enter
+            .contains_key(&tab)
+    );
+}
+
+#[test]
+fn open_url_from_tab_routes_dropped_file_to_new_tab_while_blocking_unsolicited_file_urls() {
+    use crate::handlers::request::handle_open_url_from_tab;
+    use cef::WindowOpenDisposition;
+
+    let tab = TabId(78);
+    let shared = test_shared_state(&[]);
+    shared
+        .lock()
+        .unwrap()
+        .tab_hosts
+        .insert(tab, vetra_engine::EngineHostId(0));
+
+    assert_eq!(
+        handle_open_url_from_tab(
+            &shared,
+            tab,
+            "file:///D:/Downloads/sample1.js",
+            WindowOpenDisposition::NEW_FOREGROUND_TAB,
+            true,
+        ),
+        1
+    );
+    assert!(
+        shared.lock().unwrap().events.is_empty(),
+        "unsolicited file:/// open_url_from_tab must remain blocked"
+    );
+
+    shared
+        .lock()
+        .unwrap()
+        .recent_file_drag_enter
+        .insert(tab, std::time::Instant::now());
+    assert_eq!(
+        handle_open_url_from_tab(
+            &shared,
+            tab,
+            "file:///D:/Downloads/sample1.js",
+            WindowOpenDisposition::NEW_FOREGROUND_TAB,
+            true,
+        ),
+        1
+    );
+    assert!(shared.lock().unwrap().events.iter().any(|ev| matches!(
+        ev,
+        EngineEvent::ExternalFileDropped { source_tab_id, url }
+        if *source_tab_id == tab && url == "file:///D:/Downloads/sample1.js"
+    )));
+}

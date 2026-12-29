@@ -375,6 +375,7 @@ pub(crate) struct SharedState {
     pub(crate) active_downloads: HashMap<u32, ActiveCefDownload>,
     pub(crate) active_context_menus: HashMap<TabId, ActiveCefContextMenu>,
     pub(crate) last_context_link_text: HashMap<TabId, String>,
+    pub(crate) recent_file_drag_enter: HashMap<TabId, std::time::Instant>,
     pub(crate) next_context_menu_id: u64,
     pub(crate) next_devtools_msg_id: i32,
     pub(crate) pending_devtools_registrations: HashMap<(TabId, i32), Registration>,
@@ -439,6 +440,7 @@ impl SharedState {
             active_downloads: HashMap::new(),
             active_context_menus: HashMap::new(),
             last_context_link_text: HashMap::new(),
+            recent_file_drag_enter: HashMap::new(),
             next_context_menu_id: 1,
             next_devtools_msg_id: 1,
             pending_devtools_registrations: HashMap::new(),
@@ -492,6 +494,7 @@ impl SharedState {
             self.js_dialog_counts.remove(&tab_id);
             self.suppressed_js_dialog_tabs.remove(&tab_id);
             self.last_context_link_text.remove(&tab_id);
+            self.recent_file_drag_enter.remove(&tab_id);
             regs.extend(self.take_tab_devtools_registrations(tab_id));
             if let Some(menu) = self.active_context_menus.remove(&tab_id) {
                 self.pending_cancel_context_menus.push(menu);

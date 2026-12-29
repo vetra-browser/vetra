@@ -781,6 +781,7 @@ impl CefRuntime {
             let stale_perms = state.take_tab_permission_prompts(tab_id);
             let stale_ctx_menu = state.active_context_menus.remove(&tab_id);
             state.last_context_link_text.remove(&tab_id);
+            state.recent_file_drag_enter.remove(&tab_id);
             let stale_regs = state.take_tab_devtools_registrations(tab_id);
             let recreating = state.pending_creates.contains(&tab_id);
             if !recreating {
@@ -1307,6 +1308,7 @@ fn clear_shutdown_maps(state: &mut SharedState) {
     state.pending_closes.clear();
     state.pending_user_closes.clear();
     state.last_context_link_text.clear();
+    state.recent_file_drag_enter.clear();
     state.completed_favicon_request_ids.clear();
     state.completed_suggest_request_hosts.clear();
     state.pending_drop_anonymous_ctx = false;

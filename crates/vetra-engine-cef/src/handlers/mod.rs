@@ -6,6 +6,7 @@
 pub(crate) mod context_menu;
 pub(crate) mod display;
 pub(crate) mod download;
+pub(crate) mod drag;
 pub(crate) mod favicon_fetch;
 pub(crate) mod focus;
 pub(crate) mod js_dialog;
@@ -23,8 +24,8 @@ use crate::app::{PumpWakeSlot, notify_pump_wake_ui};
 use crate::state::{SharedState, is_current_tab_browser};
 use cef::rc::Rc;
 use cef::{
-    Browser, CefString, Client, ContextMenuHandler, DisplayHandler, DownloadHandler, FocusHandler,
-    Frame, ImplClient, ImplFrame, ImplListValue, ImplProcessMessage, JsdialogHandler,
+    Browser, CefString, Client, ContextMenuHandler, DisplayHandler, DownloadHandler, DragHandler,
+    FocusHandler, Frame, ImplClient, ImplFrame, ImplListValue, ImplProcessMessage, JsdialogHandler,
     KeyboardHandler, LifeSpanHandler, LoadHandler, PermissionHandler, ProcessId, ProcessMessage,
     RequestHandler, WrapClient, wrap_client,
 };
@@ -42,6 +43,7 @@ struct ClientHandlers {
     js_dialog: JsdialogHandler,
     context_menu: ContextMenuHandler,
     download: DownloadHandler,
+    drag: DragHandler,
     permission: PermissionHandler,
 }
 
@@ -88,6 +90,10 @@ wrap_client! {
 
         fn download_handler(&self) -> Option<DownloadHandler> {
             Some(self.handlers.download.clone())
+        }
+
+        fn drag_handler(&self) -> Option<DragHandler> {
+            Some(self.handlers.drag.clone())
         }
 
         fn permission_handler(&self) -> Option<PermissionHandler> {
@@ -193,6 +199,7 @@ pub(crate) fn new_client(
         js_dialog: js_dialog::new(tab_id, shared.clone(), pump_wake.clone()),
         context_menu: context_menu::new(tab_id, shared.clone(), pump_wake.clone()),
         download: download::new(tab_id, shared.clone()),
+        drag: drag::new(tab_id, shared.clone(), pump_wake.clone()),
         permission: permission::new(tab_id, shared.clone(), pump_wake.clone()),
     };
     VetraClient::new(tab_id, shared, pump_wake, handlers)

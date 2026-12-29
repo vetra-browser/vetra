@@ -96,18 +96,33 @@ impl CefRuntime {
             EngineOp::Navigate { tab_id, url } => self.handle_navigate_op(tab_id, &url),
             EngineOp::GoBack { tab_id } => {
                 self.cancel_pending_js_dialog_for_tab(tab_id);
+                self.shared
+                    .lock()
+                    .expect("cef state lock")
+                    .recent_file_drag_enter
+                    .remove(&tab_id);
                 if let Some(browser) = self.browser_for_tab(tab_id) {
                     browser.go_back();
                 }
             }
             EngineOp::GoForward { tab_id } => {
                 self.cancel_pending_js_dialog_for_tab(tab_id);
+                self.shared
+                    .lock()
+                    .expect("cef state lock")
+                    .recent_file_drag_enter
+                    .remove(&tab_id);
                 if let Some(browser) = self.browser_for_tab(tab_id) {
                     browser.go_forward();
                 }
             }
             EngineOp::Reload { tab_id } => {
                 self.cancel_pending_js_dialog_for_tab(tab_id);
+                self.shared
+                    .lock()
+                    .expect("cef state lock")
+                    .recent_file_drag_enter
+                    .remove(&tab_id);
                 if let Some(browser) = self.browser_for_tab(tab_id) {
                     browser.reload();
                 }
@@ -264,6 +279,7 @@ impl CefRuntime {
         self.cancel_pending_js_dialog_for_tab(tab_id);
         let browser = {
             let mut state = self.shared.lock().expect("cef state lock");
+            state.recent_file_drag_enter.remove(&tab_id);
             if let Some(b) = state.browsers.get(&tab_id).cloned() {
                 Some(b)
             } else {
@@ -295,6 +311,7 @@ impl CefRuntime {
         self.cancel_pending_js_dialog_for_tab(tab_id);
         let browser = {
             let mut state = self.shared.lock().expect("cef state lock");
+            state.recent_file_drag_enter.remove(&tab_id);
             let live = state.browsers.get(&tab_id).cloned();
             if live.is_none() && state.pending_creates.contains(&tab_id) {
                 state.pending_reload_ignore_cache.insert(tab_id);
@@ -343,6 +360,11 @@ impl CefRuntime {
     fn handle_go_to_history_delta_op(&self, tab_id: TabId, delta: isize) {
         if delta != 0 {
             self.cancel_pending_js_dialog_for_tab(tab_id);
+            self.shared
+                .lock()
+                .expect("cef state lock")
+                .recent_file_drag_enter
+                .remove(&tab_id);
         }
         if let Some(browser) = self.browser_for_tab(tab_id) {
             match delta {
