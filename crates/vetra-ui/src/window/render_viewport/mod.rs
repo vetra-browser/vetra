@@ -374,7 +374,7 @@ impl VetraWindow {
     fn active_hovered_new_panel_slot(&self) -> Option<NewPanelDropSlot> {
         self.toolbar
             .drag
-            .filter(|d| d.dragging && !d.over_palette)
+            .filter(|d| d.dragging && !d.is_over_remove_zone())
             .and_then(|d| d.hovered_new_panel_slot)
             .or_else(|| {
                 self.toolbar

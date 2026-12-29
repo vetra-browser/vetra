@@ -1220,3 +1220,69 @@ fn customize_palette_anchor_clamps_inside_narrow_resized_viewport() {
         anchor.local_origin.1
     );
 }
+
+#[test]
+fn toolbar_drag_drop_target_treats_scrim_outside_panels_and_seams_as_remove_zone() {
+    use super::super::{
+        NewPanelDropSlot, ToolbarDragDropTarget, ToolbarDragState, resolve_toolbar_drag_drop_target,
+    };
+    use vetra_core::ToolbarItem;
+
+    let slot = NewPanelDropSlot {
+        edge: PanelEdge::Bottom,
+        edge_slot_idx: 0,
+    };
+
+    // Palette takes priority over scrim, seams, and panels.
+    assert_eq!(
+        resolve_toolbar_drag_drop_target(true, Some(slot), true, true),
+        ToolbarDragDropTarget::Palette
+    );
+    assert_eq!(
+        resolve_toolbar_drag_drop_target(true, None, false, false),
+        ToolbarDragDropTarget::Palette
+    );
+
+    // New-panel seam / empty-edge hint inside the scrim bounds creates a panel instead of removing.
+    assert_eq!(
+        resolve_toolbar_drag_drop_target(false, Some(slot), true, false),
+        ToolbarDragDropTarget::NewPanelSlot(slot)
+    );
+
+    // Dimmed background outside panels and new-panel drop slots removes the item.
+    assert_eq!(
+        resolve_toolbar_drag_drop_target(false, None, true, false),
+        ToolbarDragDropTarget::Scrim
+    );
+
+    // Staying inside an existing panel's hysteresis band keeps reordering/transferring active.
+    assert_eq!(
+        resolve_toolbar_drag_drop_target(false, None, true, true),
+        ToolbarDragDropTarget::PanelsOrOutside
+    );
+
+    // Moving completely outside the window (not over palette, seam, or scrim) does not remove.
+    assert_eq!(
+        resolve_toolbar_drag_drop_target(false, None, false, false),
+        ToolbarDragDropTarget::PanelsOrOutside
+    );
+
+    let make_drag = |over_palette: bool, over_scrim: bool| ToolbarDragState {
+        panel: 0,
+        index: 0,
+        item: ToolbarItem::Reload,
+        start_screen_x: 0,
+        start_screen_y: 0,
+        dragging: true,
+        suppress_click_popover: false,
+        current_x: 0.0,
+        dirty: false,
+        over_palette,
+        over_scrim,
+        hovered_new_panel_slot: None,
+    };
+    assert!(!make_drag(false, false).is_over_remove_zone());
+    assert!(make_drag(true, false).is_over_remove_zone());
+    assert!(make_drag(false, true).is_over_remove_zone());
+    assert!(make_drag(true, true).is_over_remove_zone());
+}

@@ -540,6 +540,7 @@ impl VetraWindow {
             dragging = drag.dragging,
             dirty = drag.dirty,
             over_palette = drag.over_palette,
+            over_scrim = drag.over_scrim,
             hovered_slot = ?drag.hovered_new_panel_slot,
             "finish_toolbar_drag"
         );
@@ -551,7 +552,7 @@ impl VetraWindow {
             cx.notify();
             return;
         }
-        if drag.over_palette {
+        if drag.is_over_remove_zone() {
             if let Some(snap) = pre_drag_snap {
                 self.push_customize_undo_snapshot(snap);
             }
@@ -772,12 +773,6 @@ impl VetraWindow {
         drag.current_x = cur_x;
 
         let over_palette = palette_hwnd != 0 && is_point_inside_hwnd_rect(palette_hwnd, sx, sy);
-        let over_palette_changed = over_palette != drag.over_palette;
-        if over_palette_changed {
-            drag.over_palette = over_palette;
-            self.set_customize_palette_drop_hover(over_palette, cx);
-        }
-
         let allow_seams = vetra_core::num::i32_to_f32((sy - drag.start_screen_y).abs())
             >= PANEL_SEAM_DRAG_MIN_DY_PX * scale;
         let redundant_panels = self.redundant_new_panel_positions(Some(drag.panel));
@@ -786,19 +781,43 @@ impl VetraWindow {
         } else {
             self.hit_test_new_panel_drop_slot(cur_y, allow_seams, &redundant_panels)
         };
+        let inside_scrim = !over_palette
+            && next_drop_slot.is_none()
+            && self.toolbar.scrim_hwnd != 0
+            && is_point_inside_hwnd_rect(self.toolbar.scrim_hwnd, sx, sy);
+        let over_existing_panel = inside_scrim
+            && self
+                .hit_test_existing_panel(cur_y, Some(drag.panel))
+                .is_some();
+        let drop_target = resolve_toolbar_drag_drop_target(
+            over_palette,
+            next_drop_slot,
+            inside_scrim,
+            over_existing_panel,
+        );
+        let over_scrim = drop_target == ToolbarDragDropTarget::Scrim;
+
+        let prev_over_remove = drag.is_over_remove_zone();
+        drag.over_palette = over_palette;
+        drag.over_scrim = over_scrim;
+        let remove_zone_changed = drag.is_over_remove_zone() != prev_over_remove;
+        if remove_zone_changed {
+            self.set_customize_palette_drop_hover(drag.is_over_remove_zone(), cx);
+        }
+
         let drop_slot_changed = next_drop_slot != drag.hovered_new_panel_slot;
         drag.hovered_new_panel_slot = next_drop_slot;
 
-        let layout_changed = if over_palette || next_drop_slot.is_some() {
-            false
-        } else {
+        let layout_changed = if drop_target == ToolbarDragDropTarget::PanelsOrOutside {
             self.step_toolbar_drag_layout(&mut drag, cur_x, cur_y)
+        } else {
+            false
         };
         self.toolbar.drag = Some(drag);
         if layout_changed {
             self.broadcast_settings_to_sibling_windows(cx);
         }
-        if over_palette_changed || drop_slot_changed || layout_changed {
+        if remove_zone_changed || drop_slot_changed || layout_changed {
             cx.notify();
         }
     }
@@ -864,6 +883,7 @@ impl VetraWindow {
             current_x: pointer_x,
             dirty: false,
             over_palette: false,
+            over_scrim: false,
             hovered_new_panel_slot: None,
         });
         let weak_this = cx.entity().downgrade();

@@ -108,14 +108,15 @@ use crate::text_input::{TextInputController, TextInputKeyOutcome};
 use crate::toolbar_drag::available_palette_items;
 use crate::toolbar_drag::{
     ChromePanel, CrossfadeGhost, NewPanelDropSlot, PANEL_SEAM_DRAG_MIN_DY_PX, PaletteDragState,
-    TOOLBAR_CROSSFADE_DURATION, TOOLBAR_DRAG_THRESHOLD_PX, ToolbarDragState, ToolbarFadeGhost,
-    ToolbarItemKey, ToolbarSlideOffset, available_palette_items_with_active_drag,
+    TOOLBAR_CROSSFADE_DURATION, TOOLBAR_DRAG_THRESHOLD_PX, ToolbarDragDropTarget, ToolbarDragState,
+    ToolbarFadeGhost, ToolbarItemKey, ToolbarSlideOffset, available_palette_items_with_active_drag,
     collect_panel_seam_positions, compute_toolbar_insert_index_by_key,
     compute_toolbar_reorder_by_key, compute_toolbar_sync_slide_deltas,
     detect_single_moved_strip_item, detect_single_moved_toolbar_item, global_panel_keys_for,
     hit_test_panel_seam_slot, is_redundant_new_panel_slot, is_toolbar_layout_default,
     predict_toolbar_panel_sync_lefts, predict_toolbar_slot_lefts_by_key,
-    resolve_toolbar_item_resting_x, toolbar_crossfade_progress, toolbar_customize_pulse,
+    resolve_toolbar_drag_drop_target, resolve_toolbar_item_resting_x, toolbar_crossfade_progress,
+    toolbar_customize_pulse,
 };
 use crate::window_placement::{
     BrowserWindowOptionsSpec, DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, PreFullscreenGeometry,

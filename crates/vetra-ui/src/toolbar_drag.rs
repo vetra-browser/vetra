@@ -147,6 +147,34 @@ pub(crate) fn hit_test_panel_seam_slot(
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ToolbarDragDropTarget {
+    Palette,
+    NewPanelSlot(NewPanelDropSlot),
+    Scrim,
+    PanelsOrOutside,
+}
+
+/// Resolves the active drop target for a dragged toolbar item so dropping on either the
+/// customization palette or the dimmed background (outside existing panels and new-panel drop
+/// slots) removes the item, while panel seams/hints and existing panels keep their own behavior.
+pub(crate) fn resolve_toolbar_drag_drop_target(
+    over_palette: bool,
+    new_panel_slot: Option<NewPanelDropSlot>,
+    inside_scrim: bool,
+    over_existing_panel: bool,
+) -> ToolbarDragDropTarget {
+    if over_palette {
+        ToolbarDragDropTarget::Palette
+    } else if let Some(slot) = new_panel_slot {
+        ToolbarDragDropTarget::NewPanelSlot(slot)
+    } else if inside_scrim && !over_existing_panel {
+        ToolbarDragDropTarget::Scrim
+    } else {
+        ToolbarDragDropTarget::PanelsOrOutside
+    }
+}
+
 #[expect(
     clippy::struct_excessive_bools,
     reason = "independent toolbar drag lifecycle and drop-target flags"
@@ -164,7 +192,14 @@ pub(crate) struct ToolbarDragState {
     pub(crate) current_x: f32,
     pub(crate) dirty: bool,
     pub(crate) over_palette: bool,
+    pub(crate) over_scrim: bool,
     pub(crate) hovered_new_panel_slot: Option<NewPanelDropSlot>,
+}
+
+impl ToolbarDragState {
+    pub(crate) const fn is_over_remove_zone(self) -> bool {
+        self.over_palette || self.over_scrim
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
