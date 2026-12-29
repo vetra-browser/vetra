@@ -135,10 +135,44 @@ fn render_site_info_indicator_pill(
     .active(site_info_open)
 }
 
+fn build_address_text_runs(
+    display_text: &str,
+    font: &gpui::Font,
+    primary_color: Hsla,
+    muted_color: Hsla,
+    url_display: Option<vetra_core::UrlDisplaySettings>,
+) -> Vec<TextRun> {
+    let Some(settings) = url_display.filter(|_| !display_text.is_empty()) else {
+        return vec![TextRun {
+            len: display_text.len(),
+            font: font.clone(),
+            color: primary_color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        }];
+    };
+    vetra_core::split_url_for_display_highlight(display_text, settings)
+        .into_iter()
+        .map(|seg| TextRun {
+            len: seg.range.len(),
+            font: font.clone(),
+            color: match seg.tone {
+                vetra_core::UrlDisplayTone::Primary => primary_color,
+                vetra_core::UrlDisplayTone::Muted => muted_color,
+            },
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        })
+        .collect()
+}
+
 impl ChromePanelRenderCtx<'_> {
-    fn render_address_text_canvas(&self) -> impl IntoElement {
+    fn render_address_text_canvas(&self, muted_color: Hsla) -> impl IntoElement {
         let strings = self.window_ref.settings.language.strings();
         let focused = !self.customizing && self.window_ref.address.focused;
+        let url_display = (!focused).then_some(self.window_ref.settings.url_display);
         let caret_active_at = self.window_ref.address.caret_active_at;
         let text_value = self.window_ref.address.input.text().to_string();
         let is_placeholder = !focused && text_value.is_empty();
@@ -163,18 +197,17 @@ impl ChromePanelRenderCtx<'_> {
                 } else {
                     text_style.color
                 };
-                let run = TextRun {
-                    len: display_text.len(),
-                    font: text_style.font(),
-                    color: text_color,
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                };
+                let runs = build_address_text_runs(
+                    &display_text,
+                    &text_style.font(),
+                    text_color,
+                    muted_color,
+                    if is_placeholder { None } else { url_display },
+                );
                 let line =
                     window
                         .text_system()
-                        .shape_line(display_text.clone(), font_size, &[run], None);
+                        .shape_line(display_text.clone(), font_size, &runs, None);
                 let delta_y = resolve_optical_baseline_delta(
                     line.ascent,
                     line.descent,
@@ -540,7 +573,7 @@ impl ChromePanelRenderCtx<'_> {
         let is_anonymous_window = self.window_ref.is_anonymous;
         let (show_site_info_indicator, site_info_reveal) =
             self.build_site_info_indicator_reveal(palette, window, cx);
-        let text_canvas = self.render_address_text_canvas();
+        let text_canvas = self.render_address_text_canvas(palette.text_secondary);
         let blocked_reveal = self.build_blocked_popups_badge_reveal(palette, window, cx);
         let zoom_reveal = self.build_page_zoom_badge_reveal(palette, window, cx);
         let anon_icon_color = palette.accent_border;
@@ -681,5 +714,49 @@ impl ChromePanelRenderCtx<'_> {
                 min_width_px: super::ADDRESS_BAR_MIN_WIDTH_PX + item_state.leading_gap,
             },
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn address_text_runs_highlight_according_to_url_display_settings() {
+        let font = gpui::font("Segoe UI");
+        let primary: Hsla = rgba(0xf0_f3_fa_ff).into();
+        let muted: Hsla = rgba(0x9c_a6_ba_ff).into();
+        let url = "https://www.example.com:8080/docs?a=1#top";
+
+        let highlighted = build_address_text_runs(
+            url,
+            &font,
+            primary,
+            muted,
+            Some(vetra_core::UrlDisplaySettings::default()),
+        );
+        assert_eq!(highlighted.len(), 3);
+        assert_eq!(highlighted[0].len, "https://www.".len());
+        assert_eq!(highlighted[0].color, muted);
+        assert_eq!(highlighted[1].len, "example.com:8080".len());
+        assert_eq!(highlighted[1].color, primary);
+        assert_eq!(highlighted[2].len, "/docs?a=1#top".len());
+        assert_eq!(highlighted[2].color, muted);
+
+        let plain = build_address_text_runs(url, &font, primary, muted, None);
+        assert_eq!(plain.len(), 1);
+        assert_eq!(plain[0].len, url.len());
+        assert_eq!(plain[0].color, primary);
+
+        let empty = build_address_text_runs(
+            "",
+            &font,
+            primary,
+            muted,
+            Some(vetra_core::UrlDisplaySettings::default()),
+        );
+        assert_eq!(empty.len(), 1);
+        assert_eq!(empty[0].len, 0);
+        assert_eq!(empty[0].color, primary);
     }
 }

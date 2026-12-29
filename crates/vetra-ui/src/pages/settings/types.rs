@@ -9,6 +9,7 @@ use vetra_core::{
     CloseTabActivation, HistoryRetention, IdleUnloadTimeout, Language, LinkClickBindings,
     LinkClickGesture, LinkOpenAction, PermissionDecision, SearchEngineCatalog, ShortcutAction,
     ShortcutBindings, SitePermission, SitePermissionGroup, SitePermissions, TabAudioIconPosition,
+    UrlDisplaySettings, UrlPart, UrlPartDisplayMode,
 };
 
 use super::super::{
@@ -56,6 +57,9 @@ pub type SearchEngineFieldClearHandler =
     Rc<dyn Fn(&SearchEngineEditorField, &mut Window, &mut App)>;
 pub type IdleUnloadTimeoutSelectHandler = Rc<dyn Fn(&IdleUnloadTimeout, &mut Window, &mut App)>;
 pub type CloseTabActivationSelectHandler = Rc<dyn Fn(&CloseTabActivation, &mut Window, &mut App)>;
+pub type UrlPartToggleHandler = Rc<dyn Fn(&UrlPart, &mut Window, &mut App)>;
+pub type UrlPartModeSelectHandler =
+    Rc<dyn Fn(&(UrlPart, UrlPartDisplayMode), &mut Window, &mut App)>;
 pub type ToggleLinkClickPickerHandler =
     Rc<dyn Fn(&(LinkOpenAction, Option<usize>), &mut Window, &mut App)>;
 pub type LinkClickPickerDismissHandler = Rc<dyn Fn(&MouseDownEvent, &mut Window, &mut App)>;
@@ -101,6 +105,40 @@ pub const fn close_tab_activation_label(
         CloseTabActivation::Right => s.close_tab_activation_right,
         CloseTabActivation::Left => s.close_tab_activation_left,
         CloseTabActivation::RecentlyUsed => s.close_tab_activation_recently_used,
+    }
+}
+
+#[must_use]
+pub const fn url_part_mode_label(mode: UrlPartDisplayMode, language: Language) -> &'static str {
+    let s = language.strings();
+    match mode {
+        UrlPartDisplayMode::Show => s.settings_url_part_mode_show,
+        UrlPartDisplayMode::Dim => s.settings_url_part_mode_dim,
+    }
+}
+
+#[must_use]
+pub const fn url_part_label(part: UrlPart, language: Language) -> &'static str {
+    let s = language.strings();
+    match part {
+        UrlPart::Scheme => s.settings_url_part_scheme_title,
+        UrlPart::Www => s.settings_url_part_www_title,
+        UrlPart::Port => s.settings_url_part_port_title,
+        UrlPart::Path => s.settings_url_part_path_title,
+        UrlPart::Query => s.settings_url_part_query_title,
+        UrlPart::Fragment => s.settings_url_part_fragment_title,
+    }
+}
+
+#[must_use]
+pub fn url_part_select_id(part: UrlPart) -> &'static str {
+    match part {
+        UrlPart::Scheme => "setting-url-part-scheme-select",
+        UrlPart::Www => "setting-url-part-www-select",
+        UrlPart::Port => "setting-url-part-port-select",
+        UrlPart::Path => "setting-url-part-path-select",
+        UrlPart::Query => "setting-url-part-query-select",
+        UrlPart::Fragment => "setting-url-part-fragment-select",
     }
 }
 pub type StartShortcutRecordHandler =
@@ -235,6 +273,8 @@ pub struct SettingsPageData {
     pub address_bar_inline_autocomplete: bool,
     pub address_bar_search_suggestions: bool,
     pub address_bar_search_suggestions_in_anonymous: bool,
+    pub url_display: UrlDisplaySettings,
+    pub open_url_part_select: Option<UrlPart>,
     pub animations: bool,
     pub system_window_frame: bool,
     pub restore_previous_tabs: bool,
@@ -305,6 +345,9 @@ pub struct SettingsPageActions {
     pub toggle_address_bar_inline_autocomplete: ClickHandler,
     pub toggle_address_bar_search_suggestions: ClickHandler,
     pub toggle_address_bar_search_suggestions_anonymous: ClickHandler,
+    pub toggle_url_part_select: UrlPartToggleHandler,
+    pub dismiss_url_part_select: SelectDismissHandler,
+    pub select_url_part_mode: UrlPartModeSelectHandler,
     pub toggle_animations: ClickHandler,
     pub toggle_system_window_frame: ClickHandler,
     pub toggle_restore_tabs: ClickHandler,

@@ -1,9 +1,13 @@
 use gpui::{IntoElement, SharedString, div, prelude::*, px};
-use vetra_core::{CloseTabActivation, IdleUnloadTimeout, Language};
+use vetra_core::{
+    CloseTabActivation, IdleUnloadTimeout, Language, UrlDisplaySettings, UrlDisplayTone, UrlPart,
+    UrlPartDisplayMode,
+};
 
 use super::types::{
-    CloseTabActivationSelectHandler, IdleUnloadTimeoutSelectHandler, close_tab_activation_label,
-    idle_unload_timeout_label,
+    CloseTabActivationSelectHandler, IdleUnloadTimeoutSelectHandler, UrlPartModeSelectHandler,
+    UrlPartToggleHandler, close_tab_activation_label, idle_unload_timeout_label, url_part_label,
+    url_part_mode_label, url_part_select_id,
 };
 use super::{render_section_heading, settings_indented_row_collapse, settings_row_collapse};
 use crate::pages::{SelectDismissHandler, SettingsSearchMatches};
@@ -24,10 +28,13 @@ pub(super) struct AddressBarSectionInput {
     pub show_inline_autocomplete: bool,
     pub show_search_suggestions: bool,
     pub show_search_suggestions_anonymous: bool,
+    pub show_url_parts: [bool; 6],
     pub history_suggestions: bool,
     pub inline_autocomplete: bool,
     pub search_suggestions: bool,
     pub search_suggestions_in_anonymous: bool,
+    pub url_display: UrlDisplaySettings,
+    pub open_url_part_select: Option<UrlPart>,
 }
 
 pub(super) struct AddressBarSectionActions {
@@ -35,6 +42,9 @@ pub(super) struct AddressBarSectionActions {
     pub inline_autocomplete: ClickHandler,
     pub search_suggestions: ClickHandler,
     pub search_suggestions_anonymous: ClickHandler,
+    pub toggle_url_part_select: UrlPartToggleHandler,
+    pub dismiss_url_part_select: SelectDismissHandler,
+    pub select_url_part_mode: UrlPartModeSelectHandler,
 }
 
 impl AddressBarSectionInput {
@@ -53,12 +63,165 @@ impl AddressBarSectionInput {
             show_search_suggestions: matches.address_bar_search_suggestions
                 || (is_searching && matches.address_bar_search_suggestions_anonymous),
             show_search_suggestions_anonymous: matches.address_bar_search_suggestions_anonymous,
+            show_url_parts: matches.address_bar_url_parts,
             history_suggestions: data.address_bar_history_suggestions,
             inline_autocomplete: data.address_bar_inline_autocomplete,
             search_suggestions: data.address_bar_search_suggestions,
             search_suggestions_in_anonymous: data.address_bar_search_suggestions_in_anonymous,
+            url_display: data.url_display,
+            open_url_part_select: data.open_url_part_select,
         }
     }
+}
+
+struct UrlPartSelectSpec<'a> {
+    part: UrlPart,
+    current: UrlPartDisplayMode,
+    open: bool,
+    language: Language,
+    palette: &'a UiPalette,
+    on_toggle: &'a UrlPartToggleHandler,
+    on_dismiss: SelectDismissHandler,
+    on_select: &'a UrlPartModeSelectHandler,
+}
+
+fn build_url_part_select(spec: UrlPartSelectSpec<'_>) -> Select {
+    let part = spec.part;
+    let select_id = url_part_select_id(part);
+    let toggle_cb = spec.on_toggle.clone();
+    let mut control = Select::new(select_id, spec.open)
+        .palette(*spec.palette)
+        .on_toggle(move |_, window, cx| toggle_cb(&part, window, cx))
+        .on_dismiss(spec.on_dismiss);
+    for candidate in UrlPartDisplayMode::ALL {
+        let opt_id = SharedString::from(format!(
+            "setting-url-part-{}-{}",
+            part.config_key(),
+            candidate.config_key()
+        ));
+        let cb = spec.on_select.clone();
+        control = control.option(
+            SelectOption::new(
+                opt_id,
+                url_part_mode_label(candidate, spec.language),
+                candidate == spec.current,
+            )
+            .on_click(move |_, window, cx| cb(&(part, candidate), window, cx)),
+        );
+    }
+    control
+}
+
+fn url_part_row_id(part: UrlPart) -> &'static str {
+    match part {
+        UrlPart::Scheme => "search-row-url-part-scheme",
+        UrlPart::Www => "search-row-url-part-www",
+        UrlPart::Port => "search-row-url-part-port",
+        UrlPart::Path => "search-row-url-part-path",
+        UrlPart::Query => "search-row-url-part-query",
+        UrlPart::Fragment => "search-row-url-part-fragment",
+    }
+}
+
+#[cfg(test)]
+pub(crate) const URL_PREVIEW_SAMPLE: &str = "https://www.example.com:8080/docs/page?a=1#section";
+#[cfg(not(test))]
+const URL_PREVIEW_SAMPLE: &str = "https://www.example.com:8080/docs/page?a=1#section";
+
+#[cfg(test)]
+pub(crate) fn url_parts_preview_segments(
+    url_display: UrlDisplaySettings,
+) -> Vec<(&'static str, UrlDisplayTone)> {
+    vetra_core::split_url_for_display_highlight(URL_PREVIEW_SAMPLE, url_display)
+        .into_iter()
+        .map(|seg| (&URL_PREVIEW_SAMPLE[seg.range], seg.tone))
+        .collect()
+}
+
+fn build_url_parts_preview(
+    url_display: UrlDisplaySettings,
+    palette: &UiPalette,
+) -> impl IntoElement + use<> {
+    let segments = vetra_core::split_url_for_display_highlight(URL_PREVIEW_SAMPLE, url_display);
+    let mut row = div()
+        .id("setting-url-parts-preview")
+        .debug_selector(|| "setting-url-parts-preview".to_string())
+        .w_full()
+        .mb(px(8.0))
+        .px(px(12.0))
+        .py(px(10.0))
+        .rounded(px(8.0))
+        .bg(palette.card_bg)
+        .border_1()
+        .border_color(palette.card_border)
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .text_size(px(14.0))
+        .line_height(px(20.0));
+    for segment in segments {
+        let color = match segment.tone {
+            UrlDisplayTone::Primary => palette.text_primary,
+            UrlDisplayTone::Muted => palette.text_secondary,
+        };
+        let text = SharedString::from(URL_PREVIEW_SAMPLE[segment.range].to_string());
+        row = row.child(div().text_color(color).child(text));
+    }
+    row
+}
+
+fn render_url_parts_group(
+    input: &AddressBarSectionInput,
+    on_toggle: &UrlPartToggleHandler,
+    on_dismiss: SelectDismissHandler,
+    on_select: &UrlPartModeSelectHandler,
+) -> impl IntoElement + use<> {
+    let palette = input.palette;
+    let language = input.language;
+    let s = language.strings();
+    let url_display = input.url_display;
+    let show_any = input.show_url_parts.iter().any(|&v| v);
+    let mut rows = Vec::with_capacity(UrlPart::ALL.len());
+    let mut dismiss_slot = Some(on_dismiss);
+    for (idx, part) in UrlPart::ALL.into_iter().enumerate() {
+        let visible = input.show_url_parts[idx];
+        let row_id = url_part_row_id(part);
+        let setting_id = SharedString::from(format!("setting-url-part-{}", part.config_key()));
+        let dismiss_cb = dismiss_slot
+            .take()
+            .unwrap_or_else(|| Box::new(|_, _, _| {}));
+        let select = build_url_part_select(UrlPartSelectSpec {
+            part,
+            current: url_display.mode(part),
+            open: input.open_url_part_select == Some(part),
+            language,
+            palette: &palette,
+            on_toggle,
+            on_dismiss: dismiss_cb,
+            on_select,
+        });
+        rows.push(settings_row_collapse(row_id, visible, move || {
+            SettingRow::new(setting_id, url_part_label(part, language), select).palette(palette)
+        }));
+    }
+    AnimatedCollapse::new("search-address-bar-group-url-parts", show_any, move || {
+        let mut col =
+            div()
+                .w_full()
+                .pt(px(10.0))
+                .flex()
+                .flex_col()
+                .child(div().pb(px(8.0)).child(
+                    SectionHeader::new(s.settings_address_bar_url_parts_group).palette(palette),
+                ))
+                .child(build_url_parts_preview(url_display, &palette));
+        for row in rows {
+            col = col.child(row);
+        }
+        col
+    })
+    .fast(true)
 }
 
 pub(super) fn render_address_bar_section(
@@ -75,6 +238,12 @@ pub(super) fn render_address_bar_section(
     let inline_autocomplete = input.inline_autocomplete;
     let search_suggestions = input.search_suggestions;
     let search_suggestions_in_anonymous = input.search_suggestions_in_anonymous;
+    let url_parts_group = render_url_parts_group(
+        input,
+        &actions.toggle_url_part_select,
+        actions.dismiss_url_part_select,
+        &actions.select_url_part_mode,
+    );
     AnimatedCollapse::new("search-section-address-bar", input.visible, move || {
         div()
             .w_full()
@@ -143,6 +312,7 @@ pub(super) fn render_address_bar_section(
                     .on_click(actions.search_suggestions_anonymous)
                 },
             ))
+            .child(url_parts_group)
     })
     .fast(true)
 }

@@ -96,6 +96,7 @@ pub(crate) struct SettingsSearchMatches {
     pub address_bar_inline_autocomplete: bool,
     pub address_bar_search_suggestions: bool,
     pub address_bar_search_suggestions_anonymous: bool,
+    pub address_bar_url_parts: [bool; 6],
     pub tabs_restore_on_startup: bool,
     pub tabs_unload_bg_on_startup: bool,
     pub tabs_defer_bg_media: bool,
@@ -142,6 +143,7 @@ impl SettingsSearchMatches {
             || self.address_bar_inline_autocomplete
             || self.address_bar_search_suggestions
             || self.address_bar_search_suggestions_anonymous
+            || self.address_bar_url_parts.iter().any(|&v| v)
     }
 
     pub fn has_tabs(&self) -> bool {
@@ -535,6 +537,83 @@ impl SettingsSearchMatcher<'_> {
             "инкогнито",
             "приватный",
         ]);
+        self.fill_address_bar_url_parts(out);
+    }
+
+    fn fill_address_bar_url_parts(&self, out: &mut SettingsSearchMatches) {
+        let s = self.language.strings();
+        let title = s.settings_section_address_bar;
+        let group = s.settings_address_bar_url_parts_group;
+        let part_keywords: [&[&str]; 6] = [
+            &[
+                title,
+                group,
+                s.settings_url_part_scheme_title,
+                "protocol",
+                "scheme",
+                "https",
+                "http",
+                "протокол",
+                "схема",
+                "приглушать",
+                "скрывать",
+            ],
+            &[
+                title,
+                group,
+                s.settings_url_part_www_title,
+                "www",
+                "prefix",
+                "префикс",
+                "приглушать",
+                "скрывать",
+            ],
+            &[
+                title,
+                group,
+                s.settings_url_part_port_title,
+                "port",
+                "порт",
+                "приглушать",
+                "скрывать",
+            ],
+            &[
+                title,
+                group,
+                s.settings_url_part_path_title,
+                "path",
+                "путь",
+                "приглушать",
+                "скрывать",
+            ],
+            &[
+                title,
+                group,
+                s.settings_url_part_query_title,
+                "query",
+                "parameters",
+                "params",
+                "параметры",
+                "запрос",
+                "приглушать",
+                "скрывать",
+            ],
+            &[
+                title,
+                group,
+                s.settings_url_part_fragment_title,
+                "fragment",
+                "hash",
+                "anchor",
+                "якорь",
+                "хэш",
+                "приглушать",
+                "скрывать",
+            ],
+        ];
+        for (slot, keywords) in out.address_bar_url_parts.iter_mut().zip(part_keywords) {
+            *slot = self.matches(keywords);
+        }
     }
 
     fn fill_tabs(&self, out: &mut SettingsSearchMatches) {

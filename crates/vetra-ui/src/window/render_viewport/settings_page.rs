@@ -8,6 +8,38 @@ struct SettingsViewInputs {
     site_favicons: HashMap<String, Arc<RenderImage>>,
 }
 
+struct AddressBarSettingsCallbacks {
+    history_suggestions: crate::widgets::ClickHandler,
+    inline_autocomplete: crate::widgets::ClickHandler,
+    search_suggestions: crate::widgets::ClickHandler,
+    search_suggestions_anonymous: crate::widgets::ClickHandler,
+    toggle_url_part_select: crate::pages::UrlPartToggleHandler,
+    dismiss_url_part_select: crate::pages::SelectDismissHandler,
+    select_url_part_mode: crate::pages::UrlPartModeSelectHandler,
+}
+
+struct SearchEngineSettingsCallbacks {
+    inspect: crate::pages::SearchEngineIdHandler,
+    set_default: crate::pages::SearchEngineIdHandler,
+    start_add: crate::widgets::ClickHandler,
+    restore_defaults: crate::widgets::ClickHandler,
+    field_mouse_down: crate::pages::SearchEngineFieldMouseDownHandler,
+    clear_field: crate::pages::SearchEngineFieldClearHandler,
+    delete: crate::widgets::ClickHandler,
+    cancel_edit: crate::widgets::ClickHandler,
+    save_edit: crate::widgets::ClickHandler,
+}
+
+struct LinkClickSettingsCallbacks {
+    toggle_picker: crate::pages::ToggleLinkClickPickerHandler,
+    dismiss_picker: crate::pages::LinkClickPickerDismissHandler,
+    select_gesture: crate::pages::SelectLinkClickGestureHandler,
+    remove_gesture: crate::pages::RemoveLinkClickGestureHandler,
+    reset_action: crate::pages::ResetLinkClickActionHandler,
+    confirm_conflict: crate::widgets::ClickHandler,
+    cancel_edit: crate::widgets::ClickHandler,
+}
+
 struct TabSettingsCallbacks {
     toggle_auto_load_unloaded: crate::widgets::ClickHandler,
     toggle_idle_unload_select: crate::widgets::ClickHandler,
@@ -136,6 +168,11 @@ impl VetraWindow {
             address_bar_search_suggestions: s.address_bar_search_suggestions,
             address_bar_search_suggestions_in_anonymous: s
                 .address_bar_search_suggestions_in_anonymous,
+            url_display: s.url_display,
+            open_url_part_select: vetra_core::UrlPart::ALL.into_iter().find(|&part| {
+                self.select_state
+                    .is_open(crate::pages::url_part_select_id(part))
+            }),
             animations: s.animations,
             system_window_frame: s.system_window_frame,
             restore_previous_tabs: s.restore_previous_tabs,
@@ -867,6 +904,28 @@ impl VetraWindow {
         );
     }
 
+    fn handle_toggle_url_part_select(
+        &mut self,
+        part: vetra_core::UrlPart,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.cancel_active_shortcut_recording();
+        self.select_state
+            .toggle(crate::pages::url_part_select_id(part));
+        cx.notify();
+    }
+
+    fn handle_select_url_part_mode(
+        &mut self,
+        part: vetra_core::UrlPart,
+        mode: vetra_core::UrlPartDisplayMode,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_state.dismiss();
+        self.set_url_part_display_mode(part, mode, cx);
+    }
+
     fn toggle_unload_bg(&mut self, _: &gpui::ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.set_unload_background_tabs_on_startup(
             !self.settings.unload_background_tabs_on_startup,
@@ -1092,8 +1151,67 @@ impl VetraWindow {
         }
     }
 
+    fn build_address_bar_settings_callbacks(cx: &mut Context<Self>) -> AddressBarSettingsCallbacks {
+        AddressBarSettingsCallbacks {
+            history_suggestions: box_cb(cx, Self::toggle_addr_hist_sugg),
+            inline_autocomplete: box_cb(cx, Self::toggle_addr_inline),
+            search_suggestions: box_cb(cx, Self::toggle_addr_search),
+            search_suggestions_anonymous: box_cb(cx, Self::toggle_addr_anon),
+            toggle_url_part_select: rc_cb(cx, |w, &part, win, cx| {
+                w.handle_toggle_url_part_select(part, win, cx);
+            }),
+            dismiss_url_part_select: box_cb(cx, Self::on_cfg_dismiss_sel),
+            select_url_part_mode: rc_cb(cx, |w, &(part, mode), _, cx| {
+                w.handle_select_url_part_mode(part, mode, cx);
+            }),
+        }
+    }
+
+    fn build_search_engine_settings_callbacks(
+        cx: &mut Context<Self>,
+    ) -> SearchEngineSettingsCallbacks {
+        SearchEngineSettingsCallbacks {
+            inspect: rc_cb(cx, Self::handle_inspect_search_engine),
+            set_default: rc_cb(cx, Self::handle_set_default_search_engine),
+            start_add: box_cb(cx, Self::on_cfg_start_add_se),
+            restore_defaults: box_cb(cx, Self::on_cfg_restore_se),
+            field_mouse_down: rc_cb(cx, Self::on_cfg_se_field_down),
+            clear_field: rc_cb(cx, |w, &f, win, cx| {
+                w.handle_clear_search_engine_field(f, win, cx);
+            }),
+            delete: box_cb(cx, Self::on_cfg_del_se),
+            cancel_edit: box_cb(cx, Self::on_cfg_cancel_se),
+            save_edit: box_cb(cx, Self::on_cfg_save_se),
+        }
+    }
+
+    fn build_link_click_settings_callbacks(cx: &mut Context<Self>) -> LinkClickSettingsCallbacks {
+        LinkClickSettingsCallbacks {
+            toggle_picker: rc_cb(cx, |w, &(a, i), win, cx| {
+                w.handle_toggle_link_click_picker(a, i, win, cx);
+            }),
+            dismiss_picker: rc_cb(cx, Self::on_cfg_dismiss_lc),
+            select_gesture: rc_cb(cx, |w, &(a, i, g), _, cx| {
+                w.handle_select_link_click_gesture(a, i, g, cx);
+            }),
+            remove_gesture: rc_cb(cx, |w, &(a, i), _, cx| {
+                w.handle_remove_link_click_gesture(a, i, cx);
+            }),
+            reset_action: rc_cb(cx, |w, &a, _, cx| {
+                w.handle_reset_link_click_action(a, cx);
+            }),
+            confirm_conflict: box_cb(cx, Self::on_cfg_confirm_lc),
+            cancel_edit: box_cb(cx, |w, _, _, cx| {
+                w.handle_cancel_link_click_edit(cx);
+            }),
+        }
+    }
+
     fn build_settings_page_actions(cx: &mut Context<Self>) -> SettingsPageActions {
+        let se = Self::build_search_engine_settings_callbacks(cx);
+        let addr = Self::build_address_bar_settings_callbacks(cx);
         let tabs = Self::build_tab_settings_callbacks(cx);
+        let lc = Self::build_link_click_settings_callbacks(cx);
         SettingsPageActions {
             select_section: rc_cb(cx, |w, &(s, d), win, cx| {
                 w.handle_settings_select_section(s, d, win, cx);
@@ -1103,21 +1221,22 @@ impl VetraWindow {
             toggle_language_select: box_cb(cx, Self::toggle_lang_sel),
             dismiss_language_select: box_cb(cx, Self::on_cfg_dismiss_sel),
             select_language: rc_cb(cx, |w, &l, win, cx| w.handle_select_language(l, win, cx)),
-            inspect_search_engine: rc_cb(cx, Self::handle_inspect_search_engine),
-            set_default_search_engine: rc_cb(cx, Self::handle_set_default_search_engine),
-            start_add_search_engine: box_cb(cx, Self::on_cfg_start_add_se),
-            restore_default_search_engines: box_cb(cx, Self::on_cfg_restore_se),
-            search_engine_field_mouse_down: rc_cb(cx, Self::on_cfg_se_field_down),
-            clear_search_engine_field: rc_cb(cx, |w, &f, win, cx| {
-                w.handle_clear_search_engine_field(f, win, cx);
-            }),
-            delete_search_engine: box_cb(cx, Self::on_cfg_del_se),
-            cancel_search_engine_edit: box_cb(cx, Self::on_cfg_cancel_se),
-            save_search_engine_edit: box_cb(cx, Self::on_cfg_save_se),
-            toggle_address_bar_history_suggestions: box_cb(cx, Self::toggle_addr_hist_sugg),
-            toggle_address_bar_inline_autocomplete: box_cb(cx, Self::toggle_addr_inline),
-            toggle_address_bar_search_suggestions: box_cb(cx, Self::toggle_addr_search),
-            toggle_address_bar_search_suggestions_anonymous: box_cb(cx, Self::toggle_addr_anon),
+            inspect_search_engine: se.inspect,
+            set_default_search_engine: se.set_default,
+            start_add_search_engine: se.start_add,
+            restore_default_search_engines: se.restore_defaults,
+            search_engine_field_mouse_down: se.field_mouse_down,
+            clear_search_engine_field: se.clear_field,
+            delete_search_engine: se.delete,
+            cancel_search_engine_edit: se.cancel_edit,
+            save_search_engine_edit: se.save_edit,
+            toggle_address_bar_history_suggestions: addr.history_suggestions,
+            toggle_address_bar_inline_autocomplete: addr.inline_autocomplete,
+            toggle_address_bar_search_suggestions: addr.search_suggestions,
+            toggle_address_bar_search_suggestions_anonymous: addr.search_suggestions_anonymous,
+            toggle_url_part_select: addr.toggle_url_part_select,
+            dismiss_url_part_select: addr.dismiss_url_part_select,
+            select_url_part_mode: addr.select_url_part_mode,
             toggle_animations: box_cb(cx, Self::on_cfg_animations),
             toggle_system_window_frame: box_cb(cx, Self::on_cfg_sys_frame),
             toggle_restore_tabs: box_cb(cx, Self::on_cfg_restore),
@@ -1143,23 +1262,13 @@ impl VetraWindow {
             toggle_middle_click_close_tab: box_cb(cx, Self::toggle_mid_close),
             toggle_tab_drag_reorder: box_cb(cx, Self::toggle_tab_drag),
             toggle_tab_bar_wheel_scroll: box_cb(cx, Self::toggle_tab_wheel),
-            toggle_link_click_picker: rc_cb(cx, |w, &(a, i), win, cx| {
-                w.handle_toggle_link_click_picker(a, i, win, cx);
-            }),
-            dismiss_link_click_picker: rc_cb(cx, Self::on_cfg_dismiss_lc),
-            select_link_click_gesture: rc_cb(cx, |w, &(a, i, g), _, cx| {
-                w.handle_select_link_click_gesture(a, i, g, cx);
-            }),
-            remove_link_click_gesture: rc_cb(cx, |w, &(a, i), _, cx| {
-                w.handle_remove_link_click_gesture(a, i, cx);
-            }),
-            reset_link_click_action: rc_cb(cx, |w, &a, _, cx| {
-                w.handle_reset_link_click_action(a, cx);
-            }),
-            confirm_link_click_conflict: box_cb(cx, Self::on_cfg_confirm_lc),
-            cancel_link_click_edit: box_cb(cx, |w, _, _, cx| {
-                w.handle_cancel_link_click_edit(cx);
-            }),
+            toggle_link_click_picker: lc.toggle_picker,
+            dismiss_link_click_picker: lc.dismiss_picker,
+            select_link_click_gesture: lc.select_gesture,
+            remove_link_click_gesture: lc.remove_gesture,
+            reset_link_click_action: lc.reset_action,
+            confirm_link_click_conflict: lc.confirm_conflict,
+            cancel_link_click_edit: lc.cancel_edit,
             start_record_shortcut: rc_cb(cx, |w, &(a, i), win, cx| {
                 w.handle_start_record_shortcut(a, i, win, cx);
             }),

@@ -792,6 +792,356 @@ pub fn format_url_for_display(url: &str) -> String {
     format!("{scheme}://{userinfo_prefix}{display_host}{port_suffix}{display_suffix}")
 }
 
+/// Visual emphasis tone for a display segment inside the address bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UrlDisplayTone {
+    /// Host / domain, local filename, or entire non-URL text.
+    Primary,
+    /// Dimmed URL component (or userinfo for security).
+    Muted,
+}
+
+/// Display mode for an individual configurable URL part in the address bar.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum UrlPartDisplayMode {
+    Show,
+    #[default]
+    Dim,
+}
+
+impl UrlPartDisplayMode {
+    pub const ALL: [Self; 2] = [Self::Show, Self::Dim];
+
+    #[must_use]
+    pub const fn config_key(self) -> &'static str {
+        match self {
+            Self::Show => "show",
+            Self::Dim => "dim",
+        }
+    }
+
+    #[must_use]
+    pub fn parse_config_key(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "show" | "normal" | "visible" => Some(Self::Show),
+            "dim" | "muted" => Some(Self::Dim),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn tone(self) -> UrlDisplayTone {
+        match self {
+            Self::Show => UrlDisplayTone::Primary,
+            Self::Dim => UrlDisplayTone::Muted,
+        }
+    }
+}
+
+/// Configurable URL component in the address bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum UrlPart {
+    Scheme,
+    Www,
+    Port,
+    Path,
+    Query,
+    Fragment,
+}
+
+impl UrlPart {
+    pub const ALL: [Self; 6] = [
+        Self::Scheme,
+        Self::Www,
+        Self::Port,
+        Self::Path,
+        Self::Query,
+        Self::Fragment,
+    ];
+
+    #[must_use]
+    pub const fn config_key(self) -> &'static str {
+        match self {
+            Self::Scheme => "scheme",
+            Self::Www => "www",
+            Self::Port => "port",
+            Self::Path => "path",
+            Self::Query => "query",
+            Self::Fragment => "fragment",
+        }
+    }
+}
+
+/// Per-part display configuration for unfocused URLs in the address bar.
+///
+/// Userinfo (`user:pass@`) is always dimmed for security.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct UrlDisplaySettings {
+    pub scheme: UrlPartDisplayMode,
+    pub www: UrlPartDisplayMode,
+    pub port: UrlPartDisplayMode,
+    pub path: UrlPartDisplayMode,
+    pub query: UrlPartDisplayMode,
+    pub fragment: UrlPartDisplayMode,
+}
+
+impl Default for UrlDisplaySettings {
+    fn default() -> Self {
+        Self {
+            scheme: UrlPartDisplayMode::Dim,
+            www: UrlPartDisplayMode::Dim,
+            port: UrlPartDisplayMode::Show,
+            path: UrlPartDisplayMode::Dim,
+            query: UrlPartDisplayMode::Dim,
+            fragment: UrlPartDisplayMode::Dim,
+        }
+    }
+}
+
+impl UrlDisplaySettings {
+    #[must_use]
+    pub const fn mode(self, part: UrlPart) -> UrlPartDisplayMode {
+        match part {
+            UrlPart::Scheme => self.scheme,
+            UrlPart::Www => self.www,
+            UrlPart::Port => self.port,
+            UrlPart::Path => self.path,
+            UrlPart::Query => self.query,
+            UrlPart::Fragment => self.fragment,
+        }
+    }
+
+    pub const fn set_mode(&mut self, part: UrlPart, mode: UrlPartDisplayMode) {
+        match part {
+            UrlPart::Scheme => self.scheme = mode,
+            UrlPart::Www => self.www = mode,
+            UrlPart::Port => self.port = mode,
+            UrlPart::Path => self.path = mode,
+            UrlPart::Query => self.query = mode,
+            UrlPart::Fragment => self.fragment = mode,
+        }
+    }
+}
+
+/// Byte-range slice of a displayed URL paired with its visual tone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UrlDisplaySegment {
+    pub range: std::ops::Range<usize>,
+    pub tone: UrlDisplayTone,
+}
+
+fn push_url_segment(
+    segments: &mut Vec<UrlDisplaySegment>,
+    start: usize,
+    end: usize,
+    tone: UrlDisplayTone,
+) {
+    if start >= end {
+        return;
+    }
+    if let Some(last) = segments.last_mut()
+        && last.tone == tone
+        && last.range.end == start
+    {
+        last.range.end = end;
+        return;
+    }
+    segments.push(UrlDisplaySegment {
+        range: start..end,
+        tone,
+    });
+}
+
+fn push_url_suffix_segments(
+    segments: &mut Vec<UrlDisplaySegment>,
+    text: &str,
+    suffix_start: usize,
+    settings: UrlDisplaySettings,
+) {
+    let suffix = &text[suffix_start..];
+    if suffix.is_empty() {
+        return;
+    }
+    let frag_rel = suffix.find('#');
+    let before_frag = frag_rel.map_or(suffix, |idx| &suffix[..idx]);
+    let query_rel = before_frag.find('?');
+
+    let path_end = suffix_start + query_rel.unwrap_or(before_frag.len());
+    push_url_segment(segments, suffix_start, path_end, settings.path.tone());
+    if let Some(q_rel) = query_rel {
+        let query_start = suffix_start + q_rel;
+        let query_end = suffix_start + before_frag.len();
+        push_url_segment(segments, query_start, query_end, settings.query.tone());
+    }
+    if let Some(f_rel) = frag_rel {
+        push_url_segment(
+            segments,
+            suffix_start + f_rel,
+            text.len(),
+            settings.fragment.tone(),
+        );
+    }
+}
+
+fn split_file_url_highlight(
+    text: &str,
+    rest_offset: usize,
+    after_scheme: &str,
+    settings: UrlDisplaySettings,
+) -> Option<Vec<UrlDisplaySegment>> {
+    let after_slash = after_scheme.strip_prefix('/')?;
+    let prefix_end = rest_offset + 1;
+    if prefix_end >= text.len() {
+        return None;
+    }
+    let mut segments = Vec::with_capacity(3);
+    push_url_segment(&mut segments, 0, prefix_end, settings.scheme.tone());
+
+    let trimmed_dir = after_slash.strip_suffix('/');
+    if trimmed_dir.is_none()
+        && let Some(slash_pos) = after_slash.rfind('/')
+    {
+        let name_start = prefix_end + slash_pos + 1;
+        if name_start < text.len() {
+            push_url_segment(&mut segments, prefix_end, name_start, settings.path.tone());
+            push_url_segment(
+                &mut segments,
+                name_start,
+                text.len(),
+                UrlDisplayTone::Primary,
+            );
+            return Some(segments);
+        }
+    }
+    push_url_segment(
+        &mut segments,
+        prefix_end,
+        text.len(),
+        UrlDisplayTone::Primary,
+    );
+    Some(segments)
+}
+
+/// Splits a displayed URL string into contiguous UTF-8 byte ranges tagged as
+/// [`UrlDisplayTone::Primary`] or [`UrlDisplayTone::Muted`] according to `settings`.
+///
+/// Adjacent ranges with the same tone are merged. Userinfo (`user:pass@`) is always
+/// muted for security. Non-URL text returns a single `Primary` segment; empty input
+/// returns an empty vector.
+#[must_use]
+pub fn split_url_for_display_highlight(
+    text: &str,
+    settings: UrlDisplaySettings,
+) -> Vec<UrlDisplaySegment> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+
+    let primary_only = || {
+        vec![UrlDisplaySegment {
+            range: 0..text.len(),
+            tone: UrlDisplayTone::Primary,
+        }]
+    };
+
+    let (base_offset, rest_after_vs) = if text
+        .get(.."view-source:".len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("view-source:"))
+    {
+        ("view-source:".len(), &text["view-source:".len()..])
+    } else {
+        (0, text)
+    };
+
+    let Some((scheme, after_scheme)) = rest_after_vs.split_once("://") else {
+        return primary_only();
+    };
+    let rest_offset = base_offset + scheme.len() + "://".len();
+
+    if scheme.eq_ignore_ascii_case("file") {
+        return split_file_url_highlight(text, rest_offset, after_scheme, settings)
+            .unwrap_or_else(primary_only);
+    }
+
+    if !scheme.eq_ignore_ascii_case("http")
+        && !scheme.eq_ignore_ascii_case("https")
+        && !scheme.eq_ignore_ascii_case("vetra")
+    {
+        return primary_only();
+    }
+
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..authority_end];
+    if authority.is_empty() {
+        return primary_only();
+    }
+
+    let (userinfo_len, host_port) = match authority.rsplit_once('@') {
+        Some((user, hp)) => (user.len() + 1, hp),
+        None => (0, authority),
+    };
+    if host_port.is_empty() {
+        return primary_only();
+    }
+
+    let host_len = if let Some(bracket_end) = host_port.find(']')
+        && host_port.starts_with('[')
+    {
+        bracket_end + 1
+    } else if let Some((h, p)) = host_port.rsplit_once(':')
+        && !h.is_empty()
+        && !p.is_empty()
+        && p.chars().all(|c| c.is_ascii_digit())
+    {
+        h.len()
+    } else {
+        host_port.len()
+    };
+    if host_len == 0 {
+        return primary_only();
+    }
+
+    let host_start = rest_offset + userinfo_len;
+    let host_end = host_start + host_len;
+    let suffix_start = rest_offset + authority_end;
+    let host = &text[host_start..host_end];
+    let www_len = if host.len() > 4
+        && host
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("www."))
+    {
+        4
+    } else {
+        0
+    };
+
+    let mut segments = Vec::with_capacity(6);
+    push_url_segment(&mut segments, 0, rest_offset, settings.scheme.tone());
+    push_url_segment(
+        &mut segments,
+        rest_offset,
+        host_start,
+        UrlDisplayTone::Muted,
+    );
+    push_url_segment(
+        &mut segments,
+        host_start,
+        host_start + www_len,
+        settings.www.tone(),
+    );
+    push_url_segment(
+        &mut segments,
+        host_start + www_len,
+        host_end,
+        UrlDisplayTone::Primary,
+    );
+    push_url_segment(&mut segments, host_end, suffix_start, settings.port.tone());
+    push_url_suffix_segments(&mut segments, text, suffix_start, settings);
+    segments
+}
+
 #[must_use]
 pub fn is_recordable_history_url(url: &str) -> bool {
     let trimmed = url.trim();
@@ -1197,6 +1547,206 @@ mod tests {
                 .strings()
                 .settings_search_engine_default_badge,
             "По умолчанию"
+        );
+    }
+
+    fn split_url_slices(url: &str, settings: UrlDisplaySettings) -> Vec<(&str, UrlDisplayTone)> {
+        split_url_for_display_highlight(url, settings)
+            .into_iter()
+            .map(|seg| (&url[seg.range], seg.tone))
+            .collect()
+    }
+
+    #[test]
+    fn splits_http_and_vetra_urls_with_default_display_settings() {
+        let defaults = UrlDisplaySettings::default();
+        assert_eq!(defaults.scheme, UrlPartDisplayMode::Dim);
+        assert_eq!(defaults.www, UrlPartDisplayMode::Dim);
+        assert_eq!(defaults.port, UrlPartDisplayMode::Show);
+        assert_eq!(defaults.path, UrlPartDisplayMode::Dim);
+        assert_eq!(defaults.query, UrlPartDisplayMode::Dim);
+        assert_eq!(defaults.fragment, UrlPartDisplayMode::Dim);
+
+        assert_eq!(
+            split_url_slices("https://www.example.com:8080/path?a=1#frag", defaults),
+            vec![
+                ("https://www.", UrlDisplayTone::Muted),
+                ("example.com:8080", UrlDisplayTone::Primary),
+                ("/path?a=1#frag", UrlDisplayTone::Muted),
+            ]
+        );
+        assert_eq!(
+            split_url_slices("http://sub.example.com:8080/foo", defaults),
+            vec![
+                ("http://", UrlDisplayTone::Muted),
+                ("sub.example.com:8080", UrlDisplayTone::Primary),
+                ("/foo", UrlDisplayTone::Muted),
+            ]
+        );
+        assert_eq!(
+            split_url_slices("https://user:pass@example.com/login", defaults),
+            vec![
+                ("https://user:pass@", UrlDisplayTone::Muted),
+                ("example.com", UrlDisplayTone::Primary),
+                ("/login", UrlDisplayTone::Muted),
+            ]
+        );
+        assert_eq!(
+            split_url_slices("http://[::1]:8080/api", defaults),
+            vec![
+                ("http://", UrlDisplayTone::Muted),
+                ("[::1]:8080", UrlDisplayTone::Primary),
+                ("/api", UrlDisplayTone::Muted),
+            ]
+        );
+        assert_eq!(
+            split_url_slices("https://example.com", defaults),
+            vec![
+                ("https://", UrlDisplayTone::Muted),
+                ("example.com", UrlDisplayTone::Primary),
+            ]
+        );
+        assert_eq!(
+            split_url_slices("view-source:https://example.com/docs", defaults),
+            vec![
+                ("view-source:https://", UrlDisplayTone::Muted),
+                ("example.com", UrlDisplayTone::Primary),
+                ("/docs", UrlDisplayTone::Muted),
+            ]
+        );
+        assert_eq!(
+            split_url_slices("vetra://settings/general", defaults),
+            vec![
+                ("vetra://", UrlDisplayTone::Muted),
+                ("settings", UrlDisplayTone::Primary),
+                ("/general", UrlDisplayTone::Muted),
+            ]
+        );
+        assert_eq!(
+            split_url_slices("https://ru.wikipedia.org/wiki/Привет_мир", defaults),
+            vec![
+                ("https://", UrlDisplayTone::Muted),
+                ("ru.wikipedia.org", UrlDisplayTone::Primary),
+                ("/wiki/Привет_мир", UrlDisplayTone::Muted),
+            ]
+        );
+    }
+
+    #[test]
+    fn splits_url_parts_respecting_individual_mode_overrides() {
+        let defaults = UrlDisplaySettings::default();
+        let all_show = UrlDisplaySettings {
+            scheme: UrlPartDisplayMode::Show,
+            www: UrlPartDisplayMode::Show,
+            port: UrlPartDisplayMode::Show,
+            path: UrlPartDisplayMode::Show,
+            query: UrlPartDisplayMode::Show,
+            fragment: UrlPartDisplayMode::Show,
+        };
+        assert_eq!(
+            split_url_slices("https://www.example.com:8080/docs?a=1#top", all_show),
+            vec![(
+                "https://www.example.com:8080/docs?a=1#top",
+                UrlDisplayTone::Primary
+            )]
+        );
+        // userinfo stays muted even when every configurable part is set to Show.
+        assert_eq!(
+            split_url_slices("https://user:pass@example.com/docs", all_show),
+            vec![
+                ("https://", UrlDisplayTone::Primary),
+                ("user:pass@", UrlDisplayTone::Muted),
+                ("example.com/docs", UrlDisplayTone::Primary),
+            ]
+        );
+
+        let dim_port = UrlDisplaySettings {
+            port: UrlPartDisplayMode::Dim,
+            ..defaults
+        };
+        assert_eq!(
+            split_url_slices("http://localhost:3000/api", dim_port),
+            vec![
+                ("http://", UrlDisplayTone::Muted),
+                ("localhost", UrlDisplayTone::Primary),
+                (":3000/api", UrlDisplayTone::Muted),
+            ]
+        );
+
+        let show_query_only = UrlDisplaySettings {
+            query: UrlPartDisplayMode::Show,
+            ..defaults
+        };
+        assert_eq!(
+            split_url_slices("https://example.com/docs?a=1#frag", show_query_only),
+            vec![
+                ("https://", UrlDisplayTone::Muted),
+                ("example.com", UrlDisplayTone::Primary),
+                ("/docs", UrlDisplayTone::Muted),
+                ("?a=1", UrlDisplayTone::Primary),
+                ("#frag", UrlDisplayTone::Muted),
+            ]
+        );
+
+        let show_fragment_only = UrlDisplaySettings {
+            fragment: UrlPartDisplayMode::Show,
+            ..defaults
+        };
+        assert_eq!(
+            split_url_slices("https://example.com#section?notquery", show_fragment_only),
+            vec![
+                ("https://", UrlDisplayTone::Muted),
+                ("example.com#section?notquery", UrlDisplayTone::Primary),
+            ]
+        );
+
+        let show_www_and_path = UrlDisplaySettings {
+            www: UrlPartDisplayMode::Show,
+            path: UrlPartDisplayMode::Show,
+            ..defaults
+        };
+        assert_eq!(
+            split_url_slices("https://WWW.example.com/docs?q=1", show_www_and_path),
+            vec![
+                ("https://", UrlDisplayTone::Muted),
+                ("WWW.example.com/docs", UrlDisplayTone::Primary),
+                ("?q=1", UrlDisplayTone::Muted),
+            ]
+        );
+    }
+
+    #[test]
+    fn splits_file_and_non_url_inputs_for_display_highlighting() {
+        let defaults = UrlDisplaySettings::default();
+        assert_eq!(
+            split_url_slices("file:///D:/Downloads/отчёт.html", defaults),
+            vec![
+                ("file:///D:/Downloads/", UrlDisplayTone::Muted),
+                ("отчёт.html", UrlDisplayTone::Primary),
+            ]
+        );
+        assert_eq!(
+            split_url_slices("file:///D:/Downloads/", defaults),
+            vec![
+                ("file:///", UrlDisplayTone::Muted),
+                ("D:/Downloads/", UrlDisplayTone::Primary),
+            ]
+        );
+        assert_eq!(
+            split_url_slices("rust gpui browser", defaults),
+            vec![("rust gpui browser", UrlDisplayTone::Primary)]
+        );
+        assert_eq!(
+            split_url_slices("about:blank", defaults),
+            vec![("about:blank", UrlDisplayTone::Primary)]
+        );
+        assert_eq!(
+            split_url_slices("https://", defaults),
+            vec![("https://", UrlDisplayTone::Primary)]
+        );
+        assert_eq!(
+            split_url_slices("", defaults),
+            Vec::<(&str, UrlDisplayTone)>::new()
         );
     }
 

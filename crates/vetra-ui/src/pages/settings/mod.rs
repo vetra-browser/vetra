@@ -5,6 +5,8 @@ mod shortcuts;
 mod shortcuts_section;
 mod types;
 
+#[cfg(test)]
+pub(crate) use address_bar_and_tabs::{URL_PREVIEW_SAMPLE, url_parts_preview_segments};
 pub(super) use shortcuts::shortcut_group_title;
 #[cfg(test)]
 pub(crate) use shortcuts::{SHORTCUT_SETTINGS_BLOCKS, ShortcutSettingsBlockSpec};
@@ -117,6 +119,7 @@ fn resolve_settings_matches(data: &SettingsPageData, is_searching: bool) -> Sett
         address_bar_inline_autocomplete: is_addr && data.address_bar_history_suggestions,
         address_bar_search_suggestions: is_addr,
         address_bar_search_suggestions_anonymous: is_addr && data.address_bar_search_suggestions,
+        address_bar_url_parts: [is_addr; 6],
         tabs_restore_on_startup: is_tabs,
         tabs_unload_bg_on_startup: is_tabs && data.restore_previous_tabs,
         tabs_defer_bg_media: is_tabs,
@@ -446,6 +449,9 @@ fn build_address_bar_and_tabs_sections(
             search_suggestions_anonymous: take_click(
                 &mut actions.toggle_address_bar_search_suggestions_anonymous,
             ),
+            toggle_url_part_select: actions.toggle_url_part_select.clone(),
+            dismiss_url_part_select: take_dismiss(&mut actions.dismiss_url_part_select),
+            select_url_part_mode: actions.select_url_part_mode.clone(),
         },
     )
     .into_any_element();

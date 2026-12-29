@@ -758,6 +758,20 @@ impl VetraWindow {
         cx.notify();
     }
 
+    pub(super) fn set_url_part_display_mode(
+        &mut self,
+        part: vetra_core::UrlPart,
+        mode: vetra_core::UrlPartDisplayMode,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings.url_display.mode(part) == mode {
+            return;
+        }
+        self.settings.url_display.set_mode(part, mode);
+        self.persist_and_sync_settings(cx);
+        cx.notify();
+    }
+
     pub(super) fn set_address_bar_search_suggestions(
         &mut self,
         enabled: bool,

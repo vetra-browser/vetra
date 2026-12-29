@@ -7,7 +7,7 @@ use crate::shortcuts::{
 };
 use crate::storage::write_atomic;
 use crate::tabs::IdleUnloadTimeout;
-use crate::url::SearchEngine;
+use crate::url::{SearchEngine, UrlDisplaySettings, UrlPartDisplayMode};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -486,6 +486,7 @@ pub struct AppSettings {
     pub address_bar_inline_autocomplete: bool,
     pub address_bar_search_suggestions: bool,
     pub address_bar_search_suggestions_in_anonymous: bool,
+    pub url_display: UrlDisplaySettings,
     pub animations: bool,
     pub system_window_frame: bool,
     pub restore_previous_tabs: bool,
@@ -525,6 +526,7 @@ impl Default for AppSettings {
             address_bar_inline_autocomplete: true,
             address_bar_search_suggestions: true,
             address_bar_search_suggestions_in_anonymous: false,
+            url_display: UrlDisplaySettings::default(),
             animations: true,
             system_window_frame: false,
             restore_previous_tabs: true,
@@ -649,7 +651,27 @@ impl AppSettingsParser {
         true
     }
 
+    fn apply_url_part_entry(&mut self, key: &str, value: &str) -> bool {
+        let Some(mode) = UrlPartDisplayMode::parse_config_key(value) else {
+            return false;
+        };
+        let target = match key {
+            "url_part_scheme" => &mut self.settings.url_display.scheme,
+            "url_part_www" => &mut self.settings.url_display.www,
+            "url_part_port" => &mut self.settings.url_display.port,
+            "url_part_path" => &mut self.settings.url_display.path,
+            "url_part_query" => &mut self.settings.url_display.query,
+            "url_part_fragment" => &mut self.settings.url_display.fragment,
+            _ => return false,
+        };
+        *target = mode;
+        true
+    }
+
     fn apply_value_entry(&mut self, key: &str, value: &str) -> bool {
+        if self.apply_url_part_entry(key, value) {
+            return true;
+        }
         match key {
             "language" => {
                 if let Some(lang) = Language::parse(value) {
@@ -985,13 +1007,19 @@ impl AppSettings {
             .as_ref()
             .map_or_default(|p| p.to_string_lossy().into_owned());
         let mut out = format!(
-            "language = {}\nsearch_engine = {}\naddress_bar_history_suggestions = {}\naddress_bar_inline_autocomplete = {}\naddress_bar_search_suggestions = {}\naddress_bar_search_suggestions_in_anonymous = {}\nanimations = {}\nsystem_window_frame = {}\nrestore_previous_tabs = {}\nunload_background_tabs_on_startup = {}\ndefer_background_tab_media = {}\nhistory_retention = {}\nauto_load_unloaded_tabs = {}\nidle_unload_timeout = {}\nprefer_related_tab_on_close = {}\nclose_tab_activation = {}\nalt_click_toggle_tab_load = {}\nmiddle_click_close_tab = {}\ntab_drag_reorder = {}\ntab_bar_wheel_scroll = {}\nhide_back_when_empty = {}\nhide_forward_when_empty = {}\nhide_downloads_when_empty = {}\ndownloads_dir = {}\nask_where_to_save_downloads = {}\ntab_min_width = {}\ntab_max_width = {}\ntab_audio_icon_position = {}\nmenu_button_icon = {}\nmenu_button_logo_color = {}\nmenu_button_logo_chevron = {}\n",
+            "language = {}\nsearch_engine = {}\naddress_bar_history_suggestions = {}\naddress_bar_inline_autocomplete = {}\naddress_bar_search_suggestions = {}\naddress_bar_search_suggestions_in_anonymous = {}\nurl_part_scheme = {}\nurl_part_www = {}\nurl_part_port = {}\nurl_part_path = {}\nurl_part_query = {}\nurl_part_fragment = {}\nanimations = {}\nsystem_window_frame = {}\nrestore_previous_tabs = {}\nunload_background_tabs_on_startup = {}\ndefer_background_tab_media = {}\nhistory_retention = {}\nauto_load_unloaded_tabs = {}\nidle_unload_timeout = {}\nprefer_related_tab_on_close = {}\nclose_tab_activation = {}\nalt_click_toggle_tab_load = {}\nmiddle_click_close_tab = {}\ntab_drag_reorder = {}\ntab_bar_wheel_scroll = {}\nhide_back_when_empty = {}\nhide_forward_when_empty = {}\nhide_downloads_when_empty = {}\ndownloads_dir = {}\nask_where_to_save_downloads = {}\ntab_min_width = {}\ntab_max_width = {}\ntab_audio_icon_position = {}\nmenu_button_icon = {}\nmenu_button_logo_color = {}\nmenu_button_logo_chevron = {}\n",
             self.language.code(),
             self.search_engines.default_id(),
             self.address_bar_history_suggestions,
             self.address_bar_inline_autocomplete,
             self.address_bar_search_suggestions,
             self.address_bar_search_suggestions_in_anonymous,
+            self.url_display.scheme.config_key(),
+            self.url_display.www.config_key(),
+            self.url_display.port.config_key(),
+            self.url_display.path.config_key(),
+            self.url_display.query.config_key(),
+            self.url_display.fragment.config_key(),
             self.animations,
             self.system_window_frame,
             self.restore_previous_tabs,
@@ -1139,6 +1167,7 @@ mod tests {
         AppSettings, ChromePanelConfig, HistoryRetention, MAX_PANELS_PER_EDGE, MenuButtonIcon,
         PanelEdge, ShortcutAction, TabAudioIconPosition, TabMinWidth, ToolbarItem,
     };
+    use super::{UrlDisplaySettings, UrlPartDisplayMode};
     use crate::i18n::Language;
     use crate::paths::{ProfileHostOs, resolve_profile_dir_from_env};
     use std::ffi::OsStr;
@@ -1152,6 +1181,7 @@ mod tests {
         assert!(settings.address_bar_inline_autocomplete);
         assert!(settings.address_bar_search_suggestions);
         assert!(!settings.address_bar_search_suggestions_in_anonymous);
+        assert_eq!(settings.url_display, UrlDisplaySettings::default());
         assert!(settings.animations);
         assert!(!settings.system_window_frame);
         assert_eq!(settings.panels, ChromePanelConfig::default_panels());
@@ -1343,6 +1373,14 @@ mod tests {
             address_bar_inline_autocomplete: true,
             address_bar_search_suggestions: true,
             address_bar_search_suggestions_in_anonymous: true,
+            url_display: UrlDisplaySettings {
+                scheme: UrlPartDisplayMode::Dim,
+                www: UrlPartDisplayMode::Show,
+                port: UrlPartDisplayMode::Dim,
+                path: UrlPartDisplayMode::Show,
+                query: UrlPartDisplayMode::Dim,
+                fragment: UrlPartDisplayMode::Show,
+            },
             animations: true,
             system_window_frame: true,
             restore_previous_tabs: true,
@@ -1390,6 +1428,12 @@ mod tests {
         assert!(en_text.contains("address_bar_inline_autocomplete = true\n"));
         assert!(en_text.contains("address_bar_search_suggestions = true\n"));
         assert!(en_text.contains("address_bar_search_suggestions_in_anonymous = true\n"));
+        assert!(en_text.contains("url_part_scheme = dim\n"));
+        assert!(en_text.contains("url_part_www = show\n"));
+        assert!(en_text.contains("url_part_port = dim\n"));
+        assert!(en_text.contains("url_part_path = show\n"));
+        assert!(en_text.contains("url_part_query = dim\n"));
+        assert!(en_text.contains("url_part_fragment = show\n"));
         assert!(en_text.contains("tab_min_width = auto\n"));
         assert!(en_text.contains("hide_back_when_empty = true\n"));
         assert!(en_text.contains("hide_forward_when_empty = false\n"));
@@ -1407,6 +1451,14 @@ mod tests {
             address_bar_inline_autocomplete: false,
             address_bar_search_suggestions: false,
             address_bar_search_suggestions_in_anonymous: false,
+            url_display: UrlDisplaySettings {
+                scheme: UrlPartDisplayMode::Show,
+                www: UrlPartDisplayMode::Dim,
+                port: UrlPartDisplayMode::Show,
+                path: UrlPartDisplayMode::Dim,
+                query: UrlPartDisplayMode::Show,
+                fragment: UrlPartDisplayMode::Dim,
+            },
             animations: false,
             system_window_frame: false,
             restore_previous_tabs: false,

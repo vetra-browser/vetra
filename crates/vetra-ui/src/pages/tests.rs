@@ -255,6 +255,8 @@ fn sample_settings_page_data(
         address_bar_inline_autocomplete: false,
         address_bar_search_suggestions: true,
         address_bar_search_suggestions_in_anonymous: false,
+        url_display: vetra_core::UrlDisplaySettings::default(),
+        open_url_part_select: None,
         animations: true,
         system_window_frame: false,
         restore_previous_tabs: true,
@@ -327,6 +329,9 @@ fn noop_settings_page_actions() -> SettingsPageActions {
         toggle_address_bar_inline_autocomplete: Box::new(|_, _, _| {}),
         toggle_address_bar_search_suggestions: Box::new(|_, _, _| {}),
         toggle_address_bar_search_suggestions_anonymous: Box::new(|_, _, _| {}),
+        toggle_url_part_select: Rc::new(|_, _, _| {}),
+        dismiss_url_part_select: Box::new(|_, _, _| {}),
+        select_url_part_mode: Rc::new(|_, _, _| {}),
         toggle_animations: Box::new(|_, _, _| {}),
         toggle_system_window_frame: Box::new(|_, _, _| {}),
         toggle_restore_tabs: Box::new(|_, _, _| {}),
@@ -1020,6 +1025,26 @@ fn settings_search_finds_address_bar_section_and_autocomplete_toggles() {
     assert!(en_section.has_address_bar());
     assert!(en_section.address_bar_history_suggestions);
     assert!(en_section.address_bar_inline_autocomplete);
+    assert_eq!(en_section.address_bar_url_parts, [true; 6]);
+
+    let ru_port =
+        collect_settings_search_matches("порт", Language::Russian, "settings.cfg", &shortcuts);
+    assert!(ru_port.has_address_bar());
+    assert!(ru_port.address_bar_url_parts[2]);
+
+    let en_query = collect_settings_search_matches(
+        "query parameters",
+        Language::English,
+        "settings.cfg",
+        &shortcuts,
+    );
+    assert!(en_query.has_address_bar());
+    assert!(en_query.address_bar_url_parts[4]);
+
+    let ru_fragment =
+        collect_settings_search_matches("якорь", Language::Russian, "settings.cfg", &shortcuts);
+    assert!(ru_fragment.has_address_bar());
+    assert!(ru_fragment.address_bar_url_parts[5]);
 }
 
 #[derive(Default, Clone)]
@@ -1257,5 +1282,114 @@ fn tabs_settings_page_clicks_close_tab_toggle_and_select(cx: &mut gpui::TestAppC
     assert_eq!(
         *selected_modes.borrow(),
         vec![vetra_core::CloseTabActivation::RecentlyUsed]
+    );
+}
+
+#[test]
+fn url_parts_preview_segments_reflect_display_settings() {
+    use crate::pages::settings::{URL_PREVIEW_SAMPLE, url_parts_preview_segments};
+    use vetra_core::{UrlDisplaySettings, UrlDisplayTone, UrlPart, UrlPartDisplayMode};
+
+    let defaults = url_parts_preview_segments(UrlDisplaySettings::default());
+    assert_eq!(
+        defaults,
+        vec![
+            ("https://www.", UrlDisplayTone::Muted),
+            ("example.com:8080", UrlDisplayTone::Primary),
+            ("/docs/page?a=1#section", UrlDisplayTone::Muted),
+        ]
+    );
+
+    let mut custom = UrlDisplaySettings::default();
+    custom.set_mode(UrlPart::Scheme, UrlPartDisplayMode::Show);
+    custom.set_mode(UrlPart::Port, UrlPartDisplayMode::Dim);
+    custom.set_mode(UrlPart::Path, UrlPartDisplayMode::Show);
+    assert_eq!(
+        url_parts_preview_segments(custom),
+        vec![
+            ("https://", UrlDisplayTone::Primary),
+            ("www.", UrlDisplayTone::Muted),
+            ("example.com", UrlDisplayTone::Primary),
+            (":8080", UrlDisplayTone::Muted),
+            ("/docs/page", UrlDisplayTone::Primary),
+            ("?a=1#section", UrlDisplayTone::Muted),
+        ]
+    );
+    assert_eq!(
+        URL_PREVIEW_SAMPLE,
+        "https://www.example.com:8080/docs/page?a=1#section"
+    );
+}
+
+#[gpui::test]
+fn address_bar_url_parts_preview_renders_and_select_updates_mode(cx: &mut gpui::TestAppContext) {
+    use crate::test_support::click_selector;
+    use vetra_core::{UrlDisplaySettings, UrlPart, UrlPartDisplayMode};
+
+    struct UrlPartsSettingsHarness {
+        url_display: UrlDisplaySettings,
+        open_select: Option<UrlPart>,
+        selected_updates: Rc<RefCell<Vec<(UrlPart, UrlPartDisplayMode)>>>,
+    }
+
+    impl Render for UrlPartsSettingsHarness {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let mut data = sample_settings_page_data(
+                Language::Russian,
+                SettingsSection::AddressBar,
+                false,
+                vetra_core::LinkClickBindings::default(),
+                crate::pages::LinkClickEditState::Idle,
+                ShortcutBindings::default(),
+                ShortcutEditState::Idle,
+            );
+            data.url_display = self.url_display;
+            data.open_url_part_select = self.open_select;
+
+            let mut actions = noop_settings_page_actions();
+            actions.toggle_url_part_select = Rc::new(cx.listener(|this, &part, _, cx| {
+                this.open_select = if this.open_select == Some(part) {
+                    None
+                } else {
+                    Some(part)
+                };
+                cx.notify();
+            }));
+            actions.dismiss_url_part_select = Box::new(cx.listener(|this, _, _, cx| {
+                this.open_select = None;
+                cx.notify();
+            }));
+            let updates = self.selected_updates.clone();
+            actions.select_url_part_mode =
+                Rc::new(cx.listener(move |this, &(part, mode), _, cx| {
+                    updates.borrow_mut().push((part, mode));
+                    this.url_display.set_mode(part, mode);
+                    this.open_select = None;
+                    cx.notify();
+                }));
+
+            render_settings_page(data, actions)
+        }
+    }
+
+    let selected_updates = Rc::new(RefCell::new(Vec::new()));
+    let updates_c = selected_updates.clone();
+    let (_view, vcx) = cx.add_window_view(move |_window, _cx| UrlPartsSettingsHarness {
+        url_display: UrlDisplaySettings::default(),
+        open_select: None,
+        selected_updates: updates_c,
+    });
+    vcx.simulate_resize(gpui::size(px(960.0), px(1400.0)));
+    vcx.run_until_parked();
+
+    assert!(vcx.debug_bounds("setting-url-parts-preview").is_some());
+
+    click_selector(vcx, "setting-url-part-port-select");
+    vcx.run_until_parked();
+
+    click_selector(vcx, "setting-url-part-port-dim");
+    assert_eq!(
+        *selected_updates.borrow(),
+        vec![(UrlPart::Port, UrlPartDisplayMode::Dim)]
     );
 }
