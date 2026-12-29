@@ -4,6 +4,8 @@ mod toolbar_items;
 mod window_controls;
 
 #[cfg(test)]
+pub(super) use toolbar_items::{build_separator_box, compute_separator_device_metrics};
+#[cfg(test)]
 pub(super) use window_controls::resolve_frozen_badge_snapshot;
 #[cfg(test)]
 pub(super) use window_controls::{

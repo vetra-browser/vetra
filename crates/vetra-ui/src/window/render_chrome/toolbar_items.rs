@@ -894,15 +894,7 @@ impl ChromePanelRenderCtx<'_> {
         let customize_border = self.customize_border;
         let item_customize_border = item_state.item_customize_border;
         let line_color = self.window_ref.ui_palette().text_muted.opacity(0.35);
-        let sep = div()
-            .id(("nav-separator", item_state.key.occurrence))
-            .relative()
-            .w(px(10.0))
-            .h(px(NAV_CONTROL_INNER_HEIGHT_PX + 10.0))
-            .rounded(px(4.0))
-            .flex()
-            .items_center()
-            .justify_center()
+        let sep = build_separator_box(item_state.key.occurrence, self.scale_factor, line_color)
             .on_mouse_down(gpui::MouseButton::Right, handlers.right_down)
             .on_mouse_up(gpui::MouseButton::Right, handlers.right_up)
             .when(self.customizing, |el| {
@@ -915,7 +907,6 @@ impl ChromePanelRenderCtx<'_> {
                         Some(customize_border.opacity(if is_dragged { 0.14 } else { 0.06 })),
                     ))
             })
-            .child(div().w(px(1.0)).h(px(18.0)).bg(line_color))
             .child(bounds_probe);
         let slot = div()
             .flex_shrink_0()
@@ -962,4 +953,70 @@ impl ChromePanelRenderCtx<'_> {
             .child(spacer);
         self.wrap_toolbar_item(item_state, slot.into_any_element(), false)
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::window) struct SeparatorDeviceMetrics {
+    pub(in crate::window) box_width: i32,
+    pub(in crate::window) box_height: i32,
+    pub(in crate::window) line_width: i32,
+    pub(in crate::window) line_height: i32,
+    pub(in crate::window) horizontal_pad: i32,
+    pub(in crate::window) vertical_pad: i32,
+}
+
+pub(in crate::window) fn compute_separator_device_metrics(
+    control_height_logical: f32,
+    scale_factor: f32,
+) -> SeparatorDeviceMetrics {
+    let sf = sanitize_scale_factor(scale_factor);
+    let line_width = vetra_core::num::f32_to_i32(gpui_round_to_device_px(1.0, sf)).max(1);
+    let horizontal_pad = vetra_core::num::f32_to_i32(gpui_round_to_device_px(4.0, sf)).max(1);
+    let box_width = 2 * horizontal_pad + line_width;
+    let control_height_px =
+        vetra_core::num::f32_to_i32(gpui_round_to_device_px(control_height_logical, sf)).max(6);
+    let vertical_pad = vetra_core::num::f32_to_i32(gpui_round_to_device_px(5.0, sf)).max(1);
+    let line_height = (control_height_px - 2 * vertical_pad).max(2);
+    let box_height = 2 * vertical_pad + line_height;
+    SeparatorDeviceMetrics {
+        box_width,
+        box_height,
+        line_width,
+        line_height,
+        horizontal_pad,
+        vertical_pad,
+    }
+}
+
+pub(in crate::window) fn build_separator_box(
+    occurrence: usize,
+    scale_factor: f32,
+    line_color: Hsla,
+) -> gpui::Stateful<gpui::Div> {
+    let sf = sanitize_scale_factor(scale_factor);
+    let m = compute_separator_device_metrics(NAV_CONTROL_INNER_HEIGHT_PX + 10.0, sf);
+    let to_logical = |dev: i32| px(vetra_core::num::i32_to_f32(dev) / sf);
+
+    let line = div()
+        .id(("nav-separator-line", occurrence))
+        .w(to_logical(m.line_width))
+        .h(to_logical(m.line_height))
+        .bg(line_color);
+    #[cfg(test)]
+    let line = {
+        let sel = format!("nav-separator-line-{occurrence}");
+        line.debug_selector(move || sel.clone())
+    };
+    div()
+        .id(("nav-separator", occurrence))
+        .relative()
+        .w(to_logical(m.box_width))
+        .h(to_logical(m.box_height))
+        .pl(to_logical(m.horizontal_pad))
+        .pt(to_logical(m.vertical_pad))
+        .rounded(px(4.0))
+        .flex()
+        .items_start()
+        .justify_start()
+        .child(line)
 }

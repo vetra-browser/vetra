@@ -1051,3 +1051,102 @@ fn window_control_pills_fit_hitbox_slots_with_equal_gaps_and_outer_margin() {
     assert_eq!(mr0 + ml1, mr1 + ml2);
     assert_eq!(ml0, mr2);
 }
+
+#[gpui::test]
+fn separator_line_has_uniform_horizontal_and_vertical_gaps_between_toolbar_controls(
+    cx: &mut gpui::TestAppContext,
+) {
+    use super::super::render_chrome::{build_separator_box, compute_separator_device_metrics};
+    use super::super::{NAV_CONTROL_INNER_HEIGHT_PX, gpui_round_to_device_px};
+
+    struct SeparatorRowTestView;
+    impl gpui::Render for SeparatorRowTestView {
+        fn render(
+            &mut self,
+            window: &mut gpui::Window,
+            _cx: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            let ctrl_h = NAV_CONTROL_INNER_HEIGHT_PX + 10.0;
+            let gap = 6.0;
+            div()
+                .w_full()
+                .p(px(8.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .child(
+                    div()
+                        .id("test-prev-btn")
+                        .debug_selector(|| "test-prev-btn".to_string())
+                        .w(px(32.0))
+                        .h(px(ctrl_h))
+                        .flex_shrink_0(),
+                )
+                .child(div().flex_shrink_0().pl(px(gap)).child(build_separator_box(
+                    0,
+                    window.scale_factor(),
+                    gpui::white(),
+                )))
+                .child(
+                    div().flex_1().min_w_0().pl(px(gap)).child(
+                        div()
+                            .id("test-next-input")
+                            .debug_selector(|| "test-next-input".to_string())
+                            .w_full()
+                            .h(px(ctrl_h)),
+                    ),
+                )
+        }
+    }
+
+    let (_view, cx) = cx.add_window_view(|_win, _cx| SeparatorRowTestView);
+    cx.simulate_resize(size(px(400.0), px(56.0)));
+    cx.run_until_parked();
+
+    let b_prev = cx
+        .debug_bounds("test-prev-btn")
+        .expect("prev button bounds");
+    let b_line = cx
+        .debug_bounds("nav-separator-line-0")
+        .expect("separator line bounds");
+    let b_next = cx
+        .debug_bounds("test-next-input")
+        .expect("next input bounds");
+
+    let left_gap = f32::from(b_line.origin.x - b_prev.right());
+    let right_gap = f32::from(b_next.origin.x - b_line.right());
+    assert!(
+        (left_gap - right_gap).abs() < 0.01,
+        "expected equal horizontal spacing around separator line, got left={left_gap} vs right={right_gap}"
+    );
+
+    let top_inset = f32::from(b_line.origin.y - b_prev.origin.y);
+    let bottom_inset = f32::from(b_prev.bottom() - b_line.bottom());
+    assert!(
+        (top_inset - bottom_inset).abs() < 0.01,
+        "expected equal vertical insets around separator line, got top={top_inset} vs bottom={bottom_inset}"
+    );
+
+    // Also verify exact integer device-pixel symmetry across all common Windows/macOS DPI scales,
+    // including 100% (1.0) and 125% (1.25) where an even 10px box around an odd 1px line previously
+    // produced asymmetric 10px vs 11px spacing.
+    for sf in [1.0_f32, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5] {
+        let m = compute_separator_device_metrics(NAV_CONTROL_INNER_HEIGHT_PX + 10.0, sf);
+        let right_pad_dev = m.box_width - m.horizontal_pad - m.line_width;
+        let bottom_pad_dev = m.box_height - m.vertical_pad - m.line_height;
+        assert_eq!(
+            m.horizontal_pad, right_pad_dev,
+            "asymmetric horizontal separator device padding at scale {sf}"
+        );
+        assert_eq!(
+            m.vertical_pad, bottom_pad_dev,
+            "asymmetric vertical separator device padding at scale {sf}"
+        );
+        let gap_dev = vetra_core::num::f32_to_i32(gpui_round_to_device_px(6.0, sf));
+        assert_eq!(
+            gap_dev + m.horizontal_pad,
+            right_pad_dev + gap_dev,
+            "unequal neighbor device-pixel distances around separator at scale {sf}"
+        );
+    }
+}
