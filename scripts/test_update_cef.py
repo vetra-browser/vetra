@@ -131,7 +131,7 @@ class UpdateCefTests(unittest.TestCase):
         orig_cargo = (repo_root / "Cargo.toml").read_text(encoding="utf-8")
         new_cargo, changed = update_cef.rewrite_cargo_toml_cef_version(orig_cargo, "159.2.1+159.0.2")
         self.assertTrue(changed)
-        self.assertIn('cef = "159.2"', new_cargo)
+        self.assertIn('cef = { version = "159.2", default-features = false }', new_cargo)
 
     def test_parses_slsa_git_commit_and_aggregates_multi_run_provenance_ignoring_branch_commitish(
         self,

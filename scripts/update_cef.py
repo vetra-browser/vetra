@@ -284,10 +284,14 @@ def rewrite_cargo_toml_cef_version(cargo_toml_src: str, full_crate_version: str)
     if not match:
         raise ValueError(f"Invalid cef crate version: {full_crate_version!r}")
     major_minor = f"{match.group(1)}.{match.group(2)}"
-    pattern = re.compile(r'(?m)^(\s*cef\s*=\s*)"([^"]+)"(\s*)$')
+    pattern = re.compile(
+        r'(?m)^(\s*cef\s*=\s*(?:\{\s*version\s*=\s*)?)"([^"]+)"((?:\s*,[^}\r\n]*)?\s*\}?\s*)$'
+    )
     current_match = pattern.search(cargo_toml_src)
     if not current_match:
-        raise RuntimeError("Could not find `cef = \"...\"` in root Cargo.toml")
+        raise RuntimeError(
+            'Could not find `cef = "..."` or `cef = { version = "...", ... }` in root Cargo.toml'
+        )
     if current_match.group(2) == major_minor:
         return cargo_toml_src, False
     updated = pattern.sub(rf'\1"{major_minor}"\3', cargo_toml_src, count=1)
