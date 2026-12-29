@@ -19,6 +19,7 @@ BEGIN
             VALUE "FileDescription", "Vetra\0"
             VALUE "FileVersion", VETRA_VER_STR
             VALUE "InternalName", "vetra\0"
+            VALUE "LegalCopyright", "Copyright (C) 2026 Alexander Popov\0"
             VALUE "OriginalFilename", "vetra.exe\0"
             VALUE "ProductName", "Vetra\0"
             VALUE "ProductVersion", VETRA_VER_STR

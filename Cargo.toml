@@ -16,6 +16,8 @@ download-cef = { path = "crates/download-cef" }
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-only"
+description = "Fast, lightweight native desktop browser written in Rust"
+repository = "https://github.com/vetra-browser/vetra"
 
 [workspace.dependencies]
 cssparser = "0.38"
