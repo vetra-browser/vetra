@@ -1042,6 +1042,7 @@ struct VetraWindow {
     last_viewport: Rc<RefCell<ViewportRect>>,
     config: AppConfig,
     address: TextInputController,
+    address_url_reveal: Rc<RefCell<crate::motion::AddressUrlRevealState>>,
     focus_handle: FocusHandle,
     theme_dirty: Arc<AtomicBool>,
     script_dirty: Arc<AtomicBool>,
@@ -1211,6 +1212,9 @@ impl VetraWindow {
             last_viewport: Rc::new(RefCell::new(ViewportRect::default())),
             address: TextInputController::new(init.initial_addr, now)
                 .with_paste_sanitizer(vetra_core::sanitize_address_bar_paste),
+            address_url_reveal: Rc::new(RefCell::new(crate::motion::AddressUrlRevealState::new(
+                now,
+            ))),
             focus_handle: init.focus_handle,
             theme_dirty: init.theme_dirty,
             script_dirty: init.script_dirty,

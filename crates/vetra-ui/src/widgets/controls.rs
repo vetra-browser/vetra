@@ -1363,9 +1363,14 @@ pub(crate) fn build_anchored_select_menu(
 pub struct SettingRow {
     id: ElementId,
     title: SharedString,
-    description: Option<SharedString>,
+    description: Option<SettingRowDescription>,
     control: AnyElement,
     palette: UiPalette,
+}
+
+enum SettingRowDescription {
+    Text(SharedString),
+    Element(AnyElement),
 }
 
 impl SettingRow {
@@ -1384,7 +1389,12 @@ impl SettingRow {
     }
 
     pub fn description(mut self, description: impl Into<SharedString>) -> Self {
-        self.description = Some(description.into());
+        self.description = Some(SettingRowDescription::Text(description.into()));
+        self
+    }
+
+    pub fn description_element(mut self, element: impl IntoElement) -> Self {
+        self.description = Some(SettingRowDescription::Element(element.into_any_element()));
         self
     }
 
@@ -1412,14 +1422,20 @@ impl RenderOnce for SettingRow {
                     .child(self.title),
             );
 
-        if let Some(desc) = self.description {
-            text_col = text_col.child(
-                div()
-                    .text_size(px(14.0))
-                    .line_height(px(20.0))
-                    .text_color(p.text_secondary)
-                    .child(desc),
-            );
+        match self.description {
+            Some(SettingRowDescription::Text(desc)) => {
+                text_col = text_col.child(
+                    div()
+                        .text_size(px(14.0))
+                        .line_height(px(20.0))
+                        .text_color(p.text_secondary)
+                        .child(desc),
+                );
+            }
+            Some(SettingRowDescription::Element(el)) => {
+                text_col = text_col.child(el);
+            }
+            None => {}
         }
 
         div()

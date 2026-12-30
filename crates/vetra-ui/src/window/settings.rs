@@ -772,6 +772,59 @@ impl VetraWindow {
         cx.notify();
     }
 
+    pub(super) fn reset_url_parts(&mut self, cx: &mut Context<Self>) {
+        let defaults = vetra_core::UrlDisplaySettings::default();
+        if self.settings.url_display == defaults {
+            return;
+        }
+        self.settings.url_display = defaults;
+        self.persist_and_sync_settings(cx);
+        cx.notify();
+    }
+
+    pub(super) fn reset_tabs_startup_settings(&mut self, cx: &mut Context<Self>) {
+        let defaults = vetra_core::AppSettings::default();
+        if self.settings.restore_previous_tabs == defaults.restore_previous_tabs
+            && self.settings.unload_background_tabs_on_startup
+                == defaults.unload_background_tabs_on_startup
+        {
+            return;
+        }
+        self.settings.restore_previous_tabs = defaults.restore_previous_tabs;
+        self.settings.unload_background_tabs_on_startup =
+            defaults.unload_background_tabs_on_startup;
+        self.persist_and_sync_settings(cx);
+        cx.notify();
+    }
+
+    pub(super) fn reset_tabs_background_settings(&mut self, cx: &mut Context<Self>) {
+        let defaults = vetra_core::AppSettings::default();
+        if self.settings.defer_background_tab_media == defaults.defer_background_tab_media
+            && self.settings.idle_unload_timeout == defaults.idle_unload_timeout
+            && self.settings.auto_load_unloaded_tabs == defaults.auto_load_unloaded_tabs
+        {
+            return;
+        }
+        self.settings.defer_background_tab_media = defaults.defer_background_tab_media;
+        self.settings.idle_unload_timeout = defaults.idle_unload_timeout;
+        self.settings.auto_load_unloaded_tabs = defaults.auto_load_unloaded_tabs;
+        self.persist_and_sync_settings(cx);
+        cx.notify();
+    }
+
+    pub(super) fn reset_tabs_closing_settings(&mut self, cx: &mut Context<Self>) {
+        let defaults = vetra_core::AppSettings::default();
+        if self.settings.prefer_related_tab_on_close == defaults.prefer_related_tab_on_close
+            && self.settings.close_tab_activation == defaults.close_tab_activation
+        {
+            return;
+        }
+        self.settings.prefer_related_tab_on_close = defaults.prefer_related_tab_on_close;
+        self.settings.close_tab_activation = defaults.close_tab_activation;
+        self.persist_and_sync_settings(cx);
+        cx.notify();
+    }
+
     pub(super) fn set_address_bar_search_suggestions(
         &mut self,
         enabled: bool,

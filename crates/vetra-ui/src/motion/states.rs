@@ -109,6 +109,190 @@ impl TabFaviconOpacityState {
     }
 }
 
+/// Target visual state for the address-bar URL reveal & color transition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AddressUrlRevealTarget {
+    /// Unfocused: hidden parts collapsed, dimmed parts muted.
+    Unfocused,
+    /// Focused while holding press/drag on an unfocused bar: hidden parts stay collapsed,
+    /// dimmed parts brighten to primary color.
+    BrightenedOnly,
+    /// Focused and revealed: hidden parts expanded, all parts primary color.
+    Revealed,
+}
+
+impl AddressUrlRevealTarget {
+    fn channel_targets(self) -> (f32, f32) {
+        match self {
+            Self::Unfocused => (0.0, 0.0),
+            Self::BrightenedOnly => (0.0, 1.0),
+            Self::Revealed => (1.0, 1.0),
+        }
+    }
+}
+
+/// Sampled frame for the address-bar URL reveal & color transition.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AddressUrlRevealFrame {
+    /// `0.0` = hidden URL parts collapsed, `1.0` = hidden URL parts fully revealed.
+    pub reveal_t: f32,
+    /// `0.0` = dimmed URL parts muted, `1.0` = all visible URL parts bright primary color.
+    pub color_t: f32,
+    /// `true` once both springs have settled.
+    pub settled: bool,
+}
+
+/// Critically damped springs driving the address-bar URL reveal (hidden parts) and
+/// muted-to-primary color transition independently so pressing/dragging on an unfocused
+/// address bar can brighten dimmed parts immediately while keeping hidden parts collapsed
+/// until release.
+#[derive(Clone, Debug)]
+pub struct AddressUrlRevealState {
+    initialized: bool,
+    last_text: String,
+    reveal_target: f32,
+    reveal_spring: SpringState,
+    color_target: f32,
+    color_spring: SpringState,
+    settled: bool,
+    was_animating: bool,
+    updated_at: Instant,
+}
+
+impl AddressUrlRevealState {
+    #[must_use]
+    pub fn new(now: Instant) -> Self {
+        Self {
+            initialized: false,
+            last_text: String::new(),
+            reveal_target: 0.0,
+            reveal_spring: SpringState {
+                position: 0.0,
+                velocity: 0.0,
+            },
+            color_target: 0.0,
+            color_spring: SpringState {
+                position: 0.0,
+                velocity: 0.0,
+            },
+            settled: true,
+            was_animating: false,
+            updated_at: now,
+        }
+    }
+
+    pub fn snap(&mut self, text: &str, focused: bool, now: Instant) {
+        let target = if focused {
+            AddressUrlRevealTarget::Revealed
+        } else {
+            AddressUrlRevealTarget::Unfocused
+        };
+        self.snap_target(text, target, now);
+    }
+
+    fn snap_target(&mut self, text: &str, target: AddressUrlRevealTarget, now: Instant) {
+        let (reveal_target, color_target) = target.channel_targets();
+        self.initialized = true;
+        self.last_text.clear();
+        self.last_text.push_str(text);
+        self.reveal_target = reveal_target;
+        self.reveal_spring = SpringState {
+            position: reveal_target,
+            velocity: 0.0,
+        };
+        self.color_target = color_target;
+        self.color_spring = SpringState {
+            position: color_target,
+            velocity: 0.0,
+        };
+        self.settled = true;
+        self.was_animating = false;
+        self.updated_at = now;
+    }
+
+    pub fn step(
+        &mut self,
+        text: &str,
+        target: AddressUrlRevealTarget,
+        has_url_formatting: bool,
+        now: Instant,
+        reduce_motion: bool,
+    ) -> AddressUrlRevealFrame {
+        let (reveal_target, color_target) = target.channel_targets();
+        if !self.initialized || self.last_text != text || reduce_motion || !has_url_formatting {
+            self.snap_target(text, target, now);
+            return AddressUrlRevealFrame {
+                reveal_t: reveal_target,
+                color_t: color_target,
+                settled: true,
+            };
+        }
+
+        if (self.reveal_target - reveal_target).abs() > 1e-5
+            || (self.color_target - color_target).abs() > 1e-5
+        {
+            self.reveal_target = reveal_target;
+            self.color_target = color_target;
+            self.settled = false;
+        }
+
+        if self.settled {
+            self.updated_at = now;
+            self.was_animating = false;
+            return AddressUrlRevealFrame {
+                reveal_t: self.reveal_target,
+                color_t: self.color_target,
+                settled: true,
+            };
+        }
+
+        let raw_dt = now
+            .saturating_duration_since(self.updated_at)
+            .as_secs_f32()
+            .max(0.0);
+        let dt = if self.was_animating {
+            raw_dt.min(1.0 / 30.0)
+        } else {
+            raw_dt.min(1.0 / 120.0)
+        };
+        self.updated_at = now;
+        if dt > 0.0 {
+            self.was_animating = true;
+            let cfg = effects_fast_spring();
+            self.reveal_spring = cfg.step(self.reveal_spring, self.reveal_target, dt);
+            self.color_spring = cfg.step(self.color_spring, self.color_target, dt);
+            let reveal_done = cfg.is_settled(
+                self.reveal_spring,
+                self.reveal_target,
+                SPRING_SETTLE_EPSILON,
+            );
+            let color_done =
+                cfg.is_settled(self.color_spring, self.color_target, SPRING_SETTLE_EPSILON);
+            if reveal_done {
+                self.reveal_spring = SpringState {
+                    position: self.reveal_target,
+                    velocity: 0.0,
+                };
+            }
+            if color_done {
+                self.color_spring = SpringState {
+                    position: self.color_target,
+                    velocity: 0.0,
+                };
+            }
+            if reveal_done && color_done {
+                self.settled = true;
+                self.was_animating = false;
+            }
+        }
+        AddressUrlRevealFrame {
+            reveal_t: self.reveal_spring.position.clamp(0.0, 1.0),
+            color_t: self.color_spring.position.clamp(0.0, 1.0),
+            settled: self.settled,
+        }
+    }
+}
+
 /// Sampled frame channels for an animated modal dialog card and its backdrop dimming scrim.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ModalMotionFrame {

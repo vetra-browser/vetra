@@ -1354,8 +1354,8 @@ impl VetraWindow {
             || self.internal_pages.downloads_search.is_dragging()
     }
 
-    pub(super) fn stop_all_text_input_drags(&mut self) {
-        self.address.stop_dragging();
+    pub(super) fn stop_all_text_input_drags(&mut self) -> bool {
+        let changed = self.address.stop_dragging();
         if let Some(st) = self.active_settings_state_mut() {
             st.settings_search.stop_dragging();
             st.search_engine_editor.stop_dragging();
@@ -1363,6 +1363,7 @@ impl VetraWindow {
         }
         self.internal_pages.history_search.stop_dragging();
         self.internal_pages.downloads_search.stop_dragging();
+        changed
     }
 
     pub(super) fn update_text_input_drag(&mut self, drag_x: f32, drag_now: Instant) -> bool {
@@ -1410,10 +1411,11 @@ impl VetraWindow {
                 }
             } else if self.is_any_text_input_dragging() {
                 let drag_y = f32::from(event.position.y);
-                if drag_x != crate::widgets::OFF_WINDOW_CURSOR_COORD
-                    || drag_y != crate::widgets::OFF_WINDOW_CURSOR_COORD
+                if (drag_x != crate::widgets::OFF_WINDOW_CURSOR_COORD
+                    || drag_y != crate::widgets::OFF_WINDOW_CURSOR_COORD)
+                    && self.stop_all_text_input_drags()
                 {
-                    self.stop_all_text_input_drags();
+                    cx.notify();
                 }
             }
 

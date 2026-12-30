@@ -332,11 +332,14 @@ fn noop_settings_page_actions() -> SettingsPageActions {
         toggle_url_part_select: Rc::new(|_, _, _| {}),
         dismiss_url_part_select: Box::new(|_, _, _| {}),
         select_url_part_mode: Rc::new(|_, _, _| {}),
+        reset_url_parts: Box::new(|_, _, _| {}),
         toggle_animations: Box::new(|_, _, _| {}),
         toggle_system_window_frame: Box::new(|_, _, _| {}),
         toggle_restore_tabs: Box::new(|_, _, _| {}),
         toggle_unload_bg_tabs_on_startup: Box::new(|_, _, _| {}),
+        reset_tabs_startup: Box::new(|_, _, _| {}),
         toggle_defer_bg_tab_media: Box::new(|_, _, _| {}),
+        reset_tabs_background: Box::new(|_, _, _| {}),
         toggle_history_retention_select: Box::new(|_, _, _| {}),
         dismiss_history_retention_select: Box::new(|_, _, _| {}),
         select_history_retention: Rc::new(|_, _, _| {}),
@@ -351,6 +354,7 @@ fn noop_settings_page_actions() -> SettingsPageActions {
         toggle_close_tab_activation_select: Box::new(|_, _, _| {}),
         dismiss_close_tab_activation_select: Box::new(|_, _, _| {}),
         select_close_tab_activation: Rc::new(|_, _, _| {}),
+        reset_tabs_closing: Box::new(|_, _, _| {}),
         toggle_alt_click_toggle_tab_load: Box::new(|_, _, _| {}),
         toggle_middle_click_close_tab: Box::new(|_, _, _| {}),
         toggle_tab_drag_reorder: Box::new(|_, _, _| {}),
@@ -1294,7 +1298,6 @@ fn url_parts_preview_segments_reflect_display_settings() {
     assert_eq!(
         defaults,
         vec![
-            ("https://www.", UrlDisplayTone::Muted),
             ("example.com:8080", UrlDisplayTone::Primary),
             ("/docs/page?a=1#section", UrlDisplayTone::Muted),
         ]
@@ -1302,6 +1305,7 @@ fn url_parts_preview_segments_reflect_display_settings() {
 
     let mut custom = UrlDisplaySettings::default();
     custom.set_mode(UrlPart::Scheme, UrlPartDisplayMode::Show);
+    custom.set_mode(UrlPart::Www, UrlPartDisplayMode::Dim);
     custom.set_mode(UrlPart::Port, UrlPartDisplayMode::Dim);
     custom.set_mode(UrlPart::Path, UrlPartDisplayMode::Show);
     assert_eq!(
@@ -1321,60 +1325,96 @@ fn url_parts_preview_segments_reflect_display_settings() {
     );
 }
 
+#[test]
+fn url_part_labels_examples_and_scheme_hide_option_are_consistent() {
+    use crate::pages::settings::{
+        URL_PREVIEW_SAMPLE, url_part_example, url_part_label, url_part_mode_label,
+        url_part_mode_label_for,
+    };
+    use vetra_core::{Language, UrlPart, UrlPartDisplayMode};
+
+    for lang in [Language::English, Language::Russian] {
+        for part in UrlPart::ALL {
+            let label = url_part_label(part, lang);
+            assert!(
+                !label.contains('(') && !label.contains(')') && !label.contains("www."),
+                "label for {part:?} in {lang:?} should not inline examples: {label}"
+            );
+            let example = url_part_example(part);
+            assert!(
+                URL_PREVIEW_SAMPLE.contains(example),
+                "example {example:?} for {part:?} should appear in preview sample"
+            );
+            for mode in UrlPartDisplayMode::ALL {
+                let effective = url_part_mode_label_for(part, mode, lang);
+                if matches!((part, mode), (UrlPart::Scheme, UrlPartDisplayMode::Hide)) {
+                    assert_ne!(effective, url_part_mode_label(mode, lang));
+                    assert!(effective.contains('('));
+                } else {
+                    assert_eq!(effective, url_part_mode_label(mode, lang));
+                }
+            }
+        }
+    }
+}
+
+struct UrlPartsSettingsHarness {
+    url_display: vetra_core::UrlDisplaySettings,
+    open_select: Option<vetra_core::UrlPart>,
+    selected_updates: Rc<RefCell<Vec<(vetra_core::UrlPart, vetra_core::UrlPartDisplayMode)>>>,
+}
+
+impl Render for UrlPartsSettingsHarness {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut data = sample_settings_page_data(
+            Language::Russian,
+            SettingsSection::AddressBar,
+            false,
+            vetra_core::LinkClickBindings::default(),
+            crate::pages::LinkClickEditState::Idle,
+            ShortcutBindings::default(),
+            ShortcutEditState::Idle,
+        );
+        data.url_display = self.url_display;
+        data.open_url_part_select = self.open_select;
+
+        let mut actions = noop_settings_page_actions();
+        actions.toggle_url_part_select = Rc::new(cx.listener(|this, &part, _, cx| {
+            this.open_select = if this.open_select == Some(part) {
+                None
+            } else {
+                Some(part)
+            };
+            cx.notify();
+        }));
+        actions.dismiss_url_part_select = Box::new(cx.listener(|this, _, _, cx| {
+            this.open_select = None;
+            cx.notify();
+        }));
+        let updates = self.selected_updates.clone();
+        actions.select_url_part_mode = Rc::new(cx.listener(move |this, &(part, mode), _, cx| {
+            updates.borrow_mut().push((part, mode));
+            this.url_display.set_mode(part, mode);
+            this.open_select = None;
+            cx.notify();
+        }));
+        actions.reset_url_parts = Box::new(cx.listener(|this, _, _, cx| {
+            this.url_display = vetra_core::UrlDisplaySettings::default();
+            cx.notify();
+        }));
+
+        render_settings_page(data, actions)
+    }
+}
+
 #[gpui::test]
 fn address_bar_url_parts_preview_renders_and_select_updates_mode(cx: &mut gpui::TestAppContext) {
     use crate::test_support::click_selector;
     use vetra_core::{UrlDisplaySettings, UrlPart, UrlPartDisplayMode};
 
-    struct UrlPartsSettingsHarness {
-        url_display: UrlDisplaySettings,
-        open_select: Option<UrlPart>,
-        selected_updates: Rc<RefCell<Vec<(UrlPart, UrlPartDisplayMode)>>>,
-    }
-
-    impl Render for UrlPartsSettingsHarness {
-        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            let mut data = sample_settings_page_data(
-                Language::Russian,
-                SettingsSection::AddressBar,
-                false,
-                vetra_core::LinkClickBindings::default(),
-                crate::pages::LinkClickEditState::Idle,
-                ShortcutBindings::default(),
-                ShortcutEditState::Idle,
-            );
-            data.url_display = self.url_display;
-            data.open_url_part_select = self.open_select;
-
-            let mut actions = noop_settings_page_actions();
-            actions.toggle_url_part_select = Rc::new(cx.listener(|this, &part, _, cx| {
-                this.open_select = if this.open_select == Some(part) {
-                    None
-                } else {
-                    Some(part)
-                };
-                cx.notify();
-            }));
-            actions.dismiss_url_part_select = Box::new(cx.listener(|this, _, _, cx| {
-                this.open_select = None;
-                cx.notify();
-            }));
-            let updates = self.selected_updates.clone();
-            actions.select_url_part_mode =
-                Rc::new(cx.listener(move |this, &(part, mode), _, cx| {
-                    updates.borrow_mut().push((part, mode));
-                    this.url_display.set_mode(part, mode);
-                    this.open_select = None;
-                    cx.notify();
-                }));
-
-            render_settings_page(data, actions)
-        }
-    }
-
     let selected_updates = Rc::new(RefCell::new(Vec::new()));
     let updates_c = selected_updates.clone();
-    let (_view, vcx) = cx.add_window_view(move |_window, _cx| UrlPartsSettingsHarness {
+    let (view, vcx) = cx.add_window_view(move |_window, _cx| UrlPartsSettingsHarness {
         url_display: UrlDisplaySettings::default(),
         open_select: None,
         selected_updates: updates_c,
@@ -1382,14 +1422,164 @@ fn address_bar_url_parts_preview_renders_and_select_updates_mode(cx: &mut gpui::
     vcx.simulate_resize(gpui::size(px(960.0), px(1400.0)));
     vcx.run_until_parked();
 
-    assert!(vcx.debug_bounds("setting-url-parts-preview").is_some());
+    let preview_y_before = vcx
+        .debug_bounds("setting-url-parts-preview")
+        .expect("url parts preview bounds")
+        .origin
+        .y;
+    assert!(vcx.debug_bounds("setting-url-parts-reset").is_none());
+    assert!(vcx.debug_bounds("setting-url-preview-host").is_some());
+    assert!(vcx.debug_bounds("setting-url-preview-port").is_some());
+    assert!(vcx.debug_bounds("setting-url-preview-scheme").is_none());
+    assert!(vcx.debug_bounds("setting-url-preview-www").is_none());
 
     click_selector(vcx, "setting-url-part-port-select");
     vcx.run_until_parked();
 
     click_selector(vcx, "setting-url-part-port-dim");
+    vcx.run_until_parked();
     assert_eq!(
         *selected_updates.borrow(),
         vec![(UrlPart::Port, UrlPartDisplayMode::Dim)]
     );
+
+    for _ in 0..25 {
+        std::thread::sleep(std::time::Duration::from_millis(16));
+        vcx.update(|window, _| window.refresh());
+        vcx.run_until_parked();
+    }
+    assert!(vcx.debug_bounds("setting-url-part-port-dim").is_none());
+    assert!(vcx.debug_bounds("setting-url-parts-reset").is_some());
+    let preview_y_with_reset = vcx
+        .debug_bounds("setting-url-parts-preview")
+        .expect("url parts preview bounds with reset visible")
+        .origin
+        .y;
+    assert_eq!(
+        preview_y_with_reset, preview_y_before,
+        "group header must keep constant height when the reset button appears"
+    );
+    click_selector(vcx, "setting-url-part-scheme-select");
+    vcx.run_until_parked();
+    click_selector(vcx, "setting-url-part-scheme-show");
+    vcx.run_until_parked();
+    for _ in 0..25 {
+        std::thread::sleep(std::time::Duration::from_millis(16));
+        vcx.update(|window, _| window.refresh());
+        vcx.run_until_parked();
+    }
+    assert!(vcx.debug_bounds("setting-url-preview-scheme").is_some());
+
+    click_selector(vcx, "setting-url-parts-reset");
+    vcx.run_until_parked();
+    view.read_with(vcx, |this, _| {
+        assert_eq!(this.url_display, UrlDisplaySettings::default());
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    while std::time::Instant::now() < deadline
+        && vcx.debug_bounds("setting-url-preview-scheme").is_some()
+    {
+        std::thread::sleep(std::time::Duration::from_millis(16));
+        vcx.update(|window, _| window.refresh());
+        vcx.run_until_parked();
+    }
+    assert!(vcx.debug_bounds("setting-url-preview-scheme").is_none());
+}
+
+#[gpui::test]
+fn tabs_settings_group_reset_buttons_appear_when_custom_and_reset_groups(
+    cx: &mut gpui::TestAppContext,
+) {
+    use crate::test_support::click_selector;
+
+    struct TabsResetHarness {
+        restore_previous_tabs: bool,
+        defer_background_tab_media: bool,
+        prefer_related_tab_on_close: bool,
+        startup_resets: Rc<std::cell::Cell<usize>>,
+        background_resets: Rc<std::cell::Cell<usize>>,
+        closing_resets: Rc<std::cell::Cell<usize>>,
+    }
+
+    impl Render for TabsResetHarness {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let mut data = sample_settings_page_data(
+                Language::Russian,
+                SettingsSection::TabsAndPanels,
+                false,
+                vetra_core::LinkClickBindings::default(),
+                crate::pages::LinkClickEditState::Idle,
+                ShortcutBindings::default(),
+                ShortcutEditState::Idle,
+            );
+            data.restore_previous_tabs = self.restore_previous_tabs;
+            data.defer_background_tab_media = self.defer_background_tab_media;
+            data.prefer_related_tab_on_close = self.prefer_related_tab_on_close;
+
+            let mut actions = noop_settings_page_actions();
+            let s_c = self.startup_resets.clone();
+            actions.reset_tabs_startup = Box::new(cx.listener(move |this, _, _, cx| {
+                s_c.set(s_c.get() + 1);
+                this.restore_previous_tabs = true;
+                cx.notify();
+            }));
+            let b_c = self.background_resets.clone();
+            actions.reset_tabs_background = Box::new(cx.listener(move |this, _, _, cx| {
+                b_c.set(b_c.get() + 1);
+                this.defer_background_tab_media = true;
+                cx.notify();
+            }));
+            let c_c = self.closing_resets.clone();
+            actions.reset_tabs_closing = Box::new(cx.listener(move |this, _, _, cx| {
+                c_c.set(c_c.get() + 1);
+                this.prefer_related_tab_on_close = true;
+                cx.notify();
+            }));
+
+            render_settings_page(data, actions)
+        }
+    }
+
+    let startup_resets = Rc::new(std::cell::Cell::new(0));
+    let background_resets = Rc::new(std::cell::Cell::new(0));
+    let closing_resets = Rc::new(std::cell::Cell::new(0));
+    let (s_c, b_c, c_c) = (
+        startup_resets.clone(),
+        background_resets.clone(),
+        closing_resets.clone(),
+    );
+
+    let (_view, vcx) = cx.add_window_view(move |_window, _cx| TabsResetHarness {
+        restore_previous_tabs: false,
+        defer_background_tab_media: false,
+        prefer_related_tab_on_close: false,
+        startup_resets: s_c,
+        background_resets: b_c,
+        closing_resets: c_c,
+    });
+    vcx.simulate_resize(gpui::size(px(960.0), px(1400.0)));
+    vcx.run_until_parked();
+
+    click_selector(vcx, "setting-tabs-startup-reset");
+    click_selector(vcx, "setting-tabs-background-reset");
+    click_selector(vcx, "setting-tabs-closing-reset");
+    vcx.run_until_parked();
+
+    assert_eq!(startup_resets.get(), 1);
+    assert_eq!(background_resets.get(), 1);
+    assert_eq!(closing_resets.get(), 1);
+
+    let deadline = Instant::now() + std::time::Duration::from_secs(1);
+    while (vcx.debug_bounds("setting-tabs-startup-reset").is_some()
+        || vcx.debug_bounds("setting-tabs-background-reset").is_some()
+        || vcx.debug_bounds("setting-tabs-closing-reset").is_some())
+        && Instant::now() < deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(16));
+        vcx.update(|window, _| window.refresh());
+        vcx.run_until_parked();
+    }
+    assert!(vcx.debug_bounds("setting-tabs-startup-reset").is_none());
+    assert!(vcx.debug_bounds("setting-tabs-background-reset").is_none());
+    assert!(vcx.debug_bounds("setting-tabs-closing-reset").is_none());
 }

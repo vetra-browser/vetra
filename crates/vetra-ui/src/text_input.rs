@@ -3,14 +3,62 @@ use gpui::{
     MouseMoveEvent, MouseUpEvent, ShapedLine, Window, canvas, px,
 };
 use std::cell::RefCell;
+use std::ops::Range;
 use std::rc::Rc;
 use std::time::Instant;
 use vetra_core::TextInputState;
+
+const UNFOCUSED_DRAG_THRESHOLD_PX: f32 = 3.0;
+
+/// Shaped shortened URL layout paired with the full-text byte ranges of each visible span,
+/// used to hit-test press-and-drag gestures on an unfocused address bar before reveal.
+pub(crate) struct UnfocusedUrlHitMap {
+    pub(crate) line: ShapedLine,
+    pub(crate) visible_ranges: Vec<Range<usize>>,
+}
+
+/// Maps a byte offset inside the concatenated visible spans back to its byte offset in the full URL.
+pub(crate) fn shown_byte_to_full_byte(
+    visible_ranges: &[Range<usize>],
+    shown_idx: usize,
+    full_len: usize,
+) -> usize {
+    let mut shown_cursor = 0usize;
+    for range in visible_ranges {
+        let seg_len = range.len();
+        if shown_idx <= shown_cursor + seg_len {
+            return range.start + (shown_idx - shown_cursor);
+        }
+        shown_cursor += seg_len;
+    }
+    visible_ranges.last().map_or(full_len, |r| r.end)
+}
+
+/// Maps a byte offset in the full URL to its corresponding byte offset in the concatenated visible spans.
+pub(crate) fn full_byte_to_shown_byte(visible_ranges: &[Range<usize>], full_idx: usize) -> usize {
+    let mut shown_cursor = 0usize;
+    for range in visible_ranges {
+        if full_idx <= range.start {
+            return shown_cursor;
+        }
+        if full_idx <= range.end {
+            return shown_cursor + (full_idx - range.start);
+        }
+        shown_cursor += range.len();
+    }
+    shown_cursor
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum TextSelectionDrag {
     #[default]
     None,
+    /// First mouse-down on an unfocused address bar: holds the shortened URL unrevealed
+    /// until either the pointer drags past the threshold (entering `UnfocusedCharacter`)
+    /// or releases (revealing the full URL and selecting all).
+    PendingUnfocused { down_x_bits: u32 },
+    /// Active character-granularity drag started on an unfocused address bar before reveal.
+    UnfocusedCharacter,
     /// Character-granularity selection drag started by a single click.
     Character,
     /// Word-granularity selection drag started by a double-click, anchored to the initial token.
@@ -72,6 +120,7 @@ pub(crate) struct TextInputController {
     pub(crate) drag: TextSelectionDrag,
     pub(crate) caret_active_at: Instant,
     pub(crate) shaped_line: Rc<RefCell<Option<ShapedLine>>>,
+    pub(crate) unfocused_hit_map: Rc<RefCell<Option<UnfocusedUrlHitMap>>>,
     pub(crate) text_origin_x: Rc<RefCell<f32>>,
     paste_sanitizer: Option<fn(&str) -> String>,
     #[cfg(test)]
@@ -86,6 +135,7 @@ impl TextInputController {
             drag: TextSelectionDrag::None,
             caret_active_at: now,
             shaped_line: Rc::new(RefCell::new(None)),
+            unfocused_hit_map: Rc::new(RefCell::new(None)),
             text_origin_x: Rc::new(RefCell::new(0.0)),
             paste_sanitizer: None,
             #[cfg(test)]
@@ -102,8 +152,30 @@ impl TextInputController {
         self.drag.is_active()
     }
 
-    pub(crate) fn stop_dragging(&mut self) {
-        self.drag = TextSelectionDrag::None;
+    pub(crate) fn holds_url_reveal(&self) -> bool {
+        matches!(
+            self.drag,
+            TextSelectionDrag::PendingUnfocused { .. } | TextSelectionDrag::UnfocusedCharacter
+        )
+    }
+
+    pub(crate) fn is_pending_unfocused(&self) -> bool {
+        matches!(self.drag, TextSelectionDrag::PendingUnfocused { .. })
+    }
+
+    /// Stops any active drag. Returns `true` when finishing an unfocused address-bar
+    /// press/drag changed selection or released a held URL reveal (caller should notify UI).
+    pub(crate) fn stop_dragging(&mut self) -> bool {
+        match std::mem::replace(&mut self.drag, TextSelectionDrag::None) {
+            TextSelectionDrag::PendingUnfocused { .. } => {
+                self.input.select_all();
+                true
+            }
+            TextSelectionDrag::UnfocusedCharacter => true,
+            TextSelectionDrag::None
+            | TextSelectionDrag::Character
+            | TextSelectionDrag::Word { .. } => false,
+        }
     }
 
     fn caret_index_in_layout(layout: &LineLayout, rel_x: f32) -> usize {
@@ -126,6 +198,20 @@ impl TextInputController {
             }
             self.input.text().len()
         }
+    }
+
+    pub(crate) fn unfocused_index_for_x(&self, window_x: f32) -> usize {
+        let origin_x = *self.text_origin_x.borrow();
+        let rel_x = window_x - origin_x;
+        if let Some(ref map) = *self.unfocused_hit_map.borrow() {
+            let shown_idx = Self::caret_index_in_layout(&map.line, rel_x);
+            return shown_byte_to_full_byte(
+                &map.visible_ranges,
+                shown_idx,
+                self.input.text().len(),
+            );
+        }
+        self.index_for_x(window_x)
     }
 
     pub(crate) fn word_index_for_x(&self, window_x: f32) -> usize {
@@ -162,6 +248,23 @@ impl TextInputController {
         }
         match self.drag {
             TextSelectionDrag::None => false,
+            TextSelectionDrag::PendingUnfocused { down_x_bits } => {
+                let down_x = f32::from_bits(down_x_bits);
+                if (window_x - down_x).abs() < UNFOCUSED_DRAG_THRESHOLD_PX {
+                    return false;
+                }
+                self.drag = TextSelectionDrag::UnfocusedCharacter;
+                let idx = self.unfocused_index_for_x(window_x);
+                self.input.set_cursor(idx, true);
+                self.caret_active_at = now;
+                true
+            }
+            TextSelectionDrag::UnfocusedCharacter => {
+                let idx = self.unfocused_index_for_x(window_x);
+                self.input.set_cursor(idx, true);
+                self.caret_active_at = now;
+                true
+            }
             TextSelectionDrag::Character => {
                 let idx = self.index_for_x(window_x);
                 self.input.set_cursor(idx, true);
@@ -178,6 +281,29 @@ impl TextInputController {
                 self.caret_active_at = now;
                 true
             }
+        }
+    }
+
+    /// Address-bar mouse-down: when unfocused on a non-empty URL, holds the shortened
+    /// display unrevealed until mouse-up (select-all + reveal) or a drag past the
+    /// threshold (selecting a visible slice without jumping).
+    pub(crate) fn handle_address_mouse_down(
+        &mut self,
+        window_x: f32,
+        click_count: usize,
+        shift: bool,
+        now: Instant,
+    ) {
+        if !self.focused && !self.input.text().is_empty() {
+            self.caret_active_at = now;
+            self.focused = true;
+            let idx = self.unfocused_index_for_x(window_x);
+            self.input.set_cursor(idx, false);
+            self.drag = TextSelectionDrag::PendingUnfocused {
+                down_x_bits: window_x.to_bits(),
+            };
+        } else {
+            self.handle_mouse_down(window_x, click_count, shift, now);
         }
     }
 
@@ -216,6 +342,12 @@ impl TextInputController {
         key_canonical: &str,
         cx: &mut App,
     ) -> TextInputKeyOutcome {
+        if matches!(self.drag, TextSelectionDrag::PendingUnfocused { .. }) {
+            self.input.select_all();
+            self.drag = TextSelectionDrag::None;
+        } else if matches!(self.drag, TextSelectionDrag::UnfocusedCharacter) {
+            self.drag = TextSelectionDrag::None;
+        }
         let ks = &event.keystroke;
         let ctrl = ks.modifiers.control || ks.modifiers.platform;
         let shift = ks.modifiers.shift;
@@ -352,28 +484,7 @@ mod tests {
         let now = Instant::now();
         let mut ctrl = TextInputController::new(text, now);
         *ctrl.text_origin_x.borrow_mut() = origin_x;
-        let mut glyphs = Vec::new();
-        let mut x = 0.0_f32;
-        for (byte_idx, _) in text.char_indices() {
-            glyphs.push(ShapedGlyph {
-                id: GlyphId(0),
-                position: point(px(x), px(0.0)),
-                index: byte_idx,
-                is_emoji: false,
-            });
-            x += char_w;
-        }
-        ctrl.test_layout = Some(LineLayout {
-            font_size: px(16.0),
-            width: px(x),
-            ascent: px(12.0),
-            descent: px(4.0),
-            runs: vec![ShapedRun {
-                font_id: FontId(0),
-                glyphs: ShapedGlyphs::from_vec(glyphs),
-            }],
-            len: text.len(),
-        });
+        ctrl.test_layout = Some(make_monospace_layout(text, char_w));
         ctrl
     }
 
@@ -502,5 +613,83 @@ mod tests {
         assert_eq!(ctrl.input.selected_text(), url);
         assert!(!ctrl.handle_drag_move(x_at_char(origin, cw, 2, 0.5), now));
         assert_eq!(ctrl.input.selected_text(), url);
+    }
+
+    #[test]
+    fn visible_span_byte_mapping_round_trips_with_hidden_prefix_and_middle() {
+        // "https://www.example.com:8080/docs/page"
+        // Hidden: "https://www." (0..12), ":8080" (23..28)
+        // Visible: "example.com" (12..23), "/docs/page" (28..38)
+        let full = "https://www.example.com:8080/docs/page";
+        let ranges = vec![12..23, 28..38];
+
+        assert_eq!(shown_byte_to_full_byte(&ranges, 0, full.len()), 12);
+        assert_eq!(shown_byte_to_full_byte(&ranges, 11, full.len()), 23);
+        assert_eq!(shown_byte_to_full_byte(&ranges, 12, full.len()), 29);
+        assert_eq!(shown_byte_to_full_byte(&ranges, 21, full.len()), 38);
+
+        assert_eq!(full_byte_to_shown_byte(&ranges, 0), 0);
+        assert_eq!(full_byte_to_shown_byte(&ranges, 12), 0);
+        assert_eq!(full_byte_to_shown_byte(&ranges, 23), 11);
+        assert_eq!(full_byte_to_shown_byte(&ranges, 25), 11);
+        assert_eq!(full_byte_to_shown_byte(&ranges, 29), 12);
+        assert_eq!(full_byte_to_shown_byte(&ranges, 38), 21);
+    }
+
+    #[test]
+    fn address_mouse_down_holds_reveal_until_mouse_up_or_drag_threshold() {
+        let url = "https://www.example.com/docs";
+        let origin = 10.0;
+        let cw = 10.0;
+        let mut ctrl = make_monospace_controller(url, origin, cw);
+        let now = Instant::now();
+
+        // Click without dragging beyond 3px -> holds reveal on down, selects all on up.
+        ctrl.handle_address_mouse_down(x_at_char(origin, cw, 5, 0.2), 1, false, now);
+        assert!(ctrl.focused);
+        assert!(ctrl.holds_url_reveal());
+        assert!(ctrl.is_pending_unfocused());
+        assert_eq!(ctrl.input.selected_text(), "");
+        assert!(!ctrl.handle_drag_move(x_at_char(origin, cw, 5, 0.3), now));
+        assert!(ctrl.stop_dragging());
+        assert!(!ctrl.holds_url_reveal());
+        assert_eq!(ctrl.input.selected_text(), url);
+
+        // Blur and press-and-drag beyond threshold -> keeps partial selection on up.
+        ctrl.blur();
+        ctrl.handle_address_mouse_down(x_at_char(origin, cw, 12, 0.1), 1, false, now);
+        assert!(ctrl.holds_url_reveal());
+        assert!(ctrl.handle_drag_move(x_at_char(origin, cw, 19, 0.1), now));
+        assert!(ctrl.holds_url_reveal());
+        assert!(!ctrl.is_pending_unfocused());
+        assert_eq!(ctrl.input.selected_text(), "example");
+        assert!(ctrl.stop_dragging());
+        assert!(!ctrl.holds_url_reveal());
+        assert_eq!(ctrl.input.selected_text(), "example");
+    }
+
+    fn make_monospace_layout(text: &str, char_w: f32) -> LineLayout {
+        let mut glyphs = Vec::new();
+        let mut x = 0.0_f32;
+        for (byte_idx, _) in text.char_indices() {
+            glyphs.push(ShapedGlyph {
+                id: GlyphId(0),
+                position: point(px(x), px(0.0)),
+                index: byte_idx,
+                is_emoji: false,
+            });
+            x += char_w;
+        }
+        LineLayout {
+            font_size: px(16.0),
+            width: px(x),
+            ascent: px(12.0),
+            descent: px(4.0),
+            runs: vec![ShapedRun {
+                font_id: FontId(0),
+                glyphs: ShapedGlyphs::from_vec(glyphs),
+            }],
+            len: text.len(),
+        }
     }
 }

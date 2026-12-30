@@ -807,16 +807,18 @@ pub enum UrlPartDisplayMode {
     Show,
     #[default]
     Dim,
+    Hide,
 }
 
 impl UrlPartDisplayMode {
-    pub const ALL: [Self; 2] = [Self::Show, Self::Dim];
+    pub const ALL: [Self; 3] = [Self::Show, Self::Dim, Self::Hide];
 
     #[must_use]
     pub const fn config_key(self) -> &'static str {
         match self {
             Self::Show => "show",
             Self::Dim => "dim",
+            Self::Hide => "hide",
         }
     }
 
@@ -825,15 +827,17 @@ impl UrlPartDisplayMode {
         match raw.trim().to_ascii_lowercase().as_str() {
             "show" | "normal" | "visible" => Some(Self::Show),
             "dim" | "muted" => Some(Self::Dim),
+            "hide" | "hidden" => Some(Self::Hide),
             _ => None,
         }
     }
 
     #[must_use]
-    pub const fn tone(self) -> UrlDisplayTone {
+    pub const fn tone(self) -> Option<UrlDisplayTone> {
         match self {
-            Self::Show => UrlDisplayTone::Primary,
-            Self::Dim => UrlDisplayTone::Muted,
+            Self::Show => Some(UrlDisplayTone::Primary),
+            Self::Dim => Some(UrlDisplayTone::Muted),
+            Self::Hide => None,
         }
     }
 }
@@ -888,8 +892,8 @@ pub struct UrlDisplaySettings {
 impl Default for UrlDisplaySettings {
     fn default() -> Self {
         Self {
-            scheme: UrlPartDisplayMode::Dim,
-            www: UrlPartDisplayMode::Dim,
+            scheme: UrlPartDisplayMode::Hide,
+            www: UrlPartDisplayMode::Hide,
             port: UrlPartDisplayMode::Show,
             path: UrlPartDisplayMode::Dim,
             query: UrlPartDisplayMode::Dim,
@@ -934,8 +938,11 @@ fn push_url_segment(
     segments: &mut Vec<UrlDisplaySegment>,
     start: usize,
     end: usize,
-    tone: UrlDisplayTone,
+    tone: Option<UrlDisplayTone>,
 ) {
+    let Some(tone) = tone else {
+        return;
+    };
     if start >= end {
         return;
     }
@@ -983,6 +990,30 @@ fn push_url_suffix_segments(
     }
 }
 
+fn scheme_display_tone(mode: UrlPartDisplayMode, can_hide: bool) -> Option<UrlDisplayTone> {
+    match mode {
+        UrlPartDisplayMode::Show => Some(UrlDisplayTone::Primary),
+        UrlPartDisplayMode::Hide if can_hide => None,
+        UrlPartDisplayMode::Dim | UrlPartDisplayMode::Hide => Some(UrlDisplayTone::Muted),
+    }
+}
+
+fn authority_host_len(host_port: &str) -> usize {
+    if let Some(bracket_end) = host_port.find(']')
+        && host_port.starts_with('[')
+    {
+        bracket_end + 1
+    } else if let Some((host, port)) = host_port.rsplit_once(':')
+        && !host.is_empty()
+        && !port.is_empty()
+        && port.chars().all(|c| c.is_ascii_digit())
+    {
+        host.len()
+    } else {
+        host_port.len()
+    }
+}
+
 fn split_file_url_highlight(
     text: &str,
     rest_offset: usize,
@@ -995,7 +1026,12 @@ fn split_file_url_highlight(
         return None;
     }
     let mut segments = Vec::with_capacity(3);
-    push_url_segment(&mut segments, 0, prefix_end, settings.scheme.tone());
+    push_url_segment(
+        &mut segments,
+        0,
+        prefix_end,
+        scheme_display_tone(settings.scheme, true),
+    );
 
     let trimmed_dir = after_slash.strip_suffix('/');
     if trimmed_dir.is_none()
@@ -1008,7 +1044,7 @@ fn split_file_url_highlight(
                 &mut segments,
                 name_start,
                 text.len(),
-                UrlDisplayTone::Primary,
+                Some(UrlDisplayTone::Primary),
             );
             return Some(segments);
         }
@@ -1017,17 +1053,20 @@ fn split_file_url_highlight(
         &mut segments,
         prefix_end,
         text.len(),
-        UrlDisplayTone::Primary,
+        Some(UrlDisplayTone::Primary),
     );
     Some(segments)
 }
 
-/// Splits a displayed URL string into contiguous UTF-8 byte ranges tagged as
+/// Splits a displayed URL string into visible UTF-8 byte ranges tagged as
 /// [`UrlDisplayTone::Primary`] or [`UrlDisplayTone::Muted`] according to `settings`.
 ///
-/// Adjacent ranges with the same tone are merged. Userinfo (`user:pass@`) is always
-/// muted for security. Non-URL text returns a single `Primary` segment; empty input
-/// returns an empty vector.
+/// Parts configured as [`UrlPartDisplayMode::Hide`] are omitted, except for non-common schemes
+/// (`vetra://`, `view-source:`), which fall back to [`UrlDisplayTone::Muted`] so
+/// internal pages and source views never look like plain search queries. Adjacent visible ranges
+/// with the same tone and contiguous byte bounds are merged. Userinfo (`user:pass@`) is
+/// always visible and muted for security. Non-URL text returns a single `Primary` segment;
+/// empty input returns an empty vector.
 #[must_use]
 pub fn split_url_for_display_highlight(
     text: &str,
@@ -1086,19 +1125,7 @@ pub fn split_url_for_display_highlight(
         return primary_only();
     }
 
-    let host_len = if let Some(bracket_end) = host_port.find(']')
-        && host_port.starts_with('[')
-    {
-        bracket_end + 1
-    } else if let Some((h, p)) = host_port.rsplit_once(':')
-        && !h.is_empty()
-        && !p.is_empty()
-        && p.chars().all(|c| c.is_ascii_digit())
-    {
-        h.len()
-    } else {
-        host_port.len()
-    };
+    let host_len = authority_host_len(host_port);
     if host_len == 0 {
         return primary_only();
     }
@@ -1117,13 +1144,20 @@ pub fn split_url_for_display_highlight(
         0
     };
 
+    let can_hide_scheme = base_offset == 0
+        && (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"));
     let mut segments = Vec::with_capacity(6);
-    push_url_segment(&mut segments, 0, rest_offset, settings.scheme.tone());
+    push_url_segment(
+        &mut segments,
+        0,
+        rest_offset,
+        scheme_display_tone(settings.scheme, can_hide_scheme),
+    );
     push_url_segment(
         &mut segments,
         rest_offset,
         host_start,
-        UrlDisplayTone::Muted,
+        Some(UrlDisplayTone::Muted),
     );
     push_url_segment(
         &mut segments,
@@ -1135,7 +1169,7 @@ pub fn split_url_for_display_highlight(
         &mut segments,
         host_start + www_len,
         host_end,
-        UrlDisplayTone::Primary,
+        Some(UrlDisplayTone::Primary),
     );
     push_url_segment(&mut segments, host_end, suffix_start, settings.port.tone());
     push_url_suffix_segments(&mut segments, text, suffix_start, settings);
@@ -1560,8 +1594,8 @@ mod tests {
     #[test]
     fn splits_http_and_vetra_urls_with_default_display_settings() {
         let defaults = UrlDisplaySettings::default();
-        assert_eq!(defaults.scheme, UrlPartDisplayMode::Dim);
-        assert_eq!(defaults.www, UrlPartDisplayMode::Dim);
+        assert_eq!(defaults.scheme, UrlPartDisplayMode::Hide);
+        assert_eq!(defaults.www, UrlPartDisplayMode::Hide);
         assert_eq!(defaults.port, UrlPartDisplayMode::Show);
         assert_eq!(defaults.path, UrlPartDisplayMode::Dim);
         assert_eq!(defaults.query, UrlPartDisplayMode::Dim);
@@ -1570,7 +1604,6 @@ mod tests {
         assert_eq!(
             split_url_slices("https://www.example.com:8080/path?a=1#frag", defaults),
             vec![
-                ("https://www.", UrlDisplayTone::Muted),
                 ("example.com:8080", UrlDisplayTone::Primary),
                 ("/path?a=1#frag", UrlDisplayTone::Muted),
             ]
@@ -1578,7 +1611,6 @@ mod tests {
         assert_eq!(
             split_url_slices("http://sub.example.com:8080/foo", defaults),
             vec![
-                ("http://", UrlDisplayTone::Muted),
                 ("sub.example.com:8080", UrlDisplayTone::Primary),
                 ("/foo", UrlDisplayTone::Muted),
             ]
@@ -1586,7 +1618,7 @@ mod tests {
         assert_eq!(
             split_url_slices("https://user:pass@example.com/login", defaults),
             vec![
-                ("https://user:pass@", UrlDisplayTone::Muted),
+                ("user:pass@", UrlDisplayTone::Muted),
                 ("example.com", UrlDisplayTone::Primary),
                 ("/login", UrlDisplayTone::Muted),
             ]
@@ -1594,17 +1626,13 @@ mod tests {
         assert_eq!(
             split_url_slices("http://[::1]:8080/api", defaults),
             vec![
-                ("http://", UrlDisplayTone::Muted),
                 ("[::1]:8080", UrlDisplayTone::Primary),
                 ("/api", UrlDisplayTone::Muted),
             ]
         );
         assert_eq!(
             split_url_slices("https://example.com", defaults),
-            vec![
-                ("https://", UrlDisplayTone::Muted),
-                ("example.com", UrlDisplayTone::Primary),
-            ]
+            vec![("example.com", UrlDisplayTone::Primary)]
         );
         assert_eq!(
             split_url_slices("view-source:https://example.com/docs", defaults),
@@ -1625,7 +1653,6 @@ mod tests {
         assert_eq!(
             split_url_slices("https://ru.wikipedia.org/wiki/Привет_мир", defaults),
             vec![
-                ("https://", UrlDisplayTone::Muted),
                 ("ru.wikipedia.org", UrlDisplayTone::Primary),
                 ("/wiki/Привет_мир", UrlDisplayTone::Muted),
             ]
@@ -1661,6 +1688,8 @@ mod tests {
         );
 
         let dim_port = UrlDisplaySettings {
+            scheme: UrlPartDisplayMode::Dim,
+            www: UrlPartDisplayMode::Dim,
             port: UrlPartDisplayMode::Dim,
             ..defaults
         };
@@ -1674,6 +1703,8 @@ mod tests {
         );
 
         let show_query_only = UrlDisplaySettings {
+            scheme: UrlPartDisplayMode::Dim,
+            www: UrlPartDisplayMode::Dim,
             query: UrlPartDisplayMode::Show,
             ..defaults
         };
@@ -1689,6 +1720,8 @@ mod tests {
         );
 
         let show_fragment_only = UrlDisplaySettings {
+            scheme: UrlPartDisplayMode::Dim,
+            www: UrlPartDisplayMode::Dim,
             fragment: UrlPartDisplayMode::Show,
             ..defaults
         };
@@ -1701,6 +1734,7 @@ mod tests {
         );
 
         let show_www_and_path = UrlDisplaySettings {
+            scheme: UrlPartDisplayMode::Dim,
             www: UrlPartDisplayMode::Show,
             path: UrlPartDisplayMode::Show,
             ..defaults
@@ -1716,20 +1750,82 @@ mod tests {
     }
 
     #[test]
+    fn splits_url_parts_with_hide_mode() {
+        let defaults = UrlDisplaySettings::default();
+        let show_scheme_hide_www = UrlDisplaySettings {
+            scheme: UrlPartDisplayMode::Show,
+            www: UrlPartDisplayMode::Hide,
+            path: UrlPartDisplayMode::Hide,
+            query: UrlPartDisplayMode::Hide,
+            fragment: UrlPartDisplayMode::Hide,
+            ..defaults
+        };
+        assert_eq!(
+            split_url_slices(
+                "https://www.example.com:8080/docs?a=1#top",
+                show_scheme_hide_www
+            ),
+            vec![
+                ("https://", UrlDisplayTone::Primary),
+                ("example.com:8080", UrlDisplayTone::Primary),
+            ]
+        );
+        // userinfo stays muted and visible even when scheme and www are hidden.
+        let all_hide = UrlDisplaySettings {
+            scheme: UrlPartDisplayMode::Hide,
+            www: UrlPartDisplayMode::Hide,
+            port: UrlPartDisplayMode::Hide,
+            path: UrlPartDisplayMode::Hide,
+            query: UrlPartDisplayMode::Hide,
+            fragment: UrlPartDisplayMode::Hide,
+        };
+        assert_eq!(
+            split_url_slices(
+                "https://user:pass@www.example.com:8080/docs?a=1#top",
+                all_hide
+            ),
+            vec![
+                ("user:pass@", UrlDisplayTone::Muted),
+                ("example.com", UrlDisplayTone::Primary),
+            ]
+        );
+    }
+
+    #[test]
     fn splits_file_and_non_url_inputs_for_display_highlighting() {
         let defaults = UrlDisplaySettings::default();
         assert_eq!(
             split_url_slices("file:///D:/Downloads/отчёт.html", defaults),
             vec![
-                ("file:///D:/Downloads/", UrlDisplayTone::Muted),
+                ("D:/Downloads/", UrlDisplayTone::Muted),
                 ("отчёт.html", UrlDisplayTone::Primary),
             ]
         );
         assert_eq!(
             split_url_slices("file:///D:/Downloads/", defaults),
+            vec![("D:/Downloads/", UrlDisplayTone::Primary)]
+        );
+        let show_scheme = UrlDisplaySettings {
+            scheme: UrlPartDisplayMode::Show,
+            ..defaults
+        };
+        assert_eq!(
+            split_url_slices("file:///D:/Downloads/отчёт.html", show_scheme),
             vec![
-                ("file:///", UrlDisplayTone::Muted),
-                ("D:/Downloads/", UrlDisplayTone::Primary),
+                ("file:///", UrlDisplayTone::Primary),
+                ("D:/Downloads/", UrlDisplayTone::Muted),
+                ("отчёт.html", UrlDisplayTone::Primary),
+            ]
+        );
+        let dim_scheme = UrlDisplaySettings {
+            scheme: UrlPartDisplayMode::Dim,
+            ..defaults
+        };
+        assert_eq!(
+            split_url_slices("file:///D:/Downloads/отчёт.html", dim_scheme),
+            vec![
+                ("file:///D:/Downloads/", UrlDisplayTone::Muted),
+                ("отчёт.html", UrlDisplayTone::Primary),
             ]
         );
         assert_eq!(

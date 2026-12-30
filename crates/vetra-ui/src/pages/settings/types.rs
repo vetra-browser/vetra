@@ -114,6 +114,31 @@ pub const fn url_part_mode_label(mode: UrlPartDisplayMode, language: Language) -
     match mode {
         UrlPartDisplayMode::Show => s.settings_url_part_mode_show,
         UrlPartDisplayMode::Dim => s.settings_url_part_mode_dim,
+        UrlPartDisplayMode::Hide => s.settings_url_part_mode_hide,
+    }
+}
+
+#[must_use]
+pub const fn url_part_mode_label_for(
+    part: UrlPart,
+    mode: UrlPartDisplayMode,
+    language: Language,
+) -> &'static str {
+    if matches!((part, mode), (UrlPart::Scheme, UrlPartDisplayMode::Hide)) {
+        return language.strings().settings_url_part_scheme_mode_hide;
+    }
+    url_part_mode_label(mode, language)
+}
+
+#[must_use]
+pub const fn url_part_example(part: UrlPart) -> &'static str {
+    match part {
+        UrlPart::Scheme => "https://",
+        UrlPart::Www => "www.",
+        UrlPart::Port => ":8080",
+        UrlPart::Path => "/docs/page",
+        UrlPart::Query => "?a=1",
+        UrlPart::Fragment => "#section",
     }
 }
 
@@ -348,11 +373,14 @@ pub struct SettingsPageActions {
     pub toggle_url_part_select: UrlPartToggleHandler,
     pub dismiss_url_part_select: SelectDismissHandler,
     pub select_url_part_mode: UrlPartModeSelectHandler,
+    pub reset_url_parts: ClickHandler,
     pub toggle_animations: ClickHandler,
     pub toggle_system_window_frame: ClickHandler,
     pub toggle_restore_tabs: ClickHandler,
     pub toggle_unload_bg_tabs_on_startup: ClickHandler,
+    pub reset_tabs_startup: ClickHandler,
     pub toggle_defer_bg_tab_media: ClickHandler,
+    pub reset_tabs_background: ClickHandler,
     pub toggle_history_retention_select: ClickHandler,
     pub dismiss_history_retention_select: SelectDismissHandler,
     pub select_history_retention: HistoryRetentionSelectHandler,
@@ -367,6 +395,7 @@ pub struct SettingsPageActions {
     pub toggle_close_tab_activation_select: ClickHandler,
     pub dismiss_close_tab_activation_select: SelectDismissHandler,
     pub select_close_tab_activation: CloseTabActivationSelectHandler,
+    pub reset_tabs_closing: ClickHandler,
     pub toggle_alt_click_toggle_tab_load: ClickHandler,
     pub toggle_middle_click_close_tab: ClickHandler,
     pub toggle_tab_drag_reorder: ClickHandler,

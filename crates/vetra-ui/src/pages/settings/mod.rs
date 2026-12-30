@@ -452,6 +452,7 @@ fn build_address_bar_and_tabs_sections(
             toggle_url_part_select: actions.toggle_url_part_select.clone(),
             dismiss_url_part_select: take_dismiss(&mut actions.dismiss_url_part_select),
             select_url_part_mode: actions.select_url_part_mode.clone(),
+            reset_url_parts: take_click(&mut actions.reset_url_parts),
         },
     )
     .into_any_element();
@@ -463,11 +464,13 @@ fn build_address_bar_and_tabs_sections(
             toggle_unload_bg_tabs_on_startup: take_click(
                 &mut actions.toggle_unload_bg_tabs_on_startup,
             ),
+            reset_tabs_startup: take_click(&mut actions.reset_tabs_startup),
             toggle_defer_bg_tab_media: take_click(&mut actions.toggle_defer_bg_tab_media),
             toggle_auto_load_unloaded: take_click(&mut actions.toggle_auto_load_unloaded),
             toggle_idle_unload_select: take_click(&mut actions.toggle_idle_unload_select),
             dismiss_idle_unload_select: take_dismiss(&mut actions.dismiss_idle_unload_select),
             select_idle_unload_timeout: actions.select_idle_unload_timeout.clone(),
+            reset_tabs_background: take_click(&mut actions.reset_tabs_background),
             toggle_prefer_related_tab_on_close: take_click(
                 &mut actions.toggle_prefer_related_tab_on_close,
             ),
@@ -478,6 +481,7 @@ fn build_address_bar_and_tabs_sections(
                 &mut actions.dismiss_close_tab_activation_select,
             ),
             select_close_tab_activation: actions.select_close_tab_activation.clone(),
+            reset_tabs_closing: take_click(&mut actions.reset_tabs_closing),
         },
     )
     .into_any_element();

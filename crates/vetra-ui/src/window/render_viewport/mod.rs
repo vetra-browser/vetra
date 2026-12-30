@@ -102,7 +102,9 @@ impl VetraWindow {
     }
 
     fn handle_root_left_mouse_up(&mut self, cx: &mut Context<Self>) {
-        self.stop_all_text_input_drags();
+        if self.stop_all_text_input_drags() {
+            cx.notify();
+        }
         self.nav_history.press_state = None;
         *self.nav_history.hold_task.borrow_mut() = None;
         *self.tab_strip.scroll_hold_task.borrow_mut() = None;
@@ -123,7 +125,11 @@ impl VetraWindow {
             )
             .on_mouse_up_out(
                 gpui::MouseButton::Left,
-                cx.listener(|this, _, _, _| this.stop_all_text_input_drags()),
+                cx.listener(|this, _, _, cx| {
+                    if this.stop_all_text_input_drags() {
+                        cx.notify();
+                    }
+                }),
             )
             .on_mouse_up(
                 gpui::MouseButton::Middle,
@@ -1163,14 +1169,16 @@ impl VetraWindow {
                             if this.update_text_input_drag(ex, Instant::now()) {
                                 cx.notify();
                             }
-                        } else {
-                            this.stop_all_text_input_drags();
+                        } else if this.stop_all_text_input_drags() {
+                            cx.notify();
                         }
                     });
                 },
                 move |_event, _window, cx| {
-                    let _ = weak_up.update(cx, |this, _cx| {
-                        this.stop_all_text_input_drags();
+                    let _ = weak_up.update(cx, |this, cx| {
+                        if this.stop_all_text_input_drags() {
+                            cx.notify();
+                        }
                     });
                 },
             ))

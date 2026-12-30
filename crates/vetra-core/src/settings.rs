@@ -1374,11 +1374,11 @@ mod tests {
             address_bar_search_suggestions: true,
             address_bar_search_suggestions_in_anonymous: true,
             url_display: UrlDisplaySettings {
-                scheme: UrlPartDisplayMode::Dim,
+                scheme: UrlPartDisplayMode::Hide,
                 www: UrlPartDisplayMode::Show,
                 port: UrlPartDisplayMode::Dim,
                 path: UrlPartDisplayMode::Show,
-                query: UrlPartDisplayMode::Dim,
+                query: UrlPartDisplayMode::Hide,
                 fragment: UrlPartDisplayMode::Show,
             },
             animations: true,
@@ -1428,11 +1428,11 @@ mod tests {
         assert!(en_text.contains("address_bar_inline_autocomplete = true\n"));
         assert!(en_text.contains("address_bar_search_suggestions = true\n"));
         assert!(en_text.contains("address_bar_search_suggestions_in_anonymous = true\n"));
-        assert!(en_text.contains("url_part_scheme = dim\n"));
+        assert!(en_text.contains("url_part_scheme = hide\n"));
         assert!(en_text.contains("url_part_www = show\n"));
         assert!(en_text.contains("url_part_port = dim\n"));
         assert!(en_text.contains("url_part_path = show\n"));
-        assert!(en_text.contains("url_part_query = dim\n"));
+        assert!(en_text.contains("url_part_query = hide\n"));
         assert!(en_text.contains("url_part_fragment = show\n"));
         assert!(en_text.contains("tab_min_width = auto\n"));
         assert!(en_text.contains("hide_back_when_empty = true\n"));

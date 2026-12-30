@@ -16,6 +16,7 @@ struct AddressBarSettingsCallbacks {
     toggle_url_part_select: crate::pages::UrlPartToggleHandler,
     dismiss_url_part_select: crate::pages::SelectDismissHandler,
     select_url_part_mode: crate::pages::UrlPartModeSelectHandler,
+    reset_url_parts: crate::widgets::ClickHandler,
 }
 
 struct SearchEngineSettingsCallbacks {
@@ -49,6 +50,9 @@ struct TabSettingsCallbacks {
     toggle_close_tab_activation_select: crate::widgets::ClickHandler,
     dismiss_close_tab_activation_select: crate::pages::SelectDismissHandler,
     select_close_tab_activation: crate::pages::CloseTabActivationSelectHandler,
+    reset_tabs_startup: crate::widgets::ClickHandler,
+    reset_tabs_background: crate::widgets::ClickHandler,
+    reset_tabs_closing: crate::widgets::ClickHandler,
 }
 
 type BoxedSettingsCallback<E> = Box<dyn Fn(&E, &mut Window, &mut App)>;
@@ -1148,6 +1152,9 @@ impl VetraWindow {
             select_close_tab_activation: rc_cb(cx, |w, &m, _, cx| {
                 w.handle_select_close_tab_activation(m, cx);
             }),
+            reset_tabs_startup: box_cb(cx, |w, _, _, cx| w.reset_tabs_startup_settings(cx)),
+            reset_tabs_background: box_cb(cx, |w, _, _, cx| w.reset_tabs_background_settings(cx)),
+            reset_tabs_closing: box_cb(cx, |w, _, _, cx| w.reset_tabs_closing_settings(cx)),
         }
     }
 
@@ -1164,6 +1171,7 @@ impl VetraWindow {
             select_url_part_mode: rc_cb(cx, |w, &(part, mode), _, cx| {
                 w.handle_select_url_part_mode(part, mode, cx);
             }),
+            reset_url_parts: box_cb(cx, |w, _, _, cx| w.reset_url_parts(cx)),
         }
     }
 
@@ -1237,11 +1245,14 @@ impl VetraWindow {
             toggle_url_part_select: addr.toggle_url_part_select,
             dismiss_url_part_select: addr.dismiss_url_part_select,
             select_url_part_mode: addr.select_url_part_mode,
+            reset_url_parts: addr.reset_url_parts,
             toggle_animations: box_cb(cx, Self::on_cfg_animations),
             toggle_system_window_frame: box_cb(cx, Self::on_cfg_sys_frame),
             toggle_restore_tabs: box_cb(cx, Self::on_cfg_restore),
             toggle_unload_bg_tabs_on_startup: box_cb(cx, Self::toggle_unload_bg),
+            reset_tabs_startup: tabs.reset_tabs_startup,
             toggle_defer_bg_tab_media: box_cb(cx, Self::toggle_defer_media),
+            reset_tabs_background: tabs.reset_tabs_background,
             toggle_history_retention_select: box_cb(cx, Self::toggle_hist_sel),
             dismiss_history_retention_select: box_cb(cx, Self::on_cfg_dismiss_sel),
             select_history_retention: rc_cb(cx, |w, &r, win, cx| {
@@ -1258,6 +1269,7 @@ impl VetraWindow {
             toggle_close_tab_activation_select: tabs.toggle_close_tab_activation_select,
             dismiss_close_tab_activation_select: tabs.dismiss_close_tab_activation_select,
             select_close_tab_activation: tabs.select_close_tab_activation,
+            reset_tabs_closing: tabs.reset_tabs_closing,
             toggle_alt_click_toggle_tab_load: box_cb(cx, Self::toggle_alt_click),
             toggle_middle_click_close_tab: box_cb(cx, Self::toggle_mid_close),
             toggle_tab_drag_reorder: box_cb(cx, Self::toggle_tab_drag),

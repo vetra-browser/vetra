@@ -1,19 +1,22 @@
 use gpui::{IntoElement, SharedString, div, prelude::*, px};
+#[cfg(test)]
+use vetra_core::UrlDisplayTone;
 use vetra_core::{
-    CloseTabActivation, IdleUnloadTimeout, Language, UrlDisplaySettings, UrlDisplayTone, UrlPart,
+    CloseTabActivation, IdleUnloadTimeout, Language, UrlDisplaySettings, UrlPart,
     UrlPartDisplayMode,
 };
 
 use super::types::{
     CloseTabActivationSelectHandler, IdleUnloadTimeoutSelectHandler, UrlPartModeSelectHandler,
-    UrlPartToggleHandler, close_tab_activation_label, idle_unload_timeout_label, url_part_label,
-    url_part_mode_label, url_part_select_id,
+    UrlPartToggleHandler, close_tab_activation_label, idle_unload_timeout_label, url_part_example,
+    url_part_label, url_part_mode_label_for, url_part_select_id,
 };
 use super::{render_section_heading, settings_indented_row_collapse, settings_row_collapse};
+use crate::motion::{InteractiveMotion, lerp_hsla};
 use crate::pages::{SelectDismissHandler, SettingsSearchMatches};
 use crate::widgets::{
-    AnimatedCollapse, ClickHandler, SectionHeader, Select, SelectOption, SettingRow,
-    SettingToggleRow, UiPalette,
+    AnimatedCollapse, AnimatedHorizontalReveal, ClickHandler, IconButton, IconGlyph, SectionHeader,
+    Select, SelectOption, SettingRow, SettingToggleRow, UiPalette,
 };
 
 #[expect(
@@ -45,6 +48,7 @@ pub(super) struct AddressBarSectionActions {
     pub toggle_url_part_select: UrlPartToggleHandler,
     pub dismiss_url_part_select: SelectDismissHandler,
     pub select_url_part_mode: UrlPartModeSelectHandler,
+    pub reset_url_parts: ClickHandler,
 }
 
 impl AddressBarSectionInput {
@@ -85,11 +89,39 @@ struct UrlPartSelectSpec<'a> {
     on_select: &'a UrlPartModeSelectHandler,
 }
 
+#[cfg(target_os = "windows")]
+const CODE_FONT_FAMILY: &str = "Consolas";
+#[cfg(target_os = "macos")]
+const CODE_FONT_FAMILY: &str = "Menlo";
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+const CODE_FONT_FAMILY: &str = "monospace";
+
+const URL_PART_SELECT_WIDTH_PX: f32 = 216.0;
+
+fn render_url_part_example_chip(part: UrlPart, palette: &UiPalette) -> impl IntoElement + use<> {
+    let example = url_part_example(part);
+    div().flex().child(
+        div()
+            .px(px(6.0))
+            .py(px(1.0))
+            .rounded(px(4.0))
+            .bg(palette.control_bg)
+            .border_1()
+            .border_color(palette.card_border)
+            .font_family(CODE_FONT_FAMILY)
+            .text_size(px(12.0))
+            .line_height(px(16.0))
+            .text_color(palette.text_secondary)
+            .child(example),
+    )
+}
+
 fn build_url_part_select(spec: UrlPartSelectSpec<'_>) -> Select {
     let part = spec.part;
     let select_id = url_part_select_id(part);
     let toggle_cb = spec.on_toggle.clone();
     let mut control = Select::new(select_id, spec.open)
+        .width(URL_PART_SELECT_WIDTH_PX)
         .palette(*spec.palette)
         .on_toggle(move |_, window, cx| toggle_cb(&part, window, cx))
         .on_dismiss(spec.on_dismiss);
@@ -103,7 +135,7 @@ fn build_url_part_select(spec: UrlPartSelectSpec<'_>) -> Select {
         control = control.option(
             SelectOption::new(
                 opt_id,
-                url_part_mode_label(candidate, spec.language),
+                url_part_mode_label_for(part, candidate, spec.language),
                 candidate == spec.current,
             )
             .on_click(move |_, window, cx| cb(&(part, candidate), window, cx)),
@@ -125,8 +157,6 @@ fn url_part_row_id(part: UrlPart) -> &'static str {
 
 #[cfg(test)]
 pub(crate) const URL_PREVIEW_SAMPLE: &str = "https://www.example.com:8080/docs/page?a=1#section";
-#[cfg(not(test))]
-const URL_PREVIEW_SAMPLE: &str = "https://www.example.com:8080/docs/page?a=1#section";
 
 #[cfg(test)]
 pub(crate) fn url_parts_preview_segments(
@@ -138,12 +168,73 @@ pub(crate) fn url_parts_preview_segments(
         .collect()
 }
 
+fn url_preview_part_ids(part: UrlPart) -> (&'static str, &'static str, &'static str) {
+    match part {
+        UrlPart::Scheme => (
+            "url-preview-reveal-scheme",
+            "url-preview-color-scheme",
+            "setting-url-preview-scheme",
+        ),
+        UrlPart::Www => (
+            "url-preview-reveal-www",
+            "url-preview-color-www",
+            "setting-url-preview-www",
+        ),
+        UrlPart::Port => (
+            "url-preview-reveal-port",
+            "url-preview-color-port",
+            "setting-url-preview-port",
+        ),
+        UrlPart::Path => (
+            "url-preview-reveal-path",
+            "url-preview-color-path",
+            "setting-url-preview-path",
+        ),
+        UrlPart::Query => (
+            "url-preview-reveal-query",
+            "url-preview-color-query",
+            "setting-url-preview-query",
+        ),
+        UrlPart::Fragment => (
+            "url-preview-reveal-fragment",
+            "url-preview-color-fragment",
+            "setting-url-preview-fragment",
+        ),
+    }
+}
+
+fn render_url_preview_part(
+    part: UrlPart,
+    mode: UrlPartDisplayMode,
+    palette: &UiPalette,
+) -> impl IntoElement + use<> {
+    let palette = *palette;
+    let (reveal_id, color_id, selector) = url_preview_part_ids(part);
+    let text = url_part_example(part);
+    let visible = mode != UrlPartDisplayMode::Hide;
+    let is_muted = mode != UrlPartDisplayMode::Show;
+    AnimatedHorizontalReveal::new(reveal_id, visible, move || {
+        InteractiveMotion::new(color_id, move |frame| {
+            let color = lerp_hsla(palette.text_primary, palette.text_secondary, frame.active);
+            div()
+                .debug_selector(move || selector.to_string())
+                .whitespace_nowrap()
+                .text_color(color)
+                .child(text)
+        })
+        .active(is_muted)
+        .pressable(false)
+        .hover_spring(None)
+        .press_spring(None)
+    })
+}
+
 fn build_url_parts_preview(
     url_display: UrlDisplaySettings,
     palette: &UiPalette,
 ) -> impl IntoElement + use<> {
-    let segments = vetra_core::split_url_for_display_highlight(URL_PREVIEW_SAMPLE, url_display);
-    let mut row = div()
+    let palette = *palette;
+    div()
         .id("setting-url-parts-preview")
         .debug_selector(|| "setting-url-parts-preview".to_string())
         .w_full()
@@ -159,16 +250,83 @@ fn build_url_parts_preview(
         .flex_wrap()
         .items_center()
         .text_size(px(14.0))
-        .line_height(px(20.0));
-    for segment in segments {
-        let color = match segment.tone {
-            UrlDisplayTone::Primary => palette.text_primary,
-            UrlDisplayTone::Muted => palette.text_secondary,
-        };
-        let text = SharedString::from(URL_PREVIEW_SAMPLE[segment.range].to_string());
-        row = row.child(div().text_color(color).child(text));
-    }
-    row
+        .line_height(px(20.0))
+        .child(render_url_preview_part(
+            UrlPart::Scheme,
+            url_display.scheme,
+            &palette,
+        ))
+        .child(render_url_preview_part(
+            UrlPart::Www,
+            url_display.www,
+            &palette,
+        ))
+        .child(
+            div()
+                .debug_selector(|| "setting-url-preview-host".to_string())
+                .whitespace_nowrap()
+                .text_color(palette.text_primary)
+                .child("example.com"),
+        )
+        .child(render_url_preview_part(
+            UrlPart::Port,
+            url_display.port,
+            &palette,
+        ))
+        .child(render_url_preview_part(
+            UrlPart::Path,
+            url_display.path,
+            &palette,
+        ))
+        .child(render_url_preview_part(
+            UrlPart::Query,
+            url_display.query,
+            &palette,
+        ))
+        .child(render_url_preview_part(
+            UrlPart::Fragment,
+            url_display.fragment,
+            &palette,
+        ))
+}
+
+struct GroupResetSpec {
+    reveal_id: &'static str,
+    button_id: &'static str,
+    is_custom: bool,
+    on_reset: ClickHandler,
+}
+
+fn render_group_header_with_reset(
+    title: &'static str,
+    language: Language,
+    palette: &UiPalette,
+    reset: GroupResetSpec,
+) -> impl IntoElement + use<> {
+    let palette = *palette;
+    let s = language.strings();
+    div().pb(px(8.0)).child(
+        div()
+            .min_h(px(24.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .child(SectionHeader::new(title).palette(palette))
+            .child(
+                AnimatedHorizontalReveal::new(reset.reveal_id, reset.is_custom, move || {
+                    IconButton::new(reset.button_id, IconGlyph::RotateCw)
+                        .ghost()
+                        .danger_on_hover()
+                        .box_size(24.0)
+                        .icon_size(13.0)
+                        .palette(palette)
+                        .tooltip(s.settings_downloads_folder_reset)
+                        .on_click(reset.on_reset)
+                })
+                .leading_gap_px(6.0),
+            ),
+    )
 }
 
 fn render_url_parts_group(
@@ -176,11 +334,13 @@ fn render_url_parts_group(
     on_toggle: &UrlPartToggleHandler,
     on_dismiss: SelectDismissHandler,
     on_select: &UrlPartModeSelectHandler,
+    on_reset: ClickHandler,
 ) -> impl IntoElement + use<> {
     let palette = input.palette;
     let language = input.language;
     let s = language.strings();
     let url_display = input.url_display;
+    let is_custom = url_display != UrlDisplaySettings::default();
     let show_any = input.show_url_parts.iter().any(|&v| v);
     let mut rows = Vec::with_capacity(UrlPart::ALL.len());
     let mut dismiss_slot = Some(on_dismiss);
@@ -202,20 +362,29 @@ fn render_url_parts_group(
             on_select,
         });
         rows.push(settings_row_collapse(row_id, visible, move || {
-            SettingRow::new(setting_id, url_part_label(part, language), select).palette(palette)
+            SettingRow::new(setting_id, url_part_label(part, language), select)
+                .description_element(render_url_part_example_chip(part, &palette))
+                .palette(palette)
         }));
     }
     AnimatedCollapse::new("search-address-bar-group-url-parts", show_any, move || {
-        let mut col =
-            div()
-                .w_full()
-                .pt(px(10.0))
-                .flex()
-                .flex_col()
-                .child(div().pb(px(8.0)).child(
-                    SectionHeader::new(s.settings_address_bar_url_parts_group).palette(palette),
-                ))
-                .child(build_url_parts_preview(url_display, &palette));
+        let mut col = div()
+            .w_full()
+            .pt(px(10.0))
+            .flex()
+            .flex_col()
+            .child(render_group_header_with_reset(
+                s.settings_address_bar_url_parts_group,
+                language,
+                &palette,
+                GroupResetSpec {
+                    reveal_id: "setting-url-parts-reset-reveal",
+                    button_id: "setting-url-parts-reset",
+                    is_custom,
+                    on_reset,
+                },
+            ))
+            .child(build_url_parts_preview(url_display, &palette));
         for row in rows {
             col = col.child(row);
         }
@@ -243,6 +412,7 @@ pub(super) fn render_address_bar_section(
         &actions.toggle_url_part_select,
         actions.dismiss_url_part_select,
         &actions.select_url_part_mode,
+        actions.reset_url_parts,
     );
     AnimatedCollapse::new("search-section-address-bar", input.visible, move || {
         div()
@@ -346,15 +516,18 @@ pub(super) struct TabsSectionInput {
 pub(super) struct TabsSectionActions {
     pub toggle_restore_tabs: ClickHandler,
     pub toggle_unload_bg_tabs_on_startup: ClickHandler,
+    pub reset_tabs_startup: ClickHandler,
     pub toggle_defer_bg_tab_media: ClickHandler,
     pub toggle_auto_load_unloaded: ClickHandler,
     pub toggle_idle_unload_select: ClickHandler,
     pub dismiss_idle_unload_select: SelectDismissHandler,
     pub select_idle_unload_timeout: IdleUnloadTimeoutSelectHandler,
+    pub reset_tabs_background: ClickHandler,
     pub toggle_prefer_related_tab_on_close: ClickHandler,
     pub toggle_close_tab_activation_select: ClickHandler,
     pub dismiss_close_tab_activation_select: SelectDismissHandler,
     pub select_close_tab_activation: CloseTabActivationSelectHandler,
+    pub reset_tabs_closing: ClickHandler,
 }
 
 impl TabsSectionInput {
@@ -459,27 +632,35 @@ struct TabsStartupRowsSpec {
     unload_bg_tabs: ToggleRowState,
     on_toggle_restore_tabs: ClickHandler,
     on_toggle_unload_bg_tabs_on_startup: ClickHandler,
+    on_reset: ClickHandler,
 }
 
-fn render_tabs_group<F: FnOnce() -> gpui::Div + 'static>(
+struct TabsGroupSpec {
     id: &'static str,
     visible: bool,
     title: &'static str,
     top_gap: f32,
-    palette: &UiPalette,
+    language: Language,
+    palette: UiPalette,
+    reset: GroupResetSpec,
+}
+
+fn render_tabs_group<F: FnOnce() -> gpui::Div + 'static>(
+    spec: TabsGroupSpec,
     build_rows: F,
 ) -> impl IntoElement + use<F> {
-    let palette = *palette;
-    AnimatedCollapse::new(id, visible, move || {
+    let palette = spec.palette;
+    AnimatedCollapse::new(spec.id, spec.visible, move || {
         let mut col = div().w_full().pb(px(10.0)).flex().flex_col();
-        if top_gap > 0.0 {
-            col = col.pt(px(top_gap));
+        if spec.top_gap > 0.0 {
+            col = col.pt(px(spec.top_gap));
         }
-        col.child(
-            div()
-                .pb(px(8.0))
-                .child(SectionHeader::new(title).palette(palette)),
-        )
+        col.child(render_group_header_with_reset(
+            spec.title,
+            spec.language,
+            &palette,
+            spec.reset,
+        ))
         .child(build_rows())
     })
     .fast(true)
@@ -490,12 +671,22 @@ fn render_tabs_startup_rows(spec: TabsStartupRowsSpec) -> impl IntoElement + use
     let s = spec.language.strings();
     let restore_previous_tabs = spec.restore_tabs.checked;
     let visible = spec.restore_tabs.visible || spec.unload_bg_tabs.visible;
+    let is_custom = !restore_previous_tabs || spec.unload_bg_tabs.checked;
     render_tabs_group(
-        "search-tabs-group-startup",
-        visible,
-        s.settings_tabs_group_startup,
-        0.0,
-        &palette,
+        TabsGroupSpec {
+            id: "search-tabs-group-startup",
+            visible,
+            title: s.settings_tabs_group_startup,
+            top_gap: 0.0,
+            language: spec.language,
+            palette,
+            reset: GroupResetSpec {
+                reveal_id: "setting-tabs-startup-reset-reveal",
+                button_id: "setting-tabs-startup-reset",
+                is_custom,
+                on_reset: spec.on_reset,
+            },
+        },
         move || {
             div()
                 .w_full()
@@ -540,9 +731,11 @@ struct TabsUnloadRowsSpec {
     defer_bg_media: ToggleRowState,
     show_idle_unload: bool,
     idle_unload_control: Select,
+    idle_unload_timeout: IdleUnloadTimeout,
     auto_load: ToggleRowState,
     on_toggle_defer_bg_media: ClickHandler,
     on_toggle_auto_load: ClickHandler,
+    on_reset: ClickHandler,
 }
 
 fn render_tabs_unload_rows(spec: TabsUnloadRowsSpec) -> impl IntoElement + use<> {
@@ -552,12 +745,23 @@ fn render_tabs_unload_rows(spec: TabsUnloadRowsSpec) -> impl IntoElement + use<>
     let auto_load = spec.auto_load.checked;
     let idle_unload_control = spec.idle_unload_control;
     let visible = spec.defer_bg_media.visible || spec.show_idle_unload || spec.auto_load.visible;
+    let is_custom =
+        !defer_bg_media || spec.idle_unload_timeout != IdleUnloadTimeout::default() || !auto_load;
     render_tabs_group(
-        "search-tabs-group-background",
-        visible,
-        s.settings_tabs_group_background,
-        6.0,
-        &palette,
+        TabsGroupSpec {
+            id: "search-tabs-group-background",
+            visible,
+            title: s.settings_tabs_group_background,
+            top_gap: 6.0,
+            language: spec.language,
+            palette,
+            reset: GroupResetSpec {
+                reveal_id: "setting-tabs-background-reset-reveal",
+                button_id: "setting-tabs-background-reset",
+                is_custom,
+                on_reset: spec.on_reset,
+            },
+        },
         move || {
             div()
                 .w_full()
@@ -614,7 +818,9 @@ struct TabsCloseRowsSpec {
     prefer_related: ToggleRowState,
     show_activation_select: bool,
     activation_control: Select,
+    close_tab_activation: CloseTabActivation,
     on_toggle_prefer_related: ClickHandler,
+    on_reset: ClickHandler,
 }
 
 fn render_tabs_close_rows(spec: TabsCloseRowsSpec) -> impl IntoElement + use<> {
@@ -623,12 +829,22 @@ fn render_tabs_close_rows(spec: TabsCloseRowsSpec) -> impl IntoElement + use<> {
     let prefer_related = spec.prefer_related.checked;
     let activation_control = spec.activation_control;
     let visible = spec.prefer_related.visible || spec.show_activation_select;
+    let is_custom = !prefer_related || spec.close_tab_activation != CloseTabActivation::default();
     render_tabs_group(
-        "search-tabs-group-closing",
-        visible,
-        s.settings_tabs_group_closing,
-        6.0,
-        &palette,
+        TabsGroupSpec {
+            id: "search-tabs-group-closing",
+            visible,
+            title: s.settings_tabs_group_closing,
+            top_gap: 6.0,
+            language: spec.language,
+            palette,
+            reset: GroupResetSpec {
+                reveal_id: "setting-tabs-closing-reset-reveal",
+                button_id: "setting-tabs-closing-reset",
+                is_custom,
+                on_reset: spec.on_reset,
+            },
+        },
         move || {
             div()
                 .w_full()
@@ -684,9 +900,11 @@ pub(super) fn render_tabs_section(
     let defer_background_tab_media = input.defer_background_tab_media;
     let auto_load_unloaded_tabs = input.auto_load_unloaded_tabs;
     let prefer_related_tab_on_close = input.prefer_related_tab_on_close;
+    let idle_unload_timeout = input.idle_unload_timeout;
+    let close_tab_activation = input.close_tab_activation;
     let idle_unload_control = build_idle_unload_select(
         language,
-        input.idle_unload_timeout,
+        idle_unload_timeout,
         input.idle_unload_select_open,
         &palette,
         actions.toggle_idle_unload_select,
@@ -695,7 +913,7 @@ pub(super) fn render_tabs_section(
     );
     let close_tab_activation_control = build_close_tab_activation_select(
         language,
-        input.close_tab_activation,
+        close_tab_activation,
         input.close_tab_activation_select_open,
         &palette,
         actions.toggle_close_tab_activation_select,
@@ -723,6 +941,7 @@ pub(super) fn render_tabs_section(
                 },
                 on_toggle_restore_tabs: actions.toggle_restore_tabs,
                 on_toggle_unload_bg_tabs_on_startup: actions.toggle_unload_bg_tabs_on_startup,
+                on_reset: actions.reset_tabs_startup,
             }))
             .child(render_tabs_unload_rows(TabsUnloadRowsSpec {
                 palette,
@@ -733,12 +952,14 @@ pub(super) fn render_tabs_section(
                 },
                 show_idle_unload,
                 idle_unload_control,
+                idle_unload_timeout,
                 auto_load: ToggleRowState {
                     visible: show_auto_load,
                     checked: auto_load_unloaded_tabs,
                 },
                 on_toggle_defer_bg_media: actions.toggle_defer_bg_tab_media,
                 on_toggle_auto_load: actions.toggle_auto_load_unloaded,
+                on_reset: actions.reset_tabs_background,
             }))
             .child(render_tabs_close_rows(TabsCloseRowsSpec {
                 palette,
@@ -749,7 +970,9 @@ pub(super) fn render_tabs_section(
                 },
                 show_activation_select: show_close_tab_activation,
                 activation_control: close_tab_activation_control,
+                close_tab_activation,
                 on_toggle_prefer_related: actions.toggle_prefer_related_tab_on_close,
+                on_reset: actions.reset_tabs_closing,
             }))
     })
     .fast(true)

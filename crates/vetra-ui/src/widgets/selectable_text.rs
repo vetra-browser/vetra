@@ -147,7 +147,9 @@ impl SelectableTextGroup {
             return false;
         };
         match self.drag {
-            TextSelectionDrag::None => false,
+            TextSelectionDrag::None
+            | TextSelectionDrag::PendingUnfocused { .. }
+            | TextSelectionDrag::UnfocusedCharacter => false,
             TextSelectionDrag::Character => {
                 let idx = self.hit_test_field(field_id, window_pos, true);
                 self.input.set_cursor(idx, true);

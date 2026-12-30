@@ -1349,3 +1349,91 @@ fn interactive_motion_suppresses_hover_during_external_file_drag(cx: &mut gpui::
         max_hover.get()
     );
 }
+
+#[test]
+fn address_url_reveal_springs_on_focus_and_blur_and_snaps_on_text_change() {
+    let t0 = Instant::now();
+    let url = "https://www.example.com/docs/page";
+    let mut anim = AddressUrlRevealState::new(t0);
+
+    // Initial unfocused frame starts settled at 0.0.
+    let f0 = anim.step(url, AddressUrlRevealTarget::Unfocused, true, t0, false);
+    assert_eq!(f0.reveal_t, 0.0);
+    assert_eq!(f0.color_t, 0.0);
+    assert!(f0.settled);
+
+    // Pressing on an unfocused address bar brightens dimmed text immediately while holding reveal at 0.0.
+    let mut t = t0 + Duration::from_secs(10);
+    let f_hold_start = anim.step(url, AddressUrlRevealTarget::BrightenedOnly, true, t, false);
+    assert_eq!(f_hold_start.reveal_t, 0.0);
+    assert!(f_hold_start.color_t < 0.5 && !f_hold_start.settled);
+    for _ in 0..3 {
+        t += Duration::from_millis(16);
+        let f = anim.step(url, AddressUrlRevealTarget::BrightenedOnly, true, t, false);
+        assert_eq!(f.reveal_t, 0.0);
+        assert!(f.color_t > 0.05);
+    }
+
+    // Releasing starts the reveal spring from 0.0 -> 1.0 while color continues smoothly.
+    t += Duration::from_millis(16);
+    let f_focus_start = anim.step(url, AddressUrlRevealTarget::Revealed, true, t, false);
+    assert!(f_focus_start.reveal_t < 0.5 && !f_focus_start.settled);
+
+    // Mid-flight after ~45ms is strictly between 0 and 1.
+    let mut v_mid = f_focus_start.reveal_t;
+    for _ in 0..3 {
+        t += Duration::from_millis(16);
+        let f = anim.step(url, AddressUrlRevealTarget::Revealed, true, t, false);
+        v_mid = f.reveal_t;
+    }
+    assert!(
+        v_mid > 0.1 && v_mid < 0.99,
+        "expected mid-flight, got {v_mid}"
+    );
+
+    // Mid-flight blur reverses smoothly instead of snapping to 0.0.
+    t += Duration::from_millis(16);
+    let f_rev = anim.step(url, AddressUrlRevealTarget::Unfocused, true, t, false);
+    assert!(
+        f_rev.reveal_t > 0.05 && !f_rev.settled,
+        "expected smooth reversal, got {}",
+        f_rev.reveal_t
+    );
+
+    // Eventually settles at 0.0 when unfocused.
+    let mut last = f_rev;
+    for _ in 0..40 {
+        t += Duration::from_millis(16);
+        last = anim.step(url, AddressUrlRevealTarget::Unfocused, true, t, false);
+        if last.settled {
+            break;
+        }
+    }
+    assert_eq!(last.reveal_t, 0.0);
+    assert_eq!(last.color_t, 0.0);
+    assert!(last.settled);
+
+    // Changing text (tab switch or typing) snaps immediately to target without replaying animation.
+    let f_edit = anim.step(
+        "https://rust-lang.org",
+        AddressUrlRevealTarget::Revealed,
+        true,
+        t,
+        false,
+    );
+    assert_eq!(f_edit.reveal_t, 1.0);
+    assert_eq!(f_edit.color_t, 1.0);
+    assert!(f_edit.settled);
+
+    // reduce_motion snaps immediately on focus/blur transitions.
+    let f_rm = anim.step(
+        "https://rust-lang.org",
+        AddressUrlRevealTarget::Unfocused,
+        true,
+        t + Duration::from_millis(16),
+        true,
+    );
+    assert_eq!(f_rm.reveal_t, 0.0);
+    assert_eq!(f_rm.color_t, 0.0);
+    assert!(f_rm.settled);
+}

@@ -7,7 +7,7 @@ use super::{ChromePanelRenderCtx, ToolbarItemRenderState};
 use vetra_core::SiteSecurityState;
 
 const ADDRESS_SITE_INFO_ICON_ONLY_WIDTH_PX: f32 = 24.0;
-const ADDRESS_SITE_INFO_TRAILING_GAP_PX: f32 = 6.0;
+const ADDRESS_SITE_INFO_TRAILING_GAP_PX: f32 = 4.0;
 
 fn resolve_site_info_indicator_visuals(
     state: SiteSecurityState,
@@ -135,44 +135,423 @@ fn render_site_info_indicator_pill(
     .active(site_info_open)
 }
 
-fn build_address_text_runs(
-    display_text: &str,
-    font: &gpui::Font,
-    primary_color: Hsla,
+struct UrlRenderSpan {
+    range: std::ops::Range<usize>,
+    unfocused_tone: Option<vetra_core::UrlDisplayTone>,
+}
+
+struct PaintedUrlSpan {
+    range: std::ops::Range<usize>,
+    line: gpui::ShapedLine,
+    start_x: f32,
+    natural_w: f32,
+    anim_w: f32,
+    hidden: bool,
+}
+
+struct AddressTextPaintParams {
+    bounds: Bounds<Pixels>,
+    font: gpui::Font,
+    font_size: Pixels,
+    line_height: Pixels,
+    text_color: Hsla,
     muted_color: Hsla,
-    url_display: Option<vetra_core::UrlDisplaySettings>,
-) -> Vec<TextRun> {
-    let Some(settings) = url_display.filter(|_| !display_text.is_empty()) else {
-        return vec![TextRun {
-            len: display_text.len(),
-            font: font.clone(),
-            color: primary_color,
+    color_t: f32,
+    focused: bool,
+    show_caret: bool,
+    sel_range: std::ops::Range<usize>,
+    cursor_idx: usize,
+    caret_active_at: Instant,
+    reduce_motion: bool,
+}
+
+fn partition_url_render_spans(
+    text: &str,
+    settings: vetra_core::UrlDisplaySettings,
+) -> Vec<UrlRenderSpan> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let segments = vetra_core::split_url_for_display_highlight(text, settings);
+    let mut spans = Vec::with_capacity(segments.len() + 2);
+    let mut cursor = 0;
+    for seg in segments {
+        if seg.range.start > cursor {
+            spans.push(UrlRenderSpan {
+                range: cursor..seg.range.start,
+                unfocused_tone: None,
+            });
+        }
+        cursor = seg.range.end;
+        spans.push(UrlRenderSpan {
+            range: seg.range,
+            unfocused_tone: Some(seg.tone),
+        });
+    }
+    if cursor < text.len() {
+        spans.push(UrlRenderSpan {
+            range: cursor..text.len(),
+            unfocused_tone: None,
+        });
+    }
+    spans
+}
+
+fn animated_x_for_byte(spans: &[PaintedUrlSpan], byte_idx: usize, reveal_t: f32) -> f32 {
+    for span in spans {
+        if byte_idx <= span.range.end {
+            let local_idx = byte_idx.saturating_sub(span.range.start);
+            let local_x = f32::from(span.line.x_for_index(local_idx));
+            return if span.hidden {
+                span.start_x + local_x * reveal_t
+            } else {
+                span.start_x + local_x
+            };
+        }
+    }
+    spans.last().map_or(0.0, |s| s.start_x + s.anim_w)
+}
+
+fn paint_address_caret(
+    caret_x: Pixels,
+    box_y: Pixels,
+    params: &AddressTextPaintParams,
+    window: &mut Window,
+) {
+    let alpha = caret_blink_alpha(
+        Instant::now().saturating_duration_since(params.caret_active_at),
+        params.reduce_motion,
+    );
+    let caret_bounds = Bounds::new(
+        point(params.bounds.origin.x + caret_x, box_y),
+        size(px(2.0), params.line_height),
+    );
+    window.paint_quad(fill(
+        caret_bounds,
+        Hsla::from(rgba(0x93_c5_fd_ff)).opacity(alpha),
+    ));
+    if !params.reduce_motion {
+        window.request_animation_frame();
+    }
+}
+
+fn shape_animated_url_spans(
+    display_text: &str,
+    spans: &[UrlRenderSpan],
+    reveal_t: f32,
+    params: &AddressTextPaintParams,
+    window: &Window,
+) -> Vec<PaintedUrlSpan> {
+    let mut painted = Vec::with_capacity(spans.len());
+    let mut cursor_x = 0.0_f32;
+    for span in spans {
+        let slice = &display_text[span.range.clone()];
+        let color = match span.unfocused_tone {
+            Some(vetra_core::UrlDisplayTone::Primary) => params.text_color,
+            Some(vetra_core::UrlDisplayTone::Muted) => {
+                lerp_hsla(params.muted_color, params.text_color, params.color_t)
+            }
+            None => params.text_color.opacity(reveal_t),
+        };
+        let run = TextRun {
+            len: slice.len(),
+            font: params.font.clone(),
+            color,
             background_color: None,
             underline: None,
             strikethrough: None,
-        }];
-    };
-    vetra_core::split_url_for_display_highlight(display_text, settings)
-        .into_iter()
-        .map(|seg| TextRun {
-            len: seg.range.len(),
+        };
+        let line = window.text_system().shape_line(
+            SharedString::from(slice.to_string()),
+            params.font_size,
+            &[run],
+            None,
+        );
+        let natural_w = f32::from(line.width);
+        let hidden = span.unfocused_tone.is_none();
+        let anim_w = if hidden {
+            natural_w * reveal_t
+        } else {
+            natural_w
+        };
+        painted.push(PaintedUrlSpan {
+            range: span.range.clone(),
+            line,
+            start_x: cursor_x,
+            natural_w,
+            anim_w,
+            hidden,
+        });
+        cursor_x += anim_w;
+    }
+    painted
+}
+
+fn paint_animated_address_url(
+    display_text: &str,
+    spans: &[UrlRenderSpan],
+    reveal_t: f32,
+    params: &AddressTextPaintParams,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<gpui::ShapedLine> {
+    let painted = shape_animated_url_spans(display_text, spans, reveal_t, params, window);
+    let ref_line = &painted.first()?.line;
+    let delta_y = resolve_optical_baseline_delta(
+        ref_line.ascent,
+        ref_line.descent,
+        params.font_size,
+        ref_line.runs.first().map(|r| r.font_id),
+        window,
+    );
+    let (box_y, glyph_paint_y) = address_text_vertical_positions(
+        params.bounds.origin.y,
+        params.bounds.size.height,
+        params.line_height,
+        delta_y,
+    );
+
+    if params.focused && params.sel_range.start != params.sel_range.end {
+        let start_x = animated_x_for_byte(&painted, params.sel_range.start, reveal_t);
+        let end_x = animated_x_for_byte(&painted, params.sel_range.end, reveal_t);
+        let sel_bounds = Bounds::new(
+            point(params.bounds.origin.x + px(start_x), box_y),
+            size(px((end_x - start_x).max(2.0)), params.line_height),
+        );
+        window.paint_quad(fill(sel_bounds, rgba(0x3b_82_f6_66)));
+    }
+
+    for span in &painted {
+        if !span.hidden {
+            let origin = point(params.bounds.origin.x + px(span.start_x), glyph_paint_y);
+            let _ = span.line.paint(
+                origin,
+                params.line_height,
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+            );
+        } else if span.anim_w > 0.5 {
+            let clip_bounds = Bounds::new(
+                point(
+                    params.bounds.origin.x + px(span.start_x),
+                    params.bounds.origin.y,
+                ),
+                size(px(span.anim_w), params.bounds.size.height),
+            );
+            let paint_x = if span.range.start == 0 {
+                span.start_x - (span.natural_w - span.anim_w)
+            } else {
+                span.start_x
+            };
+            let origin = point(params.bounds.origin.x + px(paint_x), glyph_paint_y);
+            window.with_content_mask(
+                Some(gpui::ContentMask {
+                    bounds: clip_bounds,
+                }),
+                |window| {
+                    let _ = span.line.paint(
+                        origin,
+                        params.line_height,
+                        TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    );
+                },
+            );
+        }
+    }
+
+    if params.show_caret {
+        let caret_x = px(animated_x_for_byte(&painted, params.cursor_idx, reveal_t));
+        paint_address_caret(caret_x, box_y, params, window);
+    }
+    if params.focused {
+        let full_run = TextRun {
+            len: display_text.len(),
+            font: params.font.clone(),
+            color: params.text_color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        return Some(window.text_system().shape_line(
+            SharedString::from(display_text.to_string()),
+            params.font_size,
+            &[full_run],
+            None,
+        ));
+    }
+    None
+}
+
+fn build_unfocused_display_and_runs(
+    display_text: &str,
+    spans: &[UrlRenderSpan],
+    font: &gpui::Font,
+    primary_color: Hsla,
+    muted_color: Hsla,
+) -> (SharedString, Vec<TextRun>, Vec<std::ops::Range<usize>>) {
+    let mut shown = String::with_capacity(display_text.len());
+    let mut runs = Vec::with_capacity(spans.len());
+    let mut visible_ranges = Vec::with_capacity(spans.len());
+    for span in spans {
+        let Some(tone) = span.unfocused_tone else {
+            continue;
+        };
+        let slice = &display_text[span.range.clone()];
+        shown.push_str(slice);
+        visible_ranges.push(span.range.clone());
+        runs.push(TextRun {
+            len: slice.len(),
             font: font.clone(),
-            color: match seg.tone {
+            color: match tone {
                 vetra_core::UrlDisplayTone::Primary => primary_color,
                 vetra_core::UrlDisplayTone::Muted => muted_color,
             },
             background_color: None,
             underline: None,
             strikethrough: None,
-        })
-        .collect()
+        });
+    }
+    (SharedString::from(shown), runs, visible_ranges)
+}
+
+fn paint_settled_address_url(
+    display_text: &SharedString,
+    spans: &[UrlRenderSpan],
+    use_unfocused_runs: bool,
+    is_placeholder: bool,
+    params: &AddressTextPaintParams,
+    window: &mut Window,
+    cx: &mut App,
+) -> (
+    Option<gpui::ShapedLine>,
+    Option<crate::text_input::UnfocusedUrlHitMap>,
+) {
+    let (shaped_text, runs, visible_ranges) = if use_unfocused_runs {
+        let (shown, runs, ranges) = build_unfocused_display_and_runs(
+            display_text,
+            spans,
+            &params.font,
+            params.text_color,
+            lerp_hsla(params.muted_color, params.text_color, params.color_t),
+        );
+        (shown, runs, Some(ranges))
+    } else {
+        (
+            display_text.clone(),
+            vec![TextRun {
+                len: display_text.len(),
+                font: params.font.clone(),
+                color: params.text_color,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            }],
+            None,
+        )
+    };
+    let line = window
+        .text_system()
+        .shape_line(shaped_text, params.font_size, &runs, None);
+    let delta_y = resolve_optical_baseline_delta(
+        line.ascent,
+        line.descent,
+        params.font_size,
+        line.runs.first().map(|r| r.font_id),
+        window,
+    );
+    let (box_y, glyph_paint_y) = address_text_vertical_positions(
+        params.bounds.origin.y,
+        params.bounds.size.height,
+        params.line_height,
+        delta_y,
+    );
+    let text_origin = point(params.bounds.origin.x, glyph_paint_y);
+
+    let map_idx = |full_idx: usize| match visible_ranges.as_deref() {
+        Some(ranges) => crate::text_input::full_byte_to_shown_byte(ranges, full_idx),
+        None => full_idx,
+    };
+
+    if params.focused && params.sel_range.start != params.sel_range.end {
+        let start_x = line.x_for_index(map_idx(params.sel_range.start));
+        let end_x = line.x_for_index(map_idx(params.sel_range.end));
+        let sel_bounds = Bounds::new(
+            point(params.bounds.origin.x + start_x, box_y),
+            size((end_x - start_x).max(px(2.0)), params.line_height),
+        );
+        window.paint_quad(fill(sel_bounds, rgba(0x3b_82_f6_66)));
+    }
+    let _ = line.paint(
+        text_origin,
+        params.line_height,
+        TextAlign::Left,
+        None,
+        window,
+        cx,
+    );
+    if params.show_caret {
+        paint_address_caret(
+            line.x_for_index(map_idx(params.cursor_idx)),
+            box_y,
+            params,
+            window,
+        );
+    }
+    if is_placeholder {
+        (None, None)
+    } else if let Some(ranges) = visible_ranges {
+        let full_run = TextRun {
+            len: display_text.len(),
+            font: params.font.clone(),
+            color: params.text_color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let full_line = window.text_system().shape_line(
+            display_text.clone(),
+            params.font_size,
+            &[full_run],
+            None,
+        );
+        (
+            Some(full_line),
+            Some(crate::text_input::UnfocusedUrlHitMap {
+                line,
+                visible_ranges: ranges,
+            }),
+        )
+    } else {
+        (Some(line), None)
+    }
+}
+
+fn resolve_address_url_reveal_target(
+    focused: bool,
+    holds_url_reveal: bool,
+) -> crate::motion::AddressUrlRevealTarget {
+    if !focused {
+        crate::motion::AddressUrlRevealTarget::Unfocused
+    } else if holds_url_reveal {
+        crate::motion::AddressUrlRevealTarget::BrightenedOnly
+    } else {
+        crate::motion::AddressUrlRevealTarget::Revealed
+    }
 }
 
 impl ChromePanelRenderCtx<'_> {
     fn render_address_text_canvas(&self, muted_color: Hsla) -> impl IntoElement {
         let strings = self.window_ref.settings.language.strings();
         let focused = !self.customizing && self.window_ref.address.focused;
-        let url_display = (!focused).then_some(self.window_ref.settings.url_display);
+        let reveal_target =
+            resolve_address_url_reveal_target(focused, self.window_ref.address.holds_url_reveal());
+        let show_caret = focused && !self.window_ref.address.is_pending_unfocused();
+        let url_display = self.window_ref.settings.url_display;
         let caret_active_at = self.window_ref.address.caret_active_at;
         let text_value = self.window_ref.address.input.text().to_string();
         let is_placeholder = !focused && text_value.is_empty();
@@ -184,7 +563,9 @@ impl ChromePanelRenderCtx<'_> {
         let sel_range = self.window_ref.address.input.selected_range();
         let cursor_idx = self.window_ref.address.input.cursor();
         let address_line = self.window_ref.address.shaped_line.clone();
+        let address_unfocused_map = self.window_ref.address.unfocused_hit_map.clone();
         let address_origin_x = self.window_ref.address.text_origin_x.clone();
+        let address_url_reveal = self.window_ref.address_url_reveal.clone();
 
         canvas(
             |_bounds, _window, _cx| {},
@@ -197,67 +578,69 @@ impl ChromePanelRenderCtx<'_> {
                 } else {
                     text_style.color
                 };
-                let runs = build_address_text_runs(
-                    &display_text,
-                    &text_style.font(),
-                    text_color,
-                    muted_color,
-                    if is_placeholder { None } else { url_display },
-                );
-                let line =
-                    window
-                        .text_system()
-                        .shape_line(display_text.clone(), font_size, &runs, None);
-                let delta_y = resolve_optical_baseline_delta(
-                    line.ascent,
-                    line.descent,
-                    font_size,
-                    line.runs.first().map(|r| r.font_id),
-                    window,
-                );
-                let (box_y, glyph_paint_y) = address_text_vertical_positions(
-                    bounds.origin.y,
-                    bounds.size.height,
-                    line_height,
-                    delta_y,
-                );
-                let text_origin = point(bounds.origin.x, glyph_paint_y);
-
+                let reduce_motion = cx.reduce_motion();
                 *address_origin_x.borrow_mut() = f32::from(bounds.origin.x);
 
-                if focused && sel_range.start != sel_range.end {
-                    let start_x = line.x_for_index(sel_range.start);
-                    let end_x = line.x_for_index(sel_range.end);
-                    let sel_bounds = Bounds::new(
-                        point(bounds.origin.x + start_x, box_y),
-                        size((end_x - start_x).max(px(2.0)), line_height),
-                    );
-                    window.paint_quad(fill(sel_bounds, rgba(0x3b_82_f6_66)));
-                }
-                let _ = line.paint(text_origin, line_height, TextAlign::Left, None, window, cx);
-                if focused {
-                    let reduce_motion = cx.reduce_motion();
-                    let alpha = caret_blink_alpha(
-                        Instant::now().saturating_duration_since(caret_active_at),
-                        reduce_motion,
-                    );
-                    let caret_x = line.x_for_index(cursor_idx);
-                    let caret_bounds = Bounds::new(
-                        point(bounds.origin.x + caret_x, box_y),
-                        size(px(2.0), line_height),
-                    );
-                    window.paint_quad(fill(
-                        caret_bounds,
-                        Hsla::from(rgba(0x93_c5_fd_ff)).opacity(alpha),
-                    ));
-                    if !reduce_motion {
-                        window.request_animation_frame();
-                    }
-                }
-                if is_placeholder {
-                    *address_line.borrow_mut() = None;
+                let spans = if is_placeholder {
+                    Vec::new()
                 } else {
-                    *address_line.borrow_mut() = Some(line);
+                    partition_url_render_spans(&display_text, url_display)
+                };
+                let has_url_formatting = !is_placeholder
+                    && spans
+                        .iter()
+                        .any(|s| s.unfocused_tone != Some(vetra_core::UrlDisplayTone::Primary));
+                let anim_frame = address_url_reveal.borrow_mut().step(
+                    &display_text,
+                    reveal_target,
+                    has_url_formatting,
+                    Instant::now(),
+                    reduce_motion,
+                );
+                if !anim_frame.settled {
+                    window.request_animation_frame();
+                }
+
+                let params = AddressTextPaintParams {
+                    bounds,
+                    font: text_style.font(),
+                    font_size,
+                    line_height,
+                    text_color,
+                    muted_color,
+                    color_t: anim_frame.color_t,
+                    focused,
+                    show_caret,
+                    sel_range: sel_range.clone(),
+                    cursor_idx,
+                    caret_active_at,
+                    reduce_motion,
+                };
+
+                if has_url_formatting
+                    && anim_frame.reveal_t > 1e-4
+                    && anim_frame.reveal_t < 1.0 - 1e-4
+                {
+                    *address_line.borrow_mut() = paint_animated_address_url(
+                        &display_text,
+                        &spans,
+                        anim_frame.reveal_t,
+                        &params,
+                        window,
+                        cx,
+                    );
+                } else {
+                    let (full_line, unfocused_map) = paint_settled_address_url(
+                        &display_text,
+                        &spans,
+                        has_url_formatting && anim_frame.reveal_t <= 1e-4,
+                        is_placeholder,
+                        &params,
+                        window,
+                        cx,
+                    );
+                    *address_line.borrow_mut() = full_line;
+                    *address_unfocused_map.borrow_mut() = unfocused_map;
                 }
             },
         )
@@ -436,12 +819,18 @@ impl ChromePanelRenderCtx<'_> {
             this.focus_handle.focus(window, cx);
             let _ = this.engine.focus_host();
             let was_focused = this.address.focused;
+            let now = Instant::now();
+            if was_focused {
+                this.address_url_reveal
+                    .borrow_mut()
+                    .snap(this.address.input.text(), true, now);
+            }
             this.address_suggestions.inline_target_url = None;
-            this.address.handle_mouse_down(
+            this.address.handle_address_mouse_down(
                 f32::from(event.position.x),
                 event.click_count,
                 event.modifiers.shift,
-                Instant::now(),
+                now,
             );
             if !was_focused && !this.address.input.text().trim().is_empty() {
                 this.refresh_address_suggestions(true, window, cx);
@@ -722,41 +1111,348 @@ mod tests {
     use super::*;
 
     #[test]
-    fn address_text_runs_highlight_according_to_url_display_settings() {
+    fn address_text_runs_highlight_and_hide_according_to_url_display_settings() {
         let font = gpui::font("Segoe UI");
         let primary: Hsla = rgba(0xf0_f3_fa_ff).into();
         let muted: Hsla = rgba(0x9c_a6_ba_ff).into();
         let url = "https://www.example.com:8080/docs?a=1#top";
 
-        let highlighted = build_address_text_runs(
+        let default_spans =
+            partition_url_render_spans(url, vetra_core::UrlDisplaySettings::default());
+        assert_eq!(default_spans.len(), 3);
+        assert_eq!(&url[default_spans[0].range.clone()], "https://www.");
+        assert_eq!(default_spans[0].unfocused_tone, None);
+        assert_eq!(&url[default_spans[1].range.clone()], "example.com:8080");
+        assert_eq!(
+            default_spans[1].unfocused_tone,
+            Some(vetra_core::UrlDisplayTone::Primary)
+        );
+        assert_eq!(&url[default_spans[2].range.clone()], "/docs?a=1#top");
+        assert_eq!(
+            default_spans[2].unfocused_tone,
+            Some(vetra_core::UrlDisplayTone::Muted)
+        );
+
+        let (shown_default, default_runs, default_ranges) =
+            build_unfocused_display_and_runs(url, &default_spans, &font, primary, muted);
+        assert_eq!(shown_default, "example.com:8080/docs?a=1#top");
+        assert_eq!(default_runs.len(), 2);
+        assert_eq!(default_runs[0].len, "example.com:8080".len());
+        assert_eq!(default_runs[0].color, primary);
+        assert_eq!(default_runs[1].len, "/docs?a=1#top".len());
+        assert_eq!(default_runs[1].color, muted);
+        assert_eq!(default_ranges.len(), 2);
+
+        let dim_spans = partition_url_render_spans(
             url,
-            &font,
-            primary,
-            muted,
-            Some(vetra_core::UrlDisplaySettings::default()),
+            vetra_core::UrlDisplaySettings {
+                scheme: vetra_core::UrlPartDisplayMode::Dim,
+                www: vetra_core::UrlPartDisplayMode::Dim,
+                ..vetra_core::UrlDisplaySettings::default()
+            },
         );
-        assert_eq!(highlighted.len(), 3);
-        assert_eq!(highlighted[0].len, "https://www.".len());
-        assert_eq!(highlighted[0].color, muted);
-        assert_eq!(highlighted[1].len, "example.com:8080".len());
-        assert_eq!(highlighted[1].color, primary);
-        assert_eq!(highlighted[2].len, "/docs?a=1#top".len());
-        assert_eq!(highlighted[2].color, muted);
+        let (shown_dim, dim_runs, _) =
+            build_unfocused_display_and_runs(url, &dim_spans, &font, primary, muted);
+        assert_eq!(shown_dim, url);
+        assert_eq!(dim_runs.len(), 3);
+        assert_eq!(dim_runs[0].len, "https://www.".len());
+        assert_eq!(dim_runs[0].color, muted);
 
-        let plain = build_address_text_runs(url, &font, primary, muted, None);
-        assert_eq!(plain.len(), 1);
-        assert_eq!(plain[0].len, url.len());
-        assert_eq!(plain[0].color, primary);
-
-        let empty = build_address_text_runs(
-            "",
-            &font,
-            primary,
-            muted,
-            Some(vetra_core::UrlDisplaySettings::default()),
+        assert!(
+            partition_url_render_spans("", vetra_core::UrlDisplaySettings::default()).is_empty()
         );
-        assert_eq!(empty.len(), 1);
-        assert_eq!(empty[0].len, 0);
-        assert_eq!(empty[0].color, primary);
+    }
+
+    struct AddressDragHarness {
+        address: crate::text_input::TextInputController,
+        reveal: Rc<RefCell<crate::motion::AddressUrlRevealState>>,
+        url_display: vetra_core::UrlDisplaySettings,
+    }
+
+    impl AddressDragHarness {
+        fn render_canvas(&self) -> impl gpui::IntoElement {
+            let focused = self.address.focused;
+            let reveal_target =
+                resolve_address_url_reveal_target(focused, self.address.holds_url_reveal());
+            let show_caret = focused && !self.address.is_pending_unfocused();
+            let display_text = SharedString::from(self.address.input.text().to_string());
+            let sel_range = self.address.input.selected_range();
+            let cursor_idx = self.address.input.cursor();
+            let caret_active_at = self.address.caret_active_at;
+            let address_line = self.address.shaped_line.clone();
+            let address_unfocused_map = self.address.unfocused_hit_map.clone();
+            let address_origin_x = self.address.text_origin_x.clone();
+            let reveal = self.reveal.clone();
+            let url_display = self.url_display;
+            let primary: Hsla = rgba(0xf0_f3_fa_ff).into();
+            let muted: Hsla = rgba(0x9c_a6_ba_ff).into();
+
+            canvas(
+                |_bounds, _window, _cx| {},
+                move |bounds, (), window, cx| {
+                    let text_style = window.text_style();
+                    let font_size = text_style.font_size.to_pixels(window.rem_size());
+                    let line_height = (font_size * 1.35).max(px(18.0));
+                    let reduce_motion = cx.reduce_motion();
+                    *address_origin_x.borrow_mut() = f32::from(bounds.origin.x);
+                    let spans = partition_url_render_spans(&display_text, url_display);
+                    let has_url_formatting = spans
+                        .iter()
+                        .any(|s| s.unfocused_tone != Some(vetra_core::UrlDisplayTone::Primary));
+                    let anim_frame = reveal.borrow_mut().step(
+                        &display_text,
+                        reveal_target,
+                        has_url_formatting,
+                        Instant::now(),
+                        reduce_motion,
+                    );
+                    let params = AddressTextPaintParams {
+                        bounds,
+                        font: text_style.font(),
+                        font_size,
+                        line_height,
+                        text_color: primary,
+                        muted_color: muted,
+                        color_t: anim_frame.color_t,
+                        focused,
+                        show_caret,
+                        sel_range: sel_range.clone(),
+                        cursor_idx,
+                        caret_active_at,
+                        reduce_motion,
+                    };
+                    if has_url_formatting
+                        && anim_frame.reveal_t > 1e-4
+                        && anim_frame.reveal_t < 1.0 - 1e-4
+                    {
+                        *address_line.borrow_mut() = paint_animated_address_url(
+                            &display_text,
+                            &spans,
+                            anim_frame.reveal_t,
+                            &params,
+                            window,
+                            cx,
+                        );
+                    } else {
+                        let (full_line, unfocused_map) = paint_settled_address_url(
+                            &display_text,
+                            &spans,
+                            has_url_formatting && anim_frame.reveal_t <= 1e-4,
+                            false,
+                            &params,
+                            window,
+                            cx,
+                        );
+                        *address_line.borrow_mut() = full_line;
+                        *address_unfocused_map.borrow_mut() = unfocused_map;
+                    }
+                },
+            )
+            .w_full()
+            .h(px(28.0))
+        }
+    }
+
+    impl gpui::Render for AddressDragHarness {
+        fn render(
+            &mut self,
+            _window: &mut gpui::Window,
+            cx: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            use gpui::{MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent};
+
+            div()
+                .w(px(500.0))
+                .h(px(40.0))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, ev: &MouseDownEvent, _win, cx| {
+                        let now = Instant::now();
+                        if this.address.focused {
+                            this.reveal
+                                .borrow_mut()
+                                .snap(this.address.input.text(), true, now);
+                        }
+                        this.address.handle_address_mouse_down(
+                            f32::from(ev.position.x),
+                            ev.click_count,
+                            ev.modifiers.shift,
+                            now,
+                        );
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _win, cx| {
+                    if ev.pressed_button == Some(MouseButton::Left)
+                        && this
+                            .address
+                            .handle_drag_move(f32::from(ev.position.x), Instant::now())
+                    {
+                        cx.notify();
+                    }
+                }))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this, _ev: &MouseUpEvent, _win, cx| {
+                        if this.address.stop_dragging() {
+                            cx.notify();
+                        }
+                    }),
+                )
+                .child(self.render_canvas())
+        }
+    }
+
+    #[gpui::test]
+    fn focused_address_bar_press_and_drag_selects_text_after_url_reveal_animation(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::MouseButton;
+
+        let url = "https://www.example.com/docs/page";
+        let now = Instant::now();
+        let (view, cx) = cx.add_window_view(|_win, _cx| AddressDragHarness {
+            address: crate::text_input::TextInputController::new(url, now),
+            reveal: Rc::new(RefCell::new(crate::motion::AddressUrlRevealState::new(now))),
+            url_display: vetra_core::UrlDisplaySettings::default(),
+        });
+        cx.simulate_resize(size(px(500.0), px(40.0)));
+        cx.run_until_parked();
+
+        // 1st click focuses and selects all.
+        cx.simulate_click(point(px(60.0), px(14.0)), gpui::Modifiers::default());
+        cx.run_until_parked();
+        view.read_with(cx, |this, _| {
+            assert!(this.address.focused);
+            assert_eq!(this.address.input.selected_text(), url);
+        });
+
+        // 2nd press + drag selects a non-empty partial slice (not all, not empty).
+        cx.simulate_mouse_down(
+            point(px(40.0), px(14.0)),
+            MouseButton::Left,
+            gpui::Modifiers::default(),
+        );
+        cx.simulate_mouse_move(
+            point(px(140.0), px(14.0)),
+            Some(MouseButton::Left),
+            gpui::Modifiers::default(),
+        );
+        cx.simulate_mouse_up(
+            point(px(140.0), px(14.0)),
+            MouseButton::Left,
+            gpui::Modifiers::default(),
+        );
+        cx.run_until_parked();
+
+        view.read_with(cx, |this, _| {
+            let sel = this.address.input.selected_text();
+            assert!(
+                !sel.is_empty() && sel != url,
+                "expected partial drag selection, got {sel:?}"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn unfocused_address_bar_press_and_drag_selects_visible_slice_without_revealing_until_mouse_up(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::MouseButton;
+
+        let url = "https://www.example.com/docs/page";
+        let visible = "example.com/docs/page";
+        let now = Instant::now();
+        let (view, cx) = cx.add_window_view(|_win, _cx| AddressDragHarness {
+            address: crate::text_input::TextInputController::new(url, now),
+            reveal: Rc::new(RefCell::new(crate::motion::AddressUrlRevealState::new(now))),
+            url_display: vetra_core::UrlDisplaySettings::default(),
+        });
+        cx.simulate_resize(size(px(500.0), px(40.0)));
+        cx.run_until_parked();
+
+        // Press down on the unfocused address bar: must NOT select all yet.
+        cx.simulate_mouse_down(
+            point(px(10.0), px(14.0)),
+            MouseButton::Left,
+            gpui::Modifiers::default(),
+        );
+        cx.run_until_parked();
+        view.read_with(cx, |this, _| {
+            assert!(this.address.focused);
+            assert!(
+                this.address.input.selected_text().is_empty(),
+                "mouse_down on unfocused address bar must not select all before release"
+            );
+        });
+
+        // Drag across part of the visible shortened URL without releasing.
+        cx.simulate_mouse_move(
+            point(px(90.0), px(14.0)),
+            Some(MouseButton::Left),
+            gpui::Modifiers::default(),
+        );
+        cx.run_until_parked();
+        let dragged_sel = view.read_with(cx, |this, _| {
+            let sel = this.address.input.selected_text().to_string();
+            assert!(
+                !sel.is_empty() && visible.contains(&sel),
+                "expected drag selection within visible URL {visible:?}, got {sel:?}"
+            );
+            assert!(
+                !sel.contains("https://") && !sel.contains("www."),
+                "unfocused drag must select visible text without jumping into hidden prefix, got {sel:?}"
+            );
+            sel
+        });
+
+        // Releasing the mouse keeps the dragged selection (does not overwrite with select_all).
+        cx.simulate_mouse_up(
+            point(px(90.0), px(14.0)),
+            MouseButton::Left,
+            gpui::Modifiers::default(),
+        );
+        cx.run_until_parked();
+        view.read_with(cx, |this, _| {
+            assert_eq!(this.address.input.selected_text(), dragged_sel);
+        });
+    }
+
+    #[gpui::test]
+    fn unfocused_address_bar_click_without_drag_reveals_and_selects_all_on_mouse_up(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::MouseButton;
+
+        let url = "https://www.example.com/docs/page";
+        let now = Instant::now();
+        let (view, cx) = cx.add_window_view(|_win, _cx| AddressDragHarness {
+            address: crate::text_input::TextInputController::new(url, now),
+            reveal: Rc::new(RefCell::new(crate::motion::AddressUrlRevealState::new(now))),
+            url_display: vetra_core::UrlDisplaySettings::default(),
+        });
+        cx.simulate_resize(size(px(500.0), px(40.0)));
+        cx.run_until_parked();
+
+        cx.simulate_mouse_down(
+            point(px(60.0), px(14.0)),
+            MouseButton::Left,
+            gpui::Modifiers::default(),
+        );
+        cx.run_until_parked();
+        view.read_with(cx, |this, _| {
+            assert!(this.address.focused);
+            assert_eq!(this.address.input.selected_text(), "");
+        });
+
+        cx.simulate_mouse_up(
+            point(px(60.0), px(14.0)),
+            MouseButton::Left,
+            gpui::Modifiers::default(),
+        );
+        cx.run_until_parked();
+        view.read_with(cx, |this, _| {
+            assert_eq!(this.address.input.selected_text(), url);
+        });
     }
 }
