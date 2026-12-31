@@ -213,18 +213,39 @@ fn open_second_window_via_f9(pid: u32, hwnd1: HWND) -> Vec<HWND> {
 
 #[cfg(all(feature = "cef", target_os = "windows"))]
 fn request_close_and_wait_modal(pid: u32, target: HWND, other: HWND, msg: &str) -> HWND {
+    use windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+
     crate::common::post_close(target);
-    let wins = wait_gpui_window_count(pid, 3, Duration::from_secs(4));
-    assert_eq!(wins.len(), 3, "{msg}");
-    wins.into_iter()
-        .find(|&h| h != target && h != other)
-        .expect("close-confirm modal HWND")
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline {
+        let wins = find_all_gpui_window_hwnds(pid);
+        for &h in &wins {
+            pump_window_paint(h);
+        }
+        if wins.len() == 3
+            && let Some(modal) = wins
+                .into_iter()
+                .find(|&h| h != target && h != other && unsafe { IsWindowVisible(h) != 0 })
+        {
+            // Let `spawn_modal_confirm_present` finish attaching `close_confirm.window` and
+            // initial focus on the UI thread before pumping the first paint and posting keys.
+            std::thread::sleep(Duration::from_millis(40));
+            pump_window_paint(modal);
+            return modal;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    let wins = find_all_gpui_window_hwnds(pid);
+    panic!(
+        "{msg} (expected 3 windows with visible modal, found {})",
+        wins.len()
+    );
 }
 
 #[cfg(all(feature = "cef", target_os = "windows"))]
 #[test]
 fn multi_window_close_confirm_modal_closes_one_or_exits_all_in_stub() {
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_F9, VK_RETURN, VK_RIGHT};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN, VK_RIGHT};
 
     let _live_guard = lock_live_smoke();
     let work_dir = SmokeWorkDir::new("multi-window-close-confirm-stub");
@@ -283,8 +304,7 @@ fn multi_window_close_confirm_modal_closes_one_or_exits_all_in_stub() {
 
     // 4. Open Window 3 via F9 on Window 2, then close Window 2 -> Right + Enter ("Exit browser")
     //    exits the entire process cleanly.
-    post_vk_key(hwnd2, VK_F9);
-    let two_wins_again = wait_gpui_window_count(pid, 2, Duration::from_secs(4));
+    let two_wins_again = open_second_window_via_f9(pid, hwnd2);
     assert_eq!(two_wins_again.len(), 2, "expected Window 3 to open");
     let hwnd3 = two_wins_again
         .into_iter()
