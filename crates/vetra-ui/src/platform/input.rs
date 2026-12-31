@@ -5,6 +5,7 @@ pub(crate) struct ClientCursorPoll {
     pub(crate) client_width: f32,
     pub(crate) client_height: f32,
     pub(crate) app_foreground: bool,
+    pub(crate) cursor_over_window: bool,
 }
 
 pub(crate) fn capture_cursor_screen_pos() -> Option<(i32, i32)> {
@@ -234,12 +235,14 @@ pub(crate) fn poll_client_cursor_logical(hwnd_raw: usize, scale: f32) -> Option<
             } else {
                 1.0
             };
+            let cursor_over_window = super::window::is_cursor_over_window(hwnd_raw);
             Some(ClientCursorPoll {
                 x: vetra_core::num::i32_to_f32(pt.x) / s,
                 y: vetra_core::num::i32_to_f32(pt.y) / s,
                 client_width: vetra_core::num::i32_to_f32((rc.right - rc.left).max(1)) / s,
                 client_height: vetra_core::num::i32_to_f32((rc.bottom - rc.top).max(1)) / s,
                 app_foreground,
+                cursor_over_window,
             })
         }
     }

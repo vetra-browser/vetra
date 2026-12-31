@@ -118,23 +118,24 @@ pub(crate) fn hit_test_panel_seam_slot(
         if is_redundant_new_panel_slot(slot, redundant_panels) {
             continue;
         }
-        let (min_y, max_y) = if edge == PanelEdge::Top && slot_idx == count {
-            (
-                seam_y - PANEL_SEAM_HIT_HALF_BAND_PX,
-                seam_y + PANEL_SEAM_VIEWPORT_REACH_PX,
-            )
-        } else if edge == PanelEdge::Bottom && slot_idx == 0 {
-            (
-                seam_y - PANEL_SEAM_VIEWPORT_REACH_PX,
-                seam_y + PANEL_SEAM_HIT_HALF_BAND_PX,
-            )
-        } else {
-            (
-                seam_y - PANEL_SEAM_HIT_HALF_BAND_PX,
-                seam_y + PANEL_SEAM_HIT_HALF_BAND_PX,
-            )
-        };
-        if cur_y >= min_y && cur_y <= max_y {
+        let (min_pos, max_pos) =
+            if matches!(edge, PanelEdge::Top | PanelEdge::Left) && slot_idx == count {
+                (
+                    seam_y - PANEL_SEAM_HIT_HALF_BAND_PX,
+                    seam_y + PANEL_SEAM_VIEWPORT_REACH_PX,
+                )
+            } else if matches!(edge, PanelEdge::Bottom | PanelEdge::Right) && slot_idx == 0 {
+                (
+                    seam_y - PANEL_SEAM_VIEWPORT_REACH_PX,
+                    seam_y + PANEL_SEAM_HIT_HALF_BAND_PX,
+                )
+            } else {
+                (
+                    seam_y - PANEL_SEAM_HIT_HALF_BAND_PX,
+                    seam_y + PANEL_SEAM_HIT_HALF_BAND_PX,
+                )
+            };
+        if cur_y >= min_pos && cur_y <= max_pos {
             let dist = (cur_y - seam_y).abs();
             if best.is_none_or(|(_, best_dist)| dist < best_dist) {
                 best = Some((slot_idx, dist));
@@ -145,6 +146,30 @@ pub(crate) fn hit_test_panel_seam_slot(
         edge,
         edge_slot_idx,
     })
+}
+
+/// 2D seam hit-test that ignores an edge's new-panel seams whenever `(cur_x, cur_y)` lies inside
+/// an existing panel on a perpendicular edge (e.g. a full-height Left panel's right viewport-reach
+/// seam must not hijack drops into the start of a Top/Bottom panel, and vice versa).
+pub(crate) fn hit_test_panel_seam_slot_2d(
+    edge: PanelEdge,
+    panel_rects: &[(f32, f32)],
+    cur_x: f32,
+    cur_y: f32,
+    perpendicular_panel_rects: &[(f32, f32, f32, f32)],
+    redundant_panels: &[(PanelEdge, usize)],
+) -> Option<NewPanelDropSlot> {
+    let inside_perpendicular =
+        perpendicular_panel_rects
+            .iter()
+            .any(|&(left, top, right, bottom)| {
+                cur_x >= left && cur_x <= right && cur_y >= top && cur_y <= bottom
+            });
+    if inside_perpendicular {
+        return None;
+    }
+    let cur_axis = if edge.is_vertical() { cur_x } else { cur_y };
+    hit_test_panel_seam_slot(edge, panel_rects, cur_axis, redundant_panels)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -226,6 +251,77 @@ pub(crate) fn compute_toolbar_insert_index_by_key(
         }
     }
     items.len()
+}
+
+/// Computes the insertion index inside a vertical side panel where items are arranged
+/// in stacked rows (with buttons/address bar possibly sharing a horizontal row).
+/// Each bounds tuple is `(key, left, top, width, height)`.
+pub(crate) fn compute_vertical_toolbar_insert_index_by_key(
+    items: &[ToolbarItemKey],
+    cur_x: f32,
+    cur_y: f32,
+    bounds: &[(ToolbarItemKey, f32, f32, f32, f32)],
+) -> usize {
+    for (idx, key) in items.iter().enumerate() {
+        let Some(&(_, left, top, width, height)) =
+            bounds.iter().find(|(b_key, _, _, _, _)| b_key == key)
+        else {
+            continue;
+        };
+        let bottom = top + height;
+        if cur_y < top {
+            return idx;
+        }
+        if cur_y <= bottom && cur_x < left + width * 0.5 {
+            return idx;
+        }
+    }
+    items.len()
+}
+
+pub(crate) fn compute_vertical_toolbar_reorder_by_key(
+    items: &[ToolbarItemKey],
+    dragged_idx: usize,
+    cur_x: f32,
+    cur_y: f32,
+    bounds: &[(ToolbarItemKey, f32, f32, f32, f32)],
+) -> Option<(Vec<ToolbarItemKey>, usize)> {
+    if dragged_idx >= items.len() || items.len() <= 1 {
+        return None;
+    }
+    let dragged_key = items[dragged_idx];
+    let mut target_idx = dragged_idx;
+    for (idx, key) in items.iter().enumerate() {
+        if idx == dragged_idx {
+            continue;
+        }
+        let Some(&(_, left, top, width, height)) =
+            bounds.iter().find(|(b_key, _, _, _, _)| b_key == key)
+        else {
+            continue;
+        };
+        let mid_x = left + width * 0.5;
+        let mid_y = top + height * 0.5;
+        let same_row = cur_y >= top && cur_y <= top + height;
+        if idx < dragged_idx {
+            if cur_y < top || (same_row && cur_x < mid_x) || (!same_row && cur_y < mid_y) {
+                target_idx = idx;
+                break;
+            }
+        } else if cur_y > top + height
+            || (same_row && cur_x > mid_x)
+            || (!same_row && cur_y > mid_y)
+        {
+            target_idx = idx;
+        }
+    }
+    if target_idx == dragged_idx {
+        return None;
+    }
+    let mut next = items.to_vec();
+    next.remove(dragged_idx);
+    next.insert(target_idx, dragged_key);
+    Some((next, target_idx))
 }
 
 pub(crate) fn is_toolbar_layout_default(settings: &AppSettings) -> bool {

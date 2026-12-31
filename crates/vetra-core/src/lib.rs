@@ -88,6 +88,7 @@ pub use session::{SavedSession, SavedTab, SavedWindowPlacement, SavedWindowSessi
 pub use settings::{
     AppSettings, ChromePanelConfig, CloseTabActivation, DEFAULT_TAB_MAX_WIDTH_PX,
     DEFAULT_TAB_MIN_WIDTH_PX, MAX_PANELS_PER_EDGE, MenuButtonIcon, PanelEdge,
+    SIDE_PANEL_DEFAULT_WIDTH_PX, SIDE_PANEL_MAX_WIDTH_PX, SIDE_PANEL_MIN_WIDTH_PX,
     TAB_MAX_WIDTH_LOWER_PX, TAB_MAX_WIDTH_UPPER_PX, TAB_MIN_WIDTH_LOWER_PX, TAB_MIN_WIDTH_UPPER_PX,
     TabAudioIconPosition, TabMinWidth, ToolbarItem, WindowControlsSide,
 };

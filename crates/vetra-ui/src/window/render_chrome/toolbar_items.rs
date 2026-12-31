@@ -39,13 +39,19 @@ impl ChromePanelRenderCtx<'_> {
             .relative()
             .w_full()
             .min_w_0()
-            .flex()
-            .flex_row()
-            .items_center()
+            .when(self.is_vertical, |el| {
+                el.h_full().min_h_0().flex().flex_col().items_stretch()
+            })
+            .when(!self.is_vertical, |el| el.flex().flex_row().items_center())
             .rounded(px(6.0))
+            .when(!self.customizing, |el| {
+                el.on_mouse_down(gpui::MouseButton::Right, handlers.right_down)
+                    .on_mouse_up(gpui::MouseButton::Right, handlers.right_up)
+            })
             .child(bounds_probe)
             .child(strip)
             .when(self.customizing, |el| {
+                let drag_handlers = self.make_toolbar_drag_handlers(item_state.item_idx, cx);
                 el.child(customize_outline_overlay(
                     (0.0, 0.0, 0.0, 0.0),
                     6.0,
@@ -66,11 +72,19 @@ impl ChromePanelRenderCtx<'_> {
                         .occlude()
                         .cursor_grab()
                         .when(is_dragged, gpui::Styled::cursor_grabbing)
-                        .on_mouse_down(gpui::MouseButton::Left, handlers.drag_start)
-                        .on_mouse_down(gpui::MouseButton::Right, handlers.right_down)
-                        .on_mouse_up(gpui::MouseButton::Right, handlers.right_up),
+                        .on_mouse_down(gpui::MouseButton::Left, drag_handlers.drag_start)
+                        .on_mouse_down(gpui::MouseButton::Right, drag_handlers.right_down)
+                        .on_mouse_up(gpui::MouseButton::Right, drag_handlers.right_up),
                 )
             });
+        if self.is_vertical {
+            return div()
+                .size_full()
+                .min_h_0()
+                .when(is_dragged, |el| el.opacity(0.22).cursor_grabbing())
+                .child(strip_wrap)
+                .into_any_element();
+        }
         let strip_slot = div()
             .w_full()
             .min_w_0()
@@ -245,12 +259,14 @@ impl ChromePanelRenderCtx<'_> {
         let glyph = desc.glyph;
         let can_nav = desc.can_nav;
 
+        let fill_width = item_state.fill_width;
         let btn = InteractiveMotion::new(id, move |frame| {
             let mut el = apply_animated_interactive_style(
                 div()
                     .id(id)
                     .relative()
-                    .flex_shrink_0()
+                    .when(fill_width, gpui::Styled::w_full)
+                    .when(!fill_width, gpui::Styled::flex_shrink_0)
                     .flex()
                     .items_center()
                     .justify_center(),
@@ -293,6 +309,14 @@ impl ChromePanelRenderCtx<'_> {
         .hover_spring(self.btn_hover_spring)
         .on_bounds(move |b| *nav_tip_bounds_probe.borrow_mut() = Some(b));
 
+        if item_state.fill_width {
+            let slot = div().w_full().pl(px(item_state.leading_gap)).child(btn);
+            return self.wrap_toolbar_item(
+                item_state,
+                slot.into_any_element(),
+                ToolbarSlotFlex::EqualShare,
+            );
+        }
         let revealed =
             AnimatedHorizontalReveal::new(desc.reveal_id, item_state.item_visible, move || btn)
                 .leading_gap_px(item_state.leading_gap);
@@ -431,6 +455,7 @@ impl ChromePanelRenderCtx<'_> {
         let customize_border = self.customize_border;
         let item_customize_border = item_state.item_customize_border;
 
+        let fill_width = item_state.fill_width;
         let btn = InteractiveMotion::new("nav-reload", move |frame| {
             let icon_slot = ChromePanelRenderCtx::<'static>::render_reload_icon_slot(
                 customizing,
@@ -443,7 +468,8 @@ impl ChromePanelRenderCtx<'_> {
                 div()
                     .id("nav-reload")
                     .relative()
-                    .flex_shrink_0()
+                    .when(fill_width, gpui::Styled::w_full)
+                    .when(!fill_width, gpui::Styled::flex_shrink_0)
                     .flex()
                     .items_center()
                     .justify_center(),
@@ -482,11 +508,21 @@ impl ChromePanelRenderCtx<'_> {
         .hover_spring(self.btn_hover_spring)
         .on_bounds(move |b| *reload_tip_bounds_probe.borrow_mut() = Some(b));
 
-        let slot = div()
-            .flex_shrink_0()
-            .pl(px(item_state.leading_gap))
-            .child(btn);
-        self.wrap_toolbar_item(item_state, slot.into_any_element(), ToolbarSlotFlex::Fixed)
+        let (slot, flex) = if fill_width {
+            (
+                div().w_full().pl(px(item_state.leading_gap)).child(btn),
+                ToolbarSlotFlex::EqualShare,
+            )
+        } else {
+            (
+                div()
+                    .flex_shrink_0()
+                    .pl(px(item_state.leading_gap))
+                    .child(btn),
+                ToolbarSlotFlex::Fixed,
+            )
+        };
+        self.wrap_toolbar_item(item_state, slot.into_any_element(), flex)
     }
 
     pub(super) fn render_history_button(
@@ -526,12 +562,14 @@ impl ChromePanelRenderCtx<'_> {
         let customize_border = self.customize_border;
         let item_customize_border = item_state.item_customize_border;
 
+        let fill_width = item_state.fill_width;
         let btn = InteractiveMotion::new("nav-history", move |frame| {
             let on_click_cb = on_click.clone();
             let mut el = apply_animated_interactive_style(
                 div()
                     .id("nav-history")
-                    .flex_shrink_0()
+                    .when(fill_width, gpui::Styled::w_full)
+                    .when(!fill_width, gpui::Styled::flex_shrink_0)
                     .flex()
                     .items_center()
                     .justify_center(),
@@ -577,11 +615,21 @@ impl ChromePanelRenderCtx<'_> {
             *hist_tip_bounds_probe.borrow_mut() = Some(b);
         });
 
-        let slot = div()
-            .flex_shrink_0()
-            .pl(px(item_state.leading_gap))
-            .child(btn);
-        self.wrap_toolbar_item(item_state, slot.into_any_element(), ToolbarSlotFlex::Fixed)
+        let (slot, flex) = if fill_width {
+            (
+                div().w_full().pl(px(item_state.leading_gap)).child(btn),
+                ToolbarSlotFlex::EqualShare,
+            )
+        } else {
+            (
+                div()
+                    .flex_shrink_0()
+                    .pl(px(item_state.leading_gap))
+                    .child(btn),
+                ToolbarSlotFlex::Fixed,
+            )
+        };
+        self.wrap_toolbar_item(item_state, slot.into_any_element(), flex)
     }
 
     fn render_downloads_button_indicator(
@@ -637,6 +685,31 @@ impl ChromePanelRenderCtx<'_> {
                     == Some(InternalPage::Downloads))
     }
 
+    fn wrap_reveal_or_fill_button(
+        &self,
+        item_state: &ToolbarItemRenderState,
+        reveal_id: &'static str,
+        btn: InteractiveMotion,
+    ) -> AnyElement {
+        if item_state.fill_width {
+            let slot = div().w_full().pl(px(item_state.leading_gap)).child(btn);
+            self.wrap_toolbar_item(
+                item_state,
+                slot.into_any_element(),
+                ToolbarSlotFlex::EqualShare,
+            )
+        } else {
+            let revealed =
+                AnimatedHorizontalReveal::new(reveal_id, item_state.item_visible, move || btn)
+                    .leading_gap_px(item_state.leading_gap);
+            self.wrap_toolbar_item(
+                item_state,
+                revealed.into_any_element(),
+                ToolbarSlotFlex::Fixed,
+            )
+        }
+    }
+
     pub(super) fn render_downloads_button(
         &self,
         item_state: &ToolbarItemRenderState,
@@ -674,12 +747,14 @@ impl ChromePanelRenderCtx<'_> {
         let customize_border = self.customize_border;
         let item_customize_border = item_state.item_customize_border;
 
+        let fill_width = item_state.fill_width;
         let btn = InteractiveMotion::new("nav-downloads", move |frame| {
             let on_click_cb = on_click.clone();
             let mut el = apply_animated_interactive_style(
                 div()
                     .id("nav-downloads")
-                    .flex_shrink_0()
+                    .when(fill_width, gpui::Styled::w_full)
+                    .when(!fill_width, gpui::Styled::flex_shrink_0)
                     .flex()
                     .items_center()
                     .justify_center(),
@@ -733,17 +808,7 @@ impl ChromePanelRenderCtx<'_> {
         .active_spring(self.btn_active_spring)
         .on_bounds(move |b| *dl_tip_bounds_probe.borrow_mut() = Some(b));
 
-        let revealed = AnimatedHorizontalReveal::new(
-            "toolbar-reveal-downloads",
-            item_state.item_visible,
-            move || btn,
-        )
-        .leading_gap_px(item_state.leading_gap);
-        self.wrap_toolbar_item(
-            item_state,
-            revealed.into_any_element(),
-            ToolbarSlotFlex::Fixed,
-        )
+        self.wrap_reveal_or_fill_button(item_state, "toolbar-reveal-downloads", btn)
     }
 
     pub(super) fn render_menu_button(
@@ -783,11 +848,13 @@ impl ChromePanelRenderCtx<'_> {
         let customize_border = self.customize_border;
         let item_customize_border = item_state.item_customize_border;
 
+        let fill_width = item_state.fill_width;
         let btn = InteractiveMotion::new("nav-menu", move |frame| {
             let mut el = apply_animated_interactive_style(
                 div()
                     .id("nav-menu")
-                    .flex_shrink_0()
+                    .when(fill_width, gpui::Styled::w_full)
+                    .when(!fill_width, gpui::Styled::flex_shrink_0)
                     .flex()
                     .items_center()
                     .justify_center(),
@@ -834,11 +901,21 @@ impl ChromePanelRenderCtx<'_> {
             *menu_tip_bounds_probe.borrow_mut() = Some(b);
         });
 
-        let slot = div()
-            .flex_shrink_0()
-            .pl(px(item_state.leading_gap))
-            .child(btn);
-        self.wrap_toolbar_item(item_state, slot.into_any_element(), ToolbarSlotFlex::Fixed)
+        let (slot, flex) = if fill_width {
+            (
+                div().w_full().pl(px(item_state.leading_gap)).child(btn),
+                ToolbarSlotFlex::EqualShare,
+            )
+        } else {
+            (
+                div()
+                    .flex_shrink_0()
+                    .pl(px(item_state.leading_gap))
+                    .child(btn),
+                ToolbarSlotFlex::Fixed,
+            )
+        };
+        self.wrap_toolbar_item(item_state, slot.into_any_element(), flex)
     }
 
     pub(super) fn render_window_controls_item(

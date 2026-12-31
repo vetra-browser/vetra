@@ -280,6 +280,22 @@ pub(crate) fn compute_customize_scrim_geometry(
     top_chrome_bottom_screen_y: i32,
     bottom_chrome_top_screen_y: Option<i32>,
 ) -> ModalScrimGeometry {
+    compute_customize_scrim_geometry_4_edges(
+        full_geom,
+        top_chrome_bottom_screen_y,
+        bottom_chrome_top_screen_y,
+        None,
+        None,
+    )
+}
+
+pub(crate) fn compute_customize_scrim_geometry_4_edges(
+    full_geom: ModalScrimGeometry,
+    top_chrome_bottom_screen_y: i32,
+    bottom_chrome_top_screen_y: Option<i32>,
+    left_chrome_right_screen_x: Option<i32>,
+    right_chrome_left_screen_x: Option<i32>,
+) -> ModalScrimGeometry {
     let full_bottom = full_geom.rect.top + full_geom.rect.height;
     let max_top = (full_bottom - 1).max(full_geom.rect.top);
     let top = top_chrome_bottom_screen_y.clamp(full_geom.rect.top, max_top);
@@ -287,19 +303,30 @@ pub(crate) fn compute_customize_scrim_geometry(
         y.clamp((top + 1).min(full_bottom), full_bottom)
     });
     let height = (bottom - top).max(1);
+
+    let full_right = full_geom.rect.left + full_geom.rect.width;
+    let max_left = (full_right - 1).max(full_geom.rect.left);
+    let left = left_chrome_right_screen_x.map_or(full_geom.rect.left, |x| {
+        x.clamp(full_geom.rect.left, max_left)
+    });
+    let right = right_chrome_left_screen_x.map_or(full_right, |x| {
+        x.clamp((left + 1).min(full_right), full_right)
+    });
+    let width = (right - left).max(1);
+    let clipped_sides = left > full_geom.rect.left || right < full_right;
     ModalScrimGeometry {
         rect: fullscreen_anim::PhysicalRect {
-            left: full_geom.rect.left,
+            left,
             top,
-            width: full_geom.rect.width.max(1),
+            width,
             height,
         },
-        top_radius_px: if top <= full_geom.rect.top {
+        top_radius_px: if top <= full_geom.rect.top && !clipped_sides {
             full_geom.top_radius_px
         } else {
             0.0
         },
-        bottom_radius_px: if bottom >= full_bottom {
+        bottom_radius_px: if bottom >= full_bottom && !clipped_sides {
             full_geom.bottom_radius_px
         } else {
             0.0

@@ -112,7 +112,8 @@ impl VetraWindow {
         if !self.state.tabs.iter().any(|t| t.id == tab_id) {
             return;
         }
-        let residual_slide_x = self
+        let vertical = self.is_tab_strip_vertical();
+        let residual_slide = self
             .tab_strip
             .slide_offsets
             .get(&tab_id)
@@ -123,10 +124,17 @@ impl VetraWindow {
             .borrow()
             .get(&tab_id)
             .map_or((pointer_x, pointer_y), |b| {
-                (
-                    f32::from(b.origin.x) + residual_slide_x,
-                    f32::from(b.origin.y),
-                )
+                if vertical {
+                    (
+                        f32::from(b.origin.x),
+                        f32::from(b.origin.y) + residual_slide,
+                    )
+                } else {
+                    (
+                        f32::from(b.origin.x) + residual_slide,
+                        f32::from(b.origin.y),
+                    )
+                }
             });
         let origin_tab_index = self
             .state
@@ -136,14 +144,19 @@ impl VetraWindow {
             .unwrap_or(0);
         let generation = self.tab_strip.drag_generation.wrapping_add(1);
         self.tab_strip.drag_generation = generation;
+        let (axis_pos, axis_visual_start) = if vertical {
+            (pointer_y, item_visual_top)
+        } else {
+            (pointer_x, item_visual_left)
+        };
         self.tab_strip.drag = Some(TabDragState {
             tab_id,
             start_x: pointer_x,
             start_y: pointer_y,
-            grab_offset_x: (pointer_x - item_visual_left).max(0.0),
+            grab_offset_x: (axis_pos - axis_visual_start).max(0.0),
             grab_offset_y: (pointer_y - item_visual_top).max(0.0),
-            current_x: pointer_x,
-            turn_anchor_left: item_visual_left,
+            current_x: axis_pos,
+            turn_anchor_left: axis_visual_start,
             move_dir: 0,
             dragging: false,
             dirty: false,
@@ -196,9 +209,10 @@ impl VetraWindow {
         &mut self,
         drag: &mut TabDragState,
         scale: f32,
-        cur_x: f32,
-        vp_left: f32,
-        vp_right: f32,
+        cur_axis: f32,
+        vp_start: f32,
+        vp_end: f32,
+        vertical: bool,
     ) -> bool {
         let tab_ids: Vec<TabId> = self.state.tabs.iter().map(|t| t.id).collect();
         let bounds_list: Vec<(TabId, f32, f32)> = {
@@ -207,12 +221,17 @@ impl VetraWindow {
                 .iter()
                 .copied()
                 .filter_map(|id| {
-                    map.get(&id)
-                        .map(|b| (id, f32::from(b.origin.x), f32::from(b.size.width)))
+                    map.get(&id).map(|b| {
+                        if vertical {
+                            (id, f32::from(b.origin.y), f32::from(b.size.height))
+                        } else {
+                            (id, f32::from(b.origin.x), f32::from(b.size.width))
+                        }
+                    })
                 })
                 .collect()
         };
-        let Some(new_idx) = step_tab_drag_reorder(drag, &tab_ids, &bounds_list, vp_left, vp_right)
+        let Some(new_idx) = step_tab_drag_reorder(drag, &tab_ids, &bounds_list, vp_start, vp_end)
         else {
             return false;
         };
@@ -224,18 +243,18 @@ impl VetraWindow {
             .stylesheet
             .resolve(Some("tab-bar"), &[])
             .gap
-            .unwrap_or(6.0)
+            .unwrap_or(if vertical { 4.0 } else { 6.0 })
             .max(0.0);
         let gap_px = snap_to_device_px(raw_gap, scale);
         let predicted = predict_tab_slot_lefts(&next_order, &bounds_list, gap_px);
         if !predicted.is_empty() {
             let mut map = self.tab_strip.bounds.borrow_mut();
-            for (id, new_left, new_w) in predicted {
+            for (id, new_start, new_extent) in predicted {
                 if id != drag.tab_id
-                    && let Some(&(_, old_left, _)) =
+                    && let Some(&(_, old_start, _)) =
                         bounds_list.iter().find(|(b_id, _, _)| *b_id == id)
                 {
-                    let slide_delta = old_left - new_left;
+                    let slide_delta = old_start - new_start;
                     if slide_delta.abs() > 0.1 {
                         self.tab_strip
                             .slide_offsets
@@ -245,17 +264,70 @@ impl VetraWindow {
                     }
                 }
                 if let Some(b) = map.get_mut(&id) {
-                    b.origin.x = px(new_left);
-                    b.size.width = px(new_w);
+                    if vertical {
+                        b.origin.y = px(new_start);
+                        b.size.height = px(new_extent);
+                    } else {
+                        b.origin.x = px(new_start);
+                        b.size.width = px(new_extent);
+                    }
                 }
             }
             self.tab_strip.slide_last_step = None;
         }
         debug!(
             tab_id = drag.tab_id.0,
-            prev_idx, final_idx, cur_x, "tab_drag reorder"
+            prev_idx, final_idx, cur_axis, vertical, "tab_drag reorder"
         );
         drag.dirty = true;
+        true
+    }
+
+    fn step_tab_drag_autoscroll(
+        &self,
+        drag: &mut TabDragState,
+        cur_axis: f32,
+        vp_start: f32,
+        vp_end: f32,
+        vertical: bool,
+    ) -> bool {
+        let (max_scroll_px, cur_scroll) = if vertical {
+            let max_s = f32::from(self.tab_strip.vertical_scroll.max_offset().y).abs();
+            let cur_s = (-f32::from(self.tab_strip.vertical_scroll.offset().y)).clamp(0.0, max_s);
+            (max_s, cur_s)
+        } else {
+            let max_s = f32::from(self.tab_strip.scroll.max_offset().x).abs();
+            let cur_s = (-f32::from(self.tab_strip.scroll.offset().x)).clamp(0.0, max_s);
+            (max_s, cur_s)
+        };
+        if max_scroll_px <= 0.5 {
+            return false;
+        }
+        let delta = compute_tab_drag_autoscroll_delta(cur_axis, vp_start, vp_end);
+        if delta.abs() <= 0.01 {
+            return false;
+        }
+        let next_scroll = (cur_scroll + delta).clamp(0.0, max_scroll_px);
+        let applied = next_scroll - cur_scroll;
+        if applied.abs() <= 0.01 {
+            return false;
+        }
+        if vertical {
+            self.tab_strip
+                .vertical_scroll
+                .set_offset(point(px(0.0), px(-next_scroll)));
+            for b in self.tab_strip.bounds.borrow_mut().values_mut() {
+                b.origin.y -= px(applied);
+            }
+        } else {
+            self.tab_strip
+                .scroll
+                .set_offset(point(px(-next_scroll), px(0.0)));
+            for b in self.tab_strip.bounds.borrow_mut().values_mut() {
+                b.origin.x -= px(applied);
+            }
+        }
+        drag.turn_anchor_left -= applied;
         true
     }
 
@@ -280,8 +352,10 @@ impl VetraWindow {
         else {
             return;
         };
-        let pointer_moved = (cur_x - drag.current_x).abs() > 0.25;
-        drag.current_x = cur_x;
+        let vertical = self.is_tab_strip_vertical();
+        let cur_axis = if vertical { cur_y } else { cur_x };
+        let pointer_moved = (cur_axis - drag.current_x).abs() > 0.25;
+        drag.current_x = cur_axis;
 
         let mut became_dragging = false;
         if !drag.dragging {
@@ -293,50 +367,52 @@ impl VetraWindow {
             became_dragging = true;
             self.tab_strip.slide_offsets.remove(&drag.tab_id);
             self.dismiss_all_popup_menus(cx);
-            debug!(tab_id = drag.tab_id.0, cur_x, cur_y, "begin_tab_drag");
+            debug!(
+                tab_id = drag.tab_id.0,
+                cur_x, cur_y, vertical, "begin_tab_drag"
+            );
             if self.state.tabs.len() <= 1 {
                 self.start_single_tab_window_drag(drag, sx, sy, cx);
                 return;
             }
         }
 
-        // Check vertical tear-off threshold out of a multi-tab strip.
-        if self.state.tabs.len() > 1
-            && let Some((strip_top, strip_bottom)) = self.tab_strip_vertical_band()
-            && should_detach_tab_from_strip(cur_y, strip_top, strip_bottom)
-        {
-            self.detach_dragged_tab_into_new_window(drag, sx, sy, cx);
-            return;
+        // Check cross-axis tear-off threshold out of a multi-tab strip.
+        if self.state.tabs.len() > 1 {
+            let should_detach = if vertical {
+                self.tab_strip.bar_bounds.get().is_some_and(|b| {
+                    let left = f32::from(b.origin.x);
+                    let right = left + f32::from(b.size.width);
+                    should_detach_tab_from_strip(cur_x, left, right)
+                })
+            } else {
+                self.tab_strip_vertical_band()
+                    .is_some_and(|(top, bottom)| should_detach_tab_from_strip(cur_y, top, bottom))
+            };
+            if should_detach {
+                self.detach_dragged_tab_into_new_window(drag, sx, sy, cx);
+                return;
+            }
         }
 
         let mut layout_changed = false;
         let vp_opt = *self.tab_strip.viewport_bounds.borrow();
-        let (vp_left, vp_right) = vp_opt.map_or((f32::NEG_INFINITY, f32::INFINITY), |vp| {
-            let l = f32::from(vp.origin.x);
-            (l, l + f32::from(vp.size.width))
-        });
-        let max_scroll_px = f32::from(self.tab_strip.scroll.max_offset().x).abs();
-        if max_scroll_px > 0.5 && vp_opt.is_some() {
-            let delta = compute_tab_drag_autoscroll_delta(cur_x, vp_left, vp_right);
-            if delta.abs() > 0.01 {
-                let cur_scroll =
-                    (-f32::from(self.tab_strip.scroll.offset().x)).clamp(0.0, max_scroll_px);
-                let next_scroll = (cur_scroll + delta).clamp(0.0, max_scroll_px);
-                let applied = next_scroll - cur_scroll;
-                if applied.abs() > 0.01 {
-                    self.tab_strip
-                        .scroll
-                        .set_offset(point(px(-next_scroll), px(0.0)));
-                    for b in self.tab_strip.bounds.borrow_mut().values_mut() {
-                        b.origin.x -= px(applied);
-                    }
-                    drag.turn_anchor_left -= applied;
-                    layout_changed = true;
-                }
+        let (vp_start, vp_end) = vp_opt.map_or((f32::NEG_INFINITY, f32::INFINITY), |vp| {
+            if vertical {
+                let t = f32::from(vp.origin.y);
+                (t, t + f32::from(vp.size.height))
+            } else {
+                let l = f32::from(vp.origin.x);
+                (l, l + f32::from(vp.size.width))
             }
+        });
+        if vp_opt.is_some()
+            && self.step_tab_drag_autoscroll(&mut drag, cur_axis, vp_start, vp_end, vertical)
+        {
+            layout_changed = true;
         }
 
-        if self.apply_tab_drag_reorder(&mut drag, scale, cur_x, vp_left, vp_right) {
+        if self.apply_tab_drag_reorder(&mut drag, scale, cur_axis, vp_start, vp_end, vertical) {
             layout_changed = true;
         }
 

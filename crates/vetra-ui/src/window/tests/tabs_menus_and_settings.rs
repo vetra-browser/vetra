@@ -99,6 +99,7 @@ fn tab_context_menu_flags_cover_all_tab_states() {
             can_close_others: false,
             can_close_right: false,
             can_reopen_closed: false,
+            is_vertical_tabs: false,
         }
     );
     assert!(!single_flags.can_move());
@@ -143,6 +144,7 @@ fn tab_context_menu_flags_cover_all_tab_states() {
             can_close_others: true,
             can_close_right: true,
             can_reopen_closed: false,
+            is_vertical_tabs: false,
         }
     );
     assert!(t2_flags.can_move());
@@ -163,6 +165,7 @@ fn tab_context_menu_flags_cover_all_tab_states() {
             can_close_others: true,
             can_close_right: false,
             can_reopen_closed: false,
+            is_vertical_tabs: false,
         })
     );
 

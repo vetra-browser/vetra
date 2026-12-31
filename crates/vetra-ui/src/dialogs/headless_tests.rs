@@ -13,12 +13,12 @@ use super::{
     DOWNLOADS_POPUP_WIDTH_PX, DownloadsPopupCallbacks, DownloadsPopupView, MenuButtonIconConfig,
     ModalConfirmActionSpec, ModalConfirmPlacement, ModalConfirmSpec, PAGE_ZOOM_POPUP_WIDTH_PX,
     PERMISSION_PROMPT_WIDTH_PX, PageZoomPopupView, PermissionPromptPopupView,
-    ToolbarContextMenuView, ToolbarPanelMenuSpec, ToolbarWidgetPopoverCallbacks,
-    ToolbarWidgetPopoverView, ToolbarWidgetSettingsState, address_suggestions_popup_height,
-    blocked_popups_popup_height, compute_customize_palette_height, downloads_popup_height,
-    modal::ModalConfirmDialogView, page_zoom_popup_height, permission_prompt_height,
-    toolbar_context_menu_height, toolbar_drag_ghost_size_for, toolbar_widget_popover_height,
-    toolbar_widget_popover_width,
+    ToolbarContextMenuKind, ToolbarContextMenuView, ToolbarPanelMenuSpec,
+    ToolbarWidgetPopoverCallbacks, ToolbarWidgetPopoverView, ToolbarWidgetSettingsState,
+    address_suggestions_popup_height, blocked_popups_popup_height,
+    compute_customize_palette_height, downloads_popup_height, modal::ModalConfirmDialogView,
+    page_zoom_popup_height, permission_prompt_height, toolbar_context_menu_height,
+    toolbar_drag_ghost_size_for, toolbar_widget_popover_height, toolbar_widget_popover_width,
 };
 use crate::test_support::{click_selector, sample_download_record as sample_download};
 use crate::widgets::{ButtonVariant, UiPalette};
@@ -55,6 +55,7 @@ fn widget_popover_close_button_dismisses_and_ignores_second_click(cx: &mut TestA
                 change_tab_min_width: None,
                 change_tab_max_width: None,
                 set_tab_audio_icon_position: None,
+                toggle_new_tab_show_label: None,
                 remove: Rc::new(move |_| removed_cb.set(removed_cb.get() + 1)),
                 dismiss: Rc::new(move |_| dismissed_cb.set(dismissed_cb.get() + 1)),
             },
@@ -75,6 +76,59 @@ fn widget_popover_close_button_dismisses_and_ignores_second_click(cx: &mut TestA
         dismissed.get(),
         1,
         "terminal close dispatch must fire at most once"
+    );
+}
+
+#[gpui::test]
+fn widget_popover_vertical_tab_strip_toggles_new_tab_label_callback(cx: &mut TestAppContext) {
+    let toggled = Rc::new(Cell::new(0usize));
+    let settings = ToolbarWidgetSettingsState::TabStrip {
+        is_vertical: true,
+        tab_min_width_lower_px: 34,
+        tab_min_width: vetra_core::TabMinWidth::Auto,
+        tab_max_width_px: 240,
+        tab_audio_icon_position: vetra_core::TabAudioIconPosition::LeftOfCloseButton,
+        show_new_tab_label: true,
+    };
+    let w = toolbar_widget_popover_width(ToolbarItem::TabStrip);
+    let h = toolbar_widget_popover_height(ToolbarItem::TabStrip, &settings);
+
+    let toggled_cb = toggled.clone();
+    let (_view, cx) = cx.add_window_view(move |window, cx| {
+        ToolbarWidgetPopoverView::new(
+            &UiPalette::dark(),
+            Language::English,
+            ToolbarItem::TabStrip,
+            settings,
+            false,
+            w,
+            h,
+            ToolbarWidgetPopoverCallbacks {
+                set_menu_icon: None,
+                set_menu_logo_color: None,
+                set_menu_logo_chevron: None,
+                toggle_hide_when_empty: None,
+                change_tab_min_width: None,
+                change_tab_max_width: None,
+                set_tab_audio_icon_position: None,
+                toggle_new_tab_show_label: Some(Rc::new(move |_| {
+                    toggled_cb.set(toggled_cb.get() + 1);
+                })),
+                remove: Rc::new(|_| {}),
+                dismiss: Rc::new(|_| {}),
+            },
+            window,
+            cx,
+        )
+    });
+    cx.simulate_resize(size(px(w), px(h)));
+    cx.run_until_parked();
+
+    click_selector(cx, "widget-tab-new-tab-label-row");
+    assert_eq!(
+        toggled.get(),
+        1,
+        "clicking vertical new-tab label checkbox must invoke callback"
     );
 }
 
@@ -112,6 +166,7 @@ fn widget_popover_menu_icon_switch_and_remove_button_fire_callbacks(cx: &mut Tes
                 change_tab_min_width: None,
                 change_tab_max_width: None,
                 set_tab_audio_icon_position: None,
+                toggle_new_tab_show_label: None,
                 remove: Rc::new(move |_| removed_cb.set(removed_cb.get() + 1)),
                 dismiss: Rc::new(|_| {}),
             },
@@ -338,13 +393,18 @@ fn customize_toolbar_palette_fits_four_items_in_one_row_and_five_in_two_without_
 #[gpui::test]
 fn toolbar_panel_context_menu_fires_auto_hide_and_move_callbacks(cx: &mut TestAppContext) {
     let toggled_auto_hide = Rc::new(Cell::new(0usize));
+    let toggled_full_height = Rc::new(Cell::new(0usize));
     let moved_up = Rc::new(Cell::new(0usize));
     let moved_down = Rc::new(Cell::new(0usize));
     let moved_edge = Rc::new(Cell::new(0usize));
 
     let w = 240.0;
-    let h = toolbar_context_menu_height(false, true, true);
+    let h = toolbar_context_menu_height(ToolbarContextMenuKind::Panel {
+        has_move_to_other_edge: true,
+        is_vertical: true,
+    });
     let ah_cb = toggled_auto_hide.clone();
+    let fh_cb = toggled_full_height.clone();
     let up_cb = moved_up.clone();
     let down_cb = moved_down.clone();
     let edge_cb = moved_edge.clone();
@@ -356,11 +416,14 @@ fn toolbar_panel_context_menu_fires_auto_hide_and_move_callbacks(cx: &mut TestAp
             true,
             None,
             Some(ToolbarPanelMenuSpec {
+                is_vertical: true,
                 auto_hide: false,
+                full_height: false,
                 can_move_up: true,
                 can_move_down: true,
-                move_to_other_edge_label: Some("Move to bottom edge"),
+                move_to_other_edge_label: Some("Move to right edge"),
                 on_toggle_auto_hide: Rc::new(move |_| ah_cb.set(ah_cb.get() + 1)),
+                on_toggle_full_height: Rc::new(move |_| fh_cb.set(fh_cb.get() + 1)),
                 on_move_up: Rc::new(move |_| up_cb.set(up_cb.get() + 1)),
                 on_move_down: Rc::new(move |_| down_cb.set(down_cb.get() + 1)),
                 on_move_to_other_edge: Rc::new(move |_| edge_cb.set(edge_cb.get() + 1)),
@@ -379,6 +442,53 @@ fn toolbar_panel_context_menu_fires_auto_hide_and_move_callbacks(cx: &mut TestAp
 
     click_selector(cx, "toolbar-panel-auto-hide");
     assert_eq!(toggled_auto_hide.get(), 1);
+}
+
+#[gpui::test]
+fn toolbar_panel_context_menu_fires_full_height_callback_for_vertical_panel(
+    cx: &mut TestAppContext,
+) {
+    let toggled_full_height = Rc::new(Cell::new(0usize));
+    let w = 240.0;
+    let h = toolbar_context_menu_height(ToolbarContextMenuKind::Panel {
+        has_move_to_other_edge: true,
+        is_vertical: true,
+    });
+    let fh_cb = toggled_full_height.clone();
+
+    let (_view, cx) = cx.add_window_view(move |window, cx| {
+        ToolbarContextMenuView::new(
+            &UiPalette::dark(),
+            Language::English,
+            true,
+            None,
+            Some(ToolbarPanelMenuSpec {
+                is_vertical: true,
+                auto_hide: false,
+                full_height: false,
+                can_move_up: false,
+                can_move_down: false,
+                move_to_other_edge_label: Some("Move to right edge"),
+                on_toggle_auto_hide: Rc::new(|_| {}),
+                on_toggle_full_height: Rc::new(move |_| fh_cb.set(fh_cb.get() + 1)),
+                on_move_up: Rc::new(|_| {}),
+                on_move_down: Rc::new(|_| {}),
+                on_move_to_other_edge: Rc::new(|_| {}),
+            }),
+            false,
+            w,
+            h,
+            Rc::new(|_| {}),
+            Rc::new(|_| {}),
+            window,
+            cx,
+        )
+    });
+    cx.simulate_resize(size(px(w), px(h)));
+    cx.run_until_parked();
+
+    click_selector(cx, "toolbar-panel-full-height");
+    assert_eq!(toggled_full_height.get(), 1);
 }
 
 #[gpui::test]

@@ -113,6 +113,8 @@ fn is_valid_browser_shortcut_chord(
 fn normalize_shifted_oem_key(shift: bool, canonical_key: String) -> (bool, String) {
     if shift && canonical_key == "=" {
         (false, "+".to_string())
+    } else if shift && canonical_key == "?" {
+        (true, "/".to_string())
     } else {
         (shift, canonical_key)
     }
@@ -285,6 +287,9 @@ pub enum ShortcutAction {
     ZoomOut,
     ResetZoom,
     ToggleFullscreen,
+    ToggleSidePanels,
+    ToggleLeftSidePanel,
+    ToggleRightSidePanel,
     OpenFile,
     OpenHistory,
     OpenDownloads,
@@ -357,6 +362,9 @@ impl ShortcutAction {
         Self::OpenDownloads,
         Self::OpenSettings,
         Self::ToggleFullscreen,
+        Self::ToggleSidePanels,
+        Self::ToggleLeftSidePanel,
+        Self::ToggleRightSidePanel,
         Self::NewWindow,
         Self::NewAnonymousWindow,
         Self::CloseWindow,
@@ -401,6 +409,9 @@ impl ShortcutAction {
             | Self::OpenDownloads
             | Self::OpenSettings => ShortcutGroup::Navigation,
             Self::ToggleFullscreen
+            | Self::ToggleSidePanels
+            | Self::ToggleLeftSidePanel
+            | Self::ToggleRightSidePanel
             | Self::NewWindow
             | Self::NewAnonymousWindow
             | Self::CloseWindow
@@ -444,6 +455,9 @@ impl ShortcutAction {
             Self::ZoomOut => "zoom_out",
             Self::ResetZoom => "reset_zoom",
             Self::ToggleFullscreen => "toggle_fullscreen",
+            Self::ToggleSidePanels => "toggle_side_panels",
+            Self::ToggleLeftSidePanel => "toggle_left_side_panel",
+            Self::ToggleRightSidePanel => "toggle_right_side_panel",
             Self::OpenFile => "open_file",
             Self::OpenHistory => "open_history",
             Self::OpenDownloads => "open_downloads",
@@ -502,6 +516,7 @@ impl ShortcutAction {
             Self::ZoomOut => &["ctrl+-"],
             Self::ResetZoom => &["ctrl+0"],
             Self::ToggleFullscreen => &["f11"],
+            Self::ToggleSidePanels => &["ctrl+alt+z", "ctrl+shift+/"],
             Self::OpenFile => &["ctrl+o"],
             Self::OpenHistory => &["ctrl+h"],
             Self::OpenDownloads => &["ctrl+j"],
@@ -513,6 +528,8 @@ impl ShortcutAction {
             Self::MuteTab => &["ctrl+m"],
             Self::CopyTabAddress => &["ctrl+shift+c"],
             Self::RestartApp
+            | Self::ToggleLeftSidePanel
+            | Self::ToggleRightSidePanel
             | Self::NewTabLeft
             | Self::NewTabRight
             | Self::MoveTabToBeginning
@@ -567,6 +584,9 @@ impl ShortcutAction {
             Self::ZoomOut => s.shortcut_zoom_out,
             Self::ResetZoom => s.shortcut_reset_zoom,
             Self::ToggleFullscreen => s.shortcut_toggle_fullscreen,
+            Self::ToggleSidePanels => s.shortcut_toggle_side_panels,
+            Self::ToggleLeftSidePanel => s.shortcut_toggle_left_side_panel,
+            Self::ToggleRightSidePanel => s.shortcut_toggle_right_side_panel,
             Self::OpenFile => s.shortcut_open_file,
             Self::OpenHistory => s.shortcut_open_history,
             Self::OpenDownloads => s.shortcut_open_downloads,
@@ -1060,5 +1080,50 @@ mod tests {
             vec!["ctrl+-", "ctrl+0"]
         );
         assert_eq!(split_shortcut_list("ctrl+,, f10"), vec!["ctrl+,", "f10"]);
+    }
+
+    #[test]
+    fn side_panel_toggle_shortcuts_have_expected_defaults_and_shifted_slash_normalization() {
+        let defaults = ShortcutBindings::default();
+        assert_eq!(
+            ShortcutAction::ToggleSidePanels.default_shortcuts(),
+            &["ctrl+alt+z", "ctrl+shift+/"]
+        );
+        assert_eq!(
+            ShortcutAction::ToggleLeftSidePanel.default_shortcuts(),
+            &[] as &[&str]
+        );
+        assert_eq!(
+            ShortcutAction::ToggleRightSidePanel.default_shortcuts(),
+            &[] as &[&str]
+        );
+        assert_eq!(
+            ShortcutAction::ToggleSidePanels.group(),
+            ShortcutGroup::Window
+        );
+        assert_eq!(
+            defaults.action_for_shortcut("Ctrl+Alt+Z"),
+            Some(ShortcutAction::ToggleSidePanels)
+        );
+        assert_eq!(
+            defaults.action_for_shortcut("Ctrl+Alt+Я"),
+            Some(ShortcutAction::ToggleSidePanels)
+        );
+        assert_eq!(
+            defaults.action_for_shortcut("Ctrl+Shift+/"),
+            Some(ShortcutAction::ToggleSidePanels)
+        );
+        assert_eq!(
+            defaults.action_for_shortcut("Ctrl+Shift+?"),
+            Some(ShortcutAction::ToggleSidePanels)
+        );
+        assert_eq!(
+            format_shortcut(true, true, false, "?").as_deref(),
+            Some("ctrl+shift+/")
+        );
+        assert_eq!(
+            format_shortcut_display("ctrl+shift+/").as_deref(),
+            Some("Ctrl+Shift+/")
+        );
     }
 }

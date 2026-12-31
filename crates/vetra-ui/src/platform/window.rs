@@ -1708,9 +1708,130 @@ static WIN_CTRL_BTN_WIDTH_PX: std::sync::atomic::AtomicI32 = std::sync::atomic::
 #[cfg(target_os = "windows")]
 static WIN_CTRL_ON_LEFT: AtomicBool = AtomicBool::new(false);
 #[cfg(target_os = "windows")]
+const fn pack_lparam_i16(x: i16, y: i16) -> isize {
+    let packed = (x.cast_unsigned() as u32) | ((y.cast_unsigned() as u32) << 16);
+    vetra_core::num::u32_to_isize(packed)
+}
+
+#[cfg(target_os = "windows")]
 const WM_APP_START_WINDOW_MOVE: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 0x41;
 #[cfg(target_os = "windows")]
+const WM_GPUI_CURSOR_STYLE_CHANGED: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_USER + 1;
+#[cfg(target_os = "windows")]
+const OFF_SCREEN_MOUSEMOVE_LPARAM: isize = pack_lparam_i16(-32_000, -32_000);
+#[cfg(target_os = "windows")]
 static WINDOW_CAPTION_DRAGGING: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "windows")]
+static SIDE_PANEL_RESIZING: AtomicBool = AtomicBool::new(false);
+/// Per-window property set while the pointer is outside `hwnd` after `WM_MOUSELEAVE`,
+/// so the first `WM_MOUSEMOVE` back into that exact window reseeds GPUI's cached position.
+#[cfg(target_os = "windows")]
+const WINDOW_MOUSE_LEFT_PROP: &[u16] = &[
+    b'V' as u16,
+    b'e' as u16,
+    b't' as u16,
+    b'r' as u16,
+    b'a' as u16,
+    b'M' as u16,
+    b'o' as u16,
+    b'u' as u16,
+    b's' as u16,
+    b'e' as u16,
+    b'L' as u16,
+    b'e' as u16,
+    b'f' as u16,
+    b't' as u16,
+    0,
+];
+
+pub(crate) fn set_side_panel_resizing(active: bool) {
+    #[cfg(target_os = "windows")]
+    {
+        let was_active = SIDE_PANEL_RESIZING.swap(active, Ordering::Relaxed);
+        if was_active && !active {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{IDC_ARROW, LoadCursorW, SetCursor};
+            unsafe {
+                let arrow = LoadCursorW(std::ptr::null_mut(), IDC_ARROW);
+                if !arrow.is_null() {
+                    SetCursor(arrow);
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = active;
+}
+
+#[cfg(target_os = "windows")]
+const fn should_reset_cursor_on_mouse_leave(
+    side_panel_resizing: bool,
+    caption_dragging: bool,
+) -> bool {
+    !side_panel_resizing && !caption_dragging
+}
+
+#[cfg(target_os = "windows")]
+const fn should_apply_gpui_cursor_change_now(
+    lparam: isize,
+    side_panel_resizing: bool,
+    caption_dragging: bool,
+    cursor_over_hwnd_client: bool,
+) -> bool {
+    lparam != 0 && !side_panel_resizing && !caption_dragging && cursor_over_hwnd_client
+}
+
+#[cfg(target_os = "windows")]
+unsafe fn is_cursor_over_hwnd_client(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
+    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetClientRect, GetCursorPos, WindowFromPoint,
+    };
+
+    let mut pt = POINT { x: 0, y: 0 };
+    if unsafe { GetCursorPos(&raw mut pt) } == 0 {
+        return false;
+    }
+    if unsafe { WindowFromPoint(pt) } != hwnd {
+        return false;
+    }
+    let mut rc = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    if unsafe { ScreenToClient(hwnd, &raw mut pt) == 0 || GetClientRect(hwnd, &raw mut rc) == 0 } {
+        return false;
+    }
+    pt.x >= rc.left && pt.x < rc.right && pt.y >= rc.top && pt.y < rc.bottom
+}
+
+#[cfg(target_os = "windows")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChildSetCursorOverride {
+    SizeWE,
+    Arrow,
+}
+
+#[cfg(target_os = "windows")]
+const fn resolve_child_set_cursor_override(
+    hwnd_raw: usize,
+    wparam: usize,
+    hit_test: isize,
+    side_panel_resizing: bool,
+) -> Option<ChildSetCursorOverride> {
+    if hit_test != 1 {
+        return None;
+    }
+    if side_panel_resizing {
+        return Some(ChildSetCursorOverride::SizeWE);
+    }
+    if wparam != hwnd_raw {
+        return Some(ChildSetCursorOverride::Arrow);
+    }
+    None
+}
 
 #[cfg(test)]
 pub(crate) fn window_controls_rect_contains_point(
@@ -1921,6 +2042,45 @@ unsafe fn handle_caption_drag_cursor_msg(
             }
         } else {
             WINDOW_CAPTION_DRAGGING.store(false, Ordering::Relaxed);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+unsafe fn handle_child_set_cursor_msg(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: windows_sys::Win32::Foundation::WPARAM,
+    lparam: windows_sys::Win32::Foundation::LPARAM,
+) -> Option<windows_sys::Win32::Foundation::LRESULT> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        IDC_ARROW, IDC_SIZEWE, LoadCursorW, SetCursor, WM_SETCURSOR,
+    };
+
+    if msg != WM_SETCURSOR {
+        return None;
+    }
+    let hit_test = lparam & 0xffff;
+    let override_kind = resolve_child_set_cursor_override(
+        hwnd as usize,
+        wparam,
+        hit_test,
+        SIDE_PANEL_RESIZING.load(Ordering::Relaxed),
+    )?;
+    // Win32 bubbles WM_SETCURSOR from child HWNDs (CEF web viewport) to the parent HWND
+    // with wparam == child_hwnd whenever the child delegates default cursor selection to
+    // DefWindowProc. gpui_platform_windows ignores wparam and re-applies its stale
+    // `current_cursor` (e.g. IDC_SIZEWE left over from crossing the side-panel resize edge).
+    let cursor_id = match override_kind {
+        ChildSetCursorOverride::SizeWE => IDC_SIZEWE,
+        ChildSetCursorOverride::Arrow => IDC_ARROW,
+    };
+    unsafe {
+        let cursor = LoadCursorW(std::ptr::null_mut(), cursor_id);
+        if !cursor.is_null() {
+            SetCursor(cursor);
+            return Some(1);
         }
     }
     None
@@ -2145,6 +2305,61 @@ impl Drop for WindowPosChangeGuard {
 }
 
 #[cfg(target_os = "windows")]
+unsafe fn handle_post_wndproc_cursor_and_leave(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    msg: u32,
+    lparam: windows_sys::Win32::Foundation::LPARAM,
+    ret: windows_sys::Win32::Foundation::LRESULT,
+) {
+    const WM_MOUSELEAVE: u32 = 0x02A3;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{HCURSOR, IDC_ARROW, LoadCursorW, SetCursor};
+
+    if msg == WM_GPUI_CURSOR_STYLE_CHANGED
+        && ret == 0
+        && should_apply_gpui_cursor_change_now(
+            lparam,
+            SIDE_PANEL_RESIZING.load(Ordering::Relaxed),
+            WINDOW_CAPTION_DRAGGING.load(Ordering::Relaxed),
+            unsafe { is_cursor_over_hwnd_client(hwnd) },
+        )
+    {
+        // `gpui_platform_windows::handle_cursor_changed` updates `self.state.current_cursor`
+        // but skips calling `SetCursor` whenever transitioning between two non-None cursors
+        // (e.g. `IDC_ARROW <-> IDC_SIZEWE`), making cursor changes lag by one mouse movement
+        // behind hover highlights. Apply the new cursor immediately while over our client area.
+        unsafe {
+            SetCursor(lparam as HCURSOR);
+        }
+    }
+
+    if msg == WM_MOUSELEAVE {
+        unsafe {
+            let _ = windows_sys::Win32::UI::WindowsAndMessaging::SetPropW(
+                hwnd,
+                WINDOW_MOUSE_LEFT_PROP.as_ptr(),
+                std::ptr::dangling_mut::<std::ffi::c_void>(),
+            );
+        }
+        if should_reset_cursor_on_mouse_leave(
+            SIDE_PANEL_RESIZING.load(Ordering::Relaxed),
+            WINDOW_CAPTION_DRAGGING.load(Ordering::Relaxed),
+        ) {
+            // When the pointer leaves GPUI chrome into a child CEF HWND (e.g. crossing the
+            // side-panel resize handle onto blank web-page background), Chromium's child HWND
+            // handles WM_SETCURSOR itself and may not re-issue SetCursor(IDC_ARROW) if Blink's
+            // cached cursor was already kPointer. Reset immediately on WM_MOUSELEAVE so
+            // IDC_SIZEWE never sticks over the page.
+            unsafe {
+                let arrow = LoadCursorW(std::ptr::null_mut(), IDC_ARROW);
+                if !arrow.is_null() {
+                    SetCursor(arrow);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
 unsafe extern "system" fn window_controls_diag_wndproc(
     hwnd: windows_sys::Win32::Foundation::HWND,
     msg: u32,
@@ -2152,8 +2367,8 @@ unsafe extern "system" fn window_controls_diag_wndproc(
     lparam: windows_sys::Win32::Foundation::LPARAM,
 ) -> windows_sys::Win32::Foundation::LRESULT {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CallWindowProcW, DefWindowProcW, GetPropW, RemovePropW, WM_EXITSIZEMOVE, WM_MOVE,
-        WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_PAINT, WM_SIZE, WM_TIMER,
+        CallWindowProcW, DefWindowProcW, GetPropW, RemovePropW, WM_EXITSIZEMOVE, WM_MOUSEMOVE,
+        WM_MOVE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_PAINT, WM_SIZE, WM_TIMER,
         WM_WINDOWPOSCHANGED,
     };
 
@@ -2166,11 +2381,19 @@ unsafe extern "system" fn window_controls_diag_wndproc(
     if let Some(cursor_ret) = unsafe { handle_caption_drag_cursor_msg(msg, wparam, lparam) } {
         return cursor_ret;
     }
+    if let Some(cursor_ret) = unsafe { handle_child_set_cursor_msg(hwnd, msg, wparam, lparam) } {
+        return cursor_ret;
+    }
 
     let orig = unsafe { GetPropW(hwnd, WINDOW_CONTROLS_ORIG_WNDPROC_PROP.as_ptr()) };
-    if msg == WM_NCDESTROY && !orig.is_null() {
+    if msg == WM_NCDESTROY {
         unsafe {
-            let _ = RemovePropW(hwnd, WINDOW_CONTROLS_ORIG_WNDPROC_PROP.as_ptr());
+            let _ = RemovePropW(hwnd, WINDOW_MOUSE_LEFT_PROP.as_ptr());
+        }
+        if !orig.is_null() {
+            unsafe {
+                let _ = RemovePropW(hwnd, WINDOW_CONTROLS_ORIG_WNDPROC_PROP.as_ptr());
+            }
         }
     }
     let mut ret = if orig.is_null() {
@@ -2182,6 +2405,25 @@ unsafe extern "system" fn window_controls_diag_wndproc(
             windows_sys::Win32::Foundation::WPARAM,
             windows_sys::Win32::Foundation::LPARAM,
         ) -> windows_sys::Win32::Foundation::LRESULT = unsafe { std::mem::transmute(orig) };
+        if msg == WM_MOUSEMOVE {
+            let reseed = unsafe { !RemovePropW(hwnd, WINDOW_MOUSE_LEFT_PROP.as_ptr()).is_null() };
+            if reseed && wparam == 0 {
+                // `gpui_platform_windows` keeps its cached `mouse_position` across `WM_MOUSELEAVE`
+                // and silently drops the first `WM_MOUSEMOVE` when the pointer re-enters at the
+                // exact same coordinates (e.g. moving horizontally between a side-panel resize
+                // edge and the adjacent CEF child HWND). Prime the cached position off-screen
+                // first so GPUI always processes the re-entry move.
+                unsafe {
+                    let _ = CallWindowProcW(
+                        Some(orig_fn),
+                        hwnd,
+                        WM_MOUSEMOVE,
+                        0,
+                        OFF_SCREEN_MOUSEMOVE_LPARAM,
+                    );
+                }
+            }
+        }
         unsafe { CallWindowProcW(Some(orig_fn), hwnd, msg, wparam, lparam) }
     };
 
@@ -2203,6 +2445,9 @@ unsafe extern "system" fn window_controls_diag_wndproc(
     if msg == WM_NCLBUTTONDOWN && wparam == 2 {
         // CallWindowProcW runs the modal SC_MOVE loop until mouse-up, so clear the flag once it returns.
         WINDOW_CAPTION_DRAGGING.store(false, Ordering::Relaxed);
+    }
+    unsafe {
+        handle_post_wndproc_cursor_and_leave(hwnd, msg, lparam, ret);
     }
     if msg == WM_NCLBUTTONDOWN && matches!(wparam, 8 | 9 | 20) {
         // DefWindowProcW runs a modal non-client button tracking loop that consumes WM_LBUTTONUP
@@ -3055,6 +3300,214 @@ mod tests {
                 0,
                 "expected window to become hidden immediately upon exit commitment"
             );
+        }
+    }
+
+    #[test]
+    fn child_set_cursor_override_resets_stale_cursor_for_cef_and_locks_resize() {
+        use super::{ChildSetCursorOverride, resolve_child_set_cursor_override};
+
+        let host_hwnd = 0x1000_usize;
+        let cef_child_hwnd = 0x2000_usize;
+
+        // Child HWND (CEF) bubbling HTCLIENT WM_SETCURSOR resets to arrow instead of stale GPUI cursor.
+        assert_eq!(
+            resolve_child_set_cursor_override(host_hwnd, cef_child_hwnd, 1, false),
+            Some(ChildSetCursorOverride::Arrow)
+        );
+        // Host HWND itself lets GPUI handle its own cursor (including resize handle hover).
+        assert_eq!(
+            resolve_child_set_cursor_override(host_hwnd, host_hwnd, 1, false),
+            None
+        );
+        // Active side-panel resize locks IDC_SIZEWE over both host and child HWNDs.
+        assert_eq!(
+            resolve_child_set_cursor_override(host_hwnd, cef_child_hwnd, 1, true),
+            Some(ChildSetCursorOverride::SizeWE)
+        );
+        assert_eq!(
+            resolve_child_set_cursor_override(host_hwnd, host_hwnd, 1, true),
+            Some(ChildSetCursorOverride::SizeWE)
+        );
+        // Non-client borders (e.g. HTLEFT = 10) always pass through to Windows.
+        assert_eq!(
+            resolve_child_set_cursor_override(host_hwnd, cef_child_hwnd, 10, false),
+            None
+        );
+        assert_eq!(
+            resolve_child_set_cursor_override(host_hwnd, host_hwnd, 10, true),
+            None
+        );
+
+        assert!(super::should_reset_cursor_on_mouse_leave(false, false));
+        assert!(!super::should_reset_cursor_on_mouse_leave(true, false));
+        assert!(!super::should_reset_cursor_on_mouse_leave(false, true));
+
+        assert!(super::should_apply_gpui_cursor_change_now(
+            0x1234, false, false, true
+        ));
+        assert!(!super::should_apply_gpui_cursor_change_now(
+            0, false, false, true
+        ));
+        assert!(!super::should_apply_gpui_cursor_change_now(
+            0x1234, true, false, true
+        ));
+        assert!(!super::should_apply_gpui_cursor_change_now(
+            0x1234, false, true, true
+        ));
+        assert!(!super::should_apply_gpui_cursor_change_now(
+            0x1234, false, false, false
+        ));
+    }
+
+    #[test]
+    fn win32_wndproc_resets_stale_sizewe_cursor_on_mouseleave_and_child_setcursor() {
+        use super::{ensure_window_controls_diag_hook, set_side_panel_resizing};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetCursor, IDC_ARROW, IDC_SIZEWE, LoadCursorW, SendMessageW, SetCursor, WM_SETCURSOR,
+        };
+        const WM_MOUSELEAVE: u32 = 0x02A3;
+
+        ensure_test_window_classes();
+        unsafe {
+            let hinst = GetModuleHandleW(std::ptr::null());
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                HOST_CLASS_NAME.as_ptr(),
+                HOST_CLASS_NAME.as_ptr(),
+                WS_POPUP | WS_VISIBLE,
+                -28_000,
+                -28_000,
+                200,
+                160,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                hinst,
+                std::ptr::null(),
+            );
+            assert!(!hwnd.is_null(), "failed to create test HWND");
+            let _guard = DestroyHwndGuard(hwnd);
+            ensure_window_controls_diag_hook(hwnd as usize);
+
+            let arrow = LoadCursorW(std::ptr::null_mut(), IDC_ARROW);
+            let sizewe = LoadCursorW(std::ptr::null_mut(), IDC_SIZEWE);
+            assert!(!arrow.is_null() && !sizewe.is_null());
+
+            // 1. WM_MOUSELEAVE resets stale IDC_SIZEWE back to IDC_ARROW when not resizing.
+            set_side_panel_resizing(false);
+            SetCursor(sizewe);
+            let _ = SendMessageW(hwnd, WM_MOUSELEAVE, 0, 0);
+            assert_eq!(
+                GetCursor(),
+                arrow,
+                "WM_MOUSELEAVE must reset IDC_SIZEWE to IDC_ARROW"
+            );
+
+            // 2. Child-originated HTCLIENT WM_SETCURSOR resets stale IDC_SIZEWE back to IDC_ARROW.
+            SetCursor(sizewe);
+            let child_wparam = (hwnd as usize).wrapping_add(0x100);
+            let _ = SendMessageW(hwnd, WM_SETCURSOR, child_wparam, 1);
+            assert_eq!(
+                GetCursor(),
+                arrow,
+                "child WM_SETCURSOR must reset IDC_SIZEWE to IDC_ARROW"
+            );
+
+            // 3. Active side-panel resize holds IDC_SIZEWE on WM_MOUSELEAVE & WM_SETCURSOR,
+            //    and finishing resize resets back to IDC_ARROW.
+            set_side_panel_resizing(true);
+            SetCursor(arrow);
+            let _ = SendMessageW(hwnd, WM_SETCURSOR, child_wparam, 1);
+            assert_eq!(
+                GetCursor(),
+                sizewe,
+                "active side-panel resize must hold IDC_SIZEWE"
+            );
+            let _ = SendMessageW(hwnd, WM_MOUSELEAVE, 0, 0);
+            assert_eq!(
+                GetCursor(),
+                sizewe,
+                "WM_MOUSELEAVE must not clear IDC_SIZEWE during active resize"
+            );
+            set_side_panel_resizing(false);
+            assert_eq!(
+                GetCursor(),
+                arrow,
+                "ending side-panel resize must reset IDC_SIZEWE to IDC_ARROW"
+            );
+        }
+    }
+
+    #[test]
+    fn win32_wndproc_reseeds_first_mousemove_after_mouseleave() {
+        use super::ensure_window_controls_diag_hook;
+        use std::sync::Mutex;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            DefWindowProcW, GWLP_WNDPROC, SendMessageW, SetWindowLongPtrW, WM_MOUSEMOVE,
+        };
+        const WM_MOUSELEAVE: u32 = 0x02A3;
+
+        static RECORDED_MOVES: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+
+        unsafe extern "system" fn recording_wndproc(
+            hwnd: windows_sys::Win32::Foundation::HWND,
+            msg: u32,
+            wparam: usize,
+            lparam: isize,
+        ) -> isize {
+            if msg == WM_MOUSEMOVE
+                && let Ok(mut list) = RECORDED_MOVES.lock()
+            {
+                list.push(lparam);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+
+        ensure_test_window_classes();
+        if let Ok(mut list) = RECORDED_MOVES.lock() {
+            list.clear();
+        }
+        unsafe {
+            let hinst = GetModuleHandleW(std::ptr::null());
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                HOST_CLASS_NAME.as_ptr(),
+                HOST_CLASS_NAME.as_ptr(),
+                WS_POPUP | WS_VISIBLE,
+                -28_000,
+                -28_000,
+                200,
+                160,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                hinst,
+                std::ptr::null(),
+            );
+            assert!(!hwnd.is_null(), "failed to create test HWND");
+            let _guard = DestroyHwndGuard(hwnd);
+            let _ = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, recording_wndproc as *const () as isize);
+            ensure_window_controls_diag_hook(hwnd as usize);
+
+            let same_pos = super::pack_lparam_i16(240, 100);
+            // Normal move before any leave: forwarded once with exact coordinate.
+            let _ = SendMessageW(hwnd, WM_MOUSEMOVE, 0, same_pos);
+            // Pointer leaves into CEF child HWND and re-enters at the exact same coordinate.
+            let _ = SendMessageW(hwnd, WM_MOUSELEAVE, 0, 0);
+            let _ = SendMessageW(hwnd, WM_MOUSEMOVE, 0, same_pos);
+            // Subsequent move inside the window does not reseed again.
+            let next_pos = super::pack_lparam_i16(239, 100);
+            let _ = SendMessageW(hwnd, WM_MOUSEMOVE, 0, next_pos);
+
+            let moves = RECORDED_MOVES.lock().expect("lock recorded moves").clone();
+            assert_eq!(
+                moves.len(),
+                4,
+                "first WM_MOUSEMOVE after WM_MOUSELEAVE must prepend an off-screen reseed move; got {moves:?}"
+            );
+            assert_eq!(moves[0], same_pos);
+            assert_ne!(moves[1], same_pos);
+            assert_eq!(moves[2], same_pos);
+            assert_eq!(moves[3], next_pos);
         }
     }
 }

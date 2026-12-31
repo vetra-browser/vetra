@@ -1355,12 +1355,16 @@ fn customize_toolbar_snapshot_reverts_only_customization_fields() {
                     ToolbarItem::Back,
                     ToolbarItem::AddressBar,
                 ],
+                width_px: None,
+                full_height: false,
             },
             vetra_core::ChromePanelConfig {
                 id: "tab-bar".to_string(),
                 edge: vetra_core::PanelEdge::Bottom,
                 auto_hide: true,
                 items: vec![ToolbarItem::Menu, ToolbarItem::TabStrip],
+                width_px: None,
+                full_height: false,
             },
         ],
         menu_button_icon: MenuButtonIcon::Logo,
@@ -1712,8 +1716,8 @@ fn reload_button_ctrl_click_triggers_ignore_cache_and_engine_reload() {
 #[test]
 fn toolbar_context_menu_and_popover_heights_scale_with_widget_options() {
     use super::super::{
-        MenuButtonIconConfig, ToolbarWidgetSettingsState, toolbar_context_menu_height,
-        toolbar_widget_popover_height,
+        MenuButtonIconConfig, ToolbarContextMenuKind, ToolbarWidgetSettingsState,
+        toolbar_context_menu_height, toolbar_widget_popover_height,
     };
     use crate::widgets::menu_popup_height;
     use vetra_core::ToolbarItem;
@@ -1722,20 +1726,33 @@ fn toolbar_context_menu_and_popover_heights_scale_with_widget_options() {
     // - Normal mode on ordinary button or empty bar -> 1 item ("Customize interface" / "Done"), 0 dividers.
     // - Normal mode on Reload button -> 2 items ("Reload without cache", "Customize interface"), 1 divider.
     assert_eq!(
-        toolbar_context_menu_height(false, false, false),
+        toolbar_context_menu_height(ToolbarContextMenuKind::Default),
         menu_popup_height(1, 0)
     );
     assert_eq!(
-        toolbar_context_menu_height(true, false, false),
+        toolbar_context_menu_height(ToolbarContextMenuKind::ReloadIgnoreCache),
         menu_popup_height(2, 1)
     );
     assert_eq!(
-        toolbar_context_menu_height(false, true, true),
+        toolbar_context_menu_height(ToolbarContextMenuKind::Panel {
+            has_move_to_other_edge: true,
+            is_vertical: false,
+        }),
         menu_popup_height(5, 2)
     );
     assert_eq!(
-        toolbar_context_menu_height(false, true, false),
+        toolbar_context_menu_height(ToolbarContextMenuKind::Panel {
+            has_move_to_other_edge: false,
+            is_vertical: false,
+        }),
         menu_popup_height(4, 2)
+    );
+    assert_eq!(
+        toolbar_context_menu_height(ToolbarContextMenuKind::Panel {
+            has_move_to_other_edge: true,
+            is_vertical: true,
+        }),
+        menu_popup_height(6, 2)
     );
 
     // Customize-mode per-widget popover heights scale with widget settings.
@@ -1752,17 +1769,68 @@ fn toolbar_context_menu_and_popover_heights_scale_with_widget_options() {
             &ToolbarWidgetSettingsState::Menu(MenuButtonIconConfig::default()),
         )
     );
-    assert!(
-        toolbar_widget_popover_height(
-            ToolbarItem::TabStrip,
-            &ToolbarWidgetSettingsState::TabStrip {
-                tab_min_width_lower_px: 34,
-                tab_min_width: vetra_core::TabMinWidth::Auto,
-                tab_max_width_px: 240,
-                tab_audio_icon_position: vetra_core::TabAudioIconPosition::LeftOfCloseButton,
-            },
-        ) > toolbar_widget_popover_height(ToolbarItem::Reload, &ToolbarWidgetSettingsState::None)
+    let horizontal_tab_strip_h = toolbar_widget_popover_height(
+        ToolbarItem::TabStrip,
+        &ToolbarWidgetSettingsState::TabStrip {
+            is_vertical: false,
+            tab_min_width_lower_px: 34,
+            tab_min_width: vetra_core::TabMinWidth::Auto,
+            tab_max_width_px: 240,
+            tab_audio_icon_position: vetra_core::TabAudioIconPosition::LeftOfCloseButton,
+            show_new_tab_label: true,
+        },
     );
+    let vertical_tab_strip_h = toolbar_widget_popover_height(
+        ToolbarItem::TabStrip,
+        &ToolbarWidgetSettingsState::TabStrip {
+            is_vertical: true,
+            tab_min_width_lower_px: 34,
+            tab_min_width: vetra_core::TabMinWidth::Auto,
+            tab_max_width_px: 240,
+            tab_audio_icon_position: vetra_core::TabAudioIconPosition::LeftOfCloseButton,
+            show_new_tab_label: true,
+        },
+    );
+    assert!(
+        horizontal_tab_strip_h
+            > toolbar_widget_popover_height(ToolbarItem::Reload, &ToolbarWidgetSettingsState::None)
+    );
+    assert!(
+        vertical_tab_strip_h > horizontal_tab_strip_h,
+        "vertical tab strip popover must allocate space for the new-tab label checkbox"
+    );
+}
+
+#[test]
+fn widget_popover_origin_adapts_to_all_four_panel_edges() {
+    use crate::dialogs::WIDGET_POPOVER_GAP_BELOW_ITEM_PX;
+    use crate::window::customize::compute_widget_popover_origin;
+
+    let item = Bounds::new(point(px(20.0), px(80.0)), size(px(220.0), px(600.0)));
+    let (popup_w, popup_h) = (340.0, 290.0);
+
+    let (left_x, left_y) =
+        compute_widget_popover_origin(vetra_core::PanelEdge::Left, item, popup_w, popup_h);
+    assert!((left_x - (240.0 + WIDGET_POPOVER_GAP_BELOW_ITEM_PX)).abs() < 0.01);
+    assert!((left_y - 80.0).abs() < 0.01);
+
+    let right_item = Bounds::new(point(px(1000.0), px(80.0)), size(px(220.0), px(600.0)));
+    let (right_x, right_y) =
+        compute_widget_popover_origin(vetra_core::PanelEdge::Right, right_item, popup_w, popup_h);
+    assert!((right_x - (1000.0 - popup_w - WIDGET_POPOVER_GAP_BELOW_ITEM_PX)).abs() < 0.01);
+    assert!((right_y - 80.0).abs() < 0.01);
+
+    let top_item = Bounds::new(point(px(100.0), px(8.0)), size(px(400.0), px(34.0)));
+    let (top_x, top_y) =
+        compute_widget_popover_origin(vetra_core::PanelEdge::Top, top_item, popup_w, popup_h);
+    assert!((top_x - (300.0 - popup_w * 0.5)).abs() < 0.01);
+    assert!((top_y - (42.0 + WIDGET_POPOVER_GAP_BELOW_ITEM_PX)).abs() < 0.01);
+
+    let bottom_item = Bounds::new(point(px(100.0), px(680.0)), size(px(400.0), px(34.0)));
+    let (bottom_x, bottom_y) =
+        compute_widget_popover_origin(vetra_core::PanelEdge::Bottom, bottom_item, popup_w, popup_h);
+    assert!((bottom_x - (300.0 - popup_w * 0.5)).abs() < 0.01);
+    assert!((bottom_y - (680.0 - popup_h - WIDGET_POPOVER_GAP_BELOW_ITEM_PX)).abs() < 0.01);
 }
 
 #[cfg(target_os = "windows")]
@@ -1978,4 +2046,302 @@ fn coalesced_background_writer_coalesces_staged_snapshots_and_flushes_latest() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "final");
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn side_panel_resize_handle_renders_when_expanded_including_customize_mode() {
+    assert!(VetraWindow::should_render_side_panel_resize_handle(
+        true, false, false
+    ));
+    assert!(!VetraWindow::should_render_side_panel_resize_handle(
+        true, false, true
+    ));
+    assert!(!VetraWindow::should_render_side_panel_resize_handle(
+        true, true, false
+    ));
+    assert!(!VetraWindow::should_render_side_panel_resize_handle(
+        false, false, false
+    ));
+}
+
+#[test]
+fn panel_customize_outline_only_shows_for_empty_panels() {
+    use super::super::render_chrome::ChromePanelRenderCtx;
+
+    assert!(ChromePanelRenderCtx::should_render_panel_customize_outline(
+        true, true
+    ));
+    assert!(!ChromePanelRenderCtx::should_render_panel_customize_outline(true, false));
+    assert!(!ChromePanelRenderCtx::should_render_panel_customize_outline(false, true));
+}
+
+#[test]
+fn customize_snapshot_tracks_side_panel_width_changes() {
+    use super::super::drag::CustomizeToolbarSnapshot;
+
+    let mut settings = AppSettings::default();
+    settings.panels.push(vetra_core::ChromePanelConfig {
+        id: "side-left".to_string(),
+        edge: PanelEdge::Left,
+        auto_hide: false,
+        items: Vec::new(),
+        width_px: Some(240),
+        full_height: false,
+    });
+
+    let before = CustomizeToolbarSnapshot::from_settings(&settings);
+    settings
+        .panel_by_id_mut("side-left")
+        .unwrap()
+        .set_width_px(320);
+    let after = CustomizeToolbarSnapshot::from_settings(&settings);
+    assert_ne!(before, after);
+
+    assert!(before.apply_to(&mut settings));
+    assert_eq!(
+        settings
+            .panel_by_id("side-left")
+            .unwrap()
+            .1
+            .resolved_width_px(),
+        240
+    );
+}
+
+#[test]
+fn side_panel_auto_hide_toggle_updates_both_setting_and_panel_visibility() {
+    let mut settings = AppSettings::default();
+    settings.panels.push(vetra_core::ChromePanelConfig {
+        id: "side-left".to_string(),
+        edge: PanelEdge::Left,
+        auto_hide: false,
+        items: vec![ToolbarItem::TabStrip],
+        width_px: Some(240),
+        full_height: false,
+    });
+    let mut state = BrowserState::new(vetra_core::UnloadPolicy::default());
+    assert!(state.is_panel_visible("side-left"));
+
+    let toggled_on =
+        super::super::input::apply_side_panels_auto_hide_toggle(&mut settings, &mut state, None);
+    assert_eq!(toggled_on, Some(true));
+    assert!(settings.panel_by_id("side-left").unwrap().1.auto_hide);
+    assert!(
+        !state.is_panel_visible("side-left"),
+        "toggling side-panel auto_hide on must mark panel hidden so it actually collapses"
+    );
+
+    let toggled_off = super::super::input::apply_side_panels_auto_hide_toggle(
+        &mut settings,
+        &mut state,
+        Some(PanelEdge::Left),
+    );
+    assert_eq!(toggled_off, Some(false));
+    assert!(!settings.panel_by_id("side-left").unwrap().1.auto_hide);
+    assert!(
+        state.is_panel_visible("side-left"),
+        "toggling side-panel auto_hide off must restore panel visibility"
+    );
+}
+
+#[test]
+fn side_and_bottom_edge_hover_respects_vertical_band_and_leave_poll() {
+    let geometry = SideAndBottomEdgeGeometry {
+        viewport_width: 1200.0,
+        viewport_height: 800.0,
+        top_chrome_bottom_y: 42.0,
+        bottom_chrome_top_y: None,
+        real_bottom_chrome_top_y: None,
+        left_chrome_right_x: Some(50.0),
+        right_chrome_left_x: Some(1150.0),
+        left_full_height: false,
+        right_full_height: false,
+    };
+
+    // Hovering top-left toolbar button (y < top_chrome_bottom_y) must NOT trigger left panel
+    // when the left panel sits between top and bottom chrome.
+    let over_top_bar = compute_side_and_bottom_edge_hover(
+        EdgeHoverState::default(),
+        Some((20.0, 20.0)),
+        geometry,
+        false,
+    );
+    assert!(!over_top_bar.near_left);
+    assert!(!over_top_bar.near_right);
+
+    // When the left panel is full window height, hovering the top-left corner DOES trigger it.
+    let full_height_left_geom = SideAndBottomEdgeGeometry {
+        left_full_height: true,
+        ..geometry
+    };
+    let over_top_left_full = compute_side_and_bottom_edge_hover(
+        EdgeHoverState::default(),
+        Some((20.0, 20.0)),
+        full_height_left_geom,
+        false,
+    );
+    assert!(over_top_left_full.near_left);
+    assert!(!over_top_left_full.near_right);
+
+    // Hovering the collapsed left rail inside the side vertical band triggers near_left.
+    let over_left_rail = compute_side_and_bottom_edge_hover(
+        EdgeHoverState::default(),
+        Some((24.0, 200.0)),
+        geometry,
+        false,
+    );
+    assert!(over_left_rail.near_left);
+    assert!(!over_left_rail.near_right);
+
+    // Once expanded (left_chrome_right_x = 240), moving onto the CEF web page (x = 300)
+    // must clear near_left so the side panel collapses back.
+    let expanded_geom = SideAndBottomEdgeGeometry {
+        left_chrome_right_x: Some(240.0),
+        ..geometry
+    };
+    let moved_to_page = compute_side_and_bottom_edge_hover(
+        over_left_rail,
+        Some((300.0, 200.0)),
+        expanded_geom,
+        false,
+    );
+    assert!(!moved_to_page.near_left);
+
+    // Leaving the window completely (sample = None) clears near_left unless a popup menu is open.
+    let left_window =
+        compute_side_and_bottom_edge_hover(over_left_rail, None, expanded_geom, false);
+    assert!(!left_window.near_left);
+
+    let left_window_with_menu =
+        compute_side_and_bottom_edge_hover(over_left_rail, None, expanded_geom, true);
+    assert!(left_window_with_menu.near_left);
+}
+
+#[cfg(target_os = "windows")]
+unsafe fn create_offscreen_test_popup(
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    visible: bool,
+) -> windows_sys::Win32::Foundation::HWND {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
+    };
+
+    let class_static: Vec<u16> = "STATIC\0".encode_utf16().collect();
+    let style = if visible {
+        WS_POPUP | WS_VISIBLE
+    } else {
+        WS_POPUP
+    };
+    unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            class_static.as_ptr(),
+            std::ptr::null(),
+            style,
+            x,
+            y,
+            w,
+            h,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        )
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn owned_floating_panel_for_background_window_does_not_raise_owner_above_foreground_window() {
+    use crate::platform::{
+        configure_owned_floating_panel_hwnd, configure_owned_floating_panel_hwnd_hidden,
+        show_noactivate_popup_hwnd,
+    };
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DestroyWindow, GW_HWNDNEXT, GetWindow, HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        SetWindowPos,
+    };
+
+    let is_above = |upper: HWND, lower: HWND| -> bool {
+        let mut cur = unsafe { GetWindow(upper, GW_HWNDNEXT) };
+        while !cur.is_null() {
+            if cur == lower {
+                return true;
+            }
+            cur = unsafe { GetWindow(cur, GW_HWNDNEXT) };
+        }
+        false
+    };
+
+    unsafe {
+        let bg_owner = create_offscreen_test_popup(-30_600, -30_600, 240, 200, true);
+        let fg_window = create_offscreen_test_popup(-30_550, -30_550, 240, 200, true);
+        let overlay = create_offscreen_test_popup(-30_600, -30_600, 120, 200, false);
+        assert!(!bg_owner.is_null() && !fg_window.is_null() && !overlay.is_null());
+
+        // Place fg_window above bg_owner.
+        let _ = SetWindowPos(
+            fg_window,
+            HWND_TOP,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+        );
+        assert!(
+            is_above(fg_window, bg_owner),
+            "precondition: fg_window must start above bg_owner"
+        );
+
+        let assert_order = |stage: &str| {
+            assert!(
+                is_above(fg_window, bg_owner),
+                "{stage}: must not raise bg_owner above fg_window"
+            );
+            assert!(
+                is_above(fg_window, overlay),
+                "{stage}: overlay for bg_owner must stay below fg_window"
+            );
+            assert!(
+                is_above(overlay, bg_owner),
+                "{stage}: overlay must sit above its own bg_owner"
+            );
+        };
+
+        // Configure hidden + show via show_noactivate_popup_hwnd (first open path).
+        configure_owned_floating_panel_hwnd_hidden(
+            overlay as usize,
+            bg_owner as usize,
+            -30_600,
+            -30_600,
+            120.0,
+            200.0,
+            1.0,
+            false,
+        );
+        show_noactivate_popup_hwnd(overlay as usize, false, false);
+        assert_order("first show");
+
+        // Re-show / reposition path via configure_owned_floating_panel_hwnd.
+        configure_owned_floating_panel_hwnd(
+            overlay as usize,
+            bg_owner as usize,
+            -30_600,
+            -30_590,
+            140.0,
+            200.0,
+            1.0,
+            false,
+        );
+        assert_order("reposition");
+
+        let _ = DestroyWindow(overlay);
+        let _ = DestroyWindow(fg_window);
+        let _ = DestroyWindow(bg_owner);
+    }
 }

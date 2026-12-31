@@ -243,6 +243,78 @@ fn tab_bar_slide_expands_cef_immediately_on_reveal_and_defers_cef_collapse_until
 }
 
 #[test]
+fn side_overlay_slide_uses_smooth_s_curve_without_initial_spike() {
+    let t0 = Instant::now();
+    let mut slide = TabBarSlideState::new_with_dynamics(false, PanelSlideDynamics::SideOverlay, t0);
+    slide.set_target(true, t0, false);
+
+    // Even if the first frame arrives after a 50ms stall (e.g. popup creation), first-frame dt
+    // capping + ramped lead target must prevent the panel from jumping out on frame 1.
+    let (p_first, settled_first) = slide.step(t0 + Duration::from_millis(50), false);
+    assert!(
+        p_first < 0.08 && !settled_first,
+        "expected gentle S-curve start on frame 1, got phase={p_first}"
+    );
+
+    // Step at 60fps for ~80ms: should be crisply mid-flight, not sluggish and not snapped to 1.0.
+    let mut t = t0 + Duration::from_millis(50);
+    let mut p_mid = p_first;
+    for _ in 0..5 {
+        t += Duration::from_millis(16);
+        let (p, _) = slide.step(t, false);
+        assert!(p >= p_mid - 1e-5, "open curve must be monotonic");
+        p_mid = p;
+    }
+    assert!(
+        p_mid > 0.35 && p_mid < 0.90,
+        "expected crisp mid-flight progress after ~80ms, got phase={p_mid}"
+    );
+
+    // Step through to settle (~180ms total): reaches 1.0 cleanly with no overshoot.
+    let mut settled = false;
+    let mut p_last = p_mid;
+    for _ in 0..16 {
+        t += Duration::from_millis(16);
+        let (p, s) = slide.step(t, false);
+        assert!(p <= 1.0 + 1e-5);
+        p_last = p;
+        settled = s;
+        if settled {
+            break;
+        }
+    }
+    assert!(
+        settled && (p_last - 1.0).abs() < 1e-3,
+        "expected settled open, got phase={p_last}, settled={settled}"
+    );
+
+    // Mid-flight close + reversal back to open must stay continuous and settle cleanly.
+    slide.set_target(false, t, false);
+    t += Duration::from_millis(16);
+    let (p_close_1, s_close_1) = slide.step(t, false);
+    assert!(p_close_1 > 0.85 && !s_close_1);
+    for _ in 0..3 {
+        t += Duration::from_millis(16);
+        slide.step(t, false);
+    }
+    let p_before_reverse = slide.phase();
+    assert!(p_before_reverse < 0.90 && p_before_reverse > 0.15);
+    slide.set_target(true, t, false);
+    for _ in 0..30 {
+        t += Duration::from_millis(16);
+        let (_, s) = slide.step(t, false);
+        if s {
+            break;
+        }
+    }
+    assert!(slide.is_settled() && (slide.phase() - 1.0).abs() < 1e-3);
+
+    // Reduced motion snaps immediately.
+    slide.set_target(false, t, true);
+    assert!(slide.is_settled() && slide.phase().abs() < 1e-5);
+}
+
+#[test]
 fn closing_tab_ghost_collapses_from_measured_width_and_prunes_when_finished() {
     let t0 = Instant::now();
     let ghost = ClosingTabGhost {

@@ -12,9 +12,9 @@ use vetra_core::{
 use vetra_engine::NavigationHistoryEntry;
 
 use crate::dialogs::{
-    CloseConfirmDialogView, CustomizeToolbarBarView, DownloadsPopupView, FullscreenToastView,
-    MenuPopupView, NavHistoryDirection, NavHistoryMenuView, SubmenuPopupView, TabContextMenuFlags,
-    TabContextMenuView, ToolbarContextMenuView, ToolbarDragGhostView,
+    CloseConfirmDialogView, CustomizeToolbarBarView, DownloadsPopupView, EmptyEdgeHintsOverlayView,
+    FullscreenToastView, MenuPopupView, NavHistoryDirection, NavHistoryMenuView, SubmenuPopupView,
+    TabContextMenuFlags, TabContextMenuView, ToolbarContextMenuView, ToolbarDragGhostView,
 };
 use crate::fullscreen_anim::DwmFullscreenAnimator;
 use crate::motion::{
@@ -198,6 +198,11 @@ pub(super) struct ToolbarCustomizeState {
     pub(super) drag_ghost_hwnd: usize,
     pub(super) drag_ghost_item: Option<ToolbarItem>,
     pub(super) drag_ghost_last_screen_pos: Option<(i32, i32, f32)>,
+    pub(super) edge_hints_opening: bool,
+    pub(super) edge_hints_window: Option<WindowHandle<EmptyEdgeHintsOverlayView>>,
+    pub(super) edge_hints_hwnd: usize,
+    pub(super) edge_hints_visible: bool,
+    pub(super) edge_hints_last_rect: Option<crate::fullscreen_anim::PhysicalRect>,
     pub(super) right_pressed_toolbar: bool,
 }
 
@@ -420,6 +425,8 @@ pub(super) fn compute_tab_strip_file_drop_target(
 pub(super) struct TabStripUiState {
     pub(super) scroll: ScrollHandle,
     pub(super) smooth_scroll: SmoothScrollHandle,
+    pub(super) vertical_scroll: ScrollHandle,
+    pub(super) vertical_smooth_scroll: SmoothScrollHandle,
     pub(super) scroll_buttons: RefCell<TabScrollButtonsState>,
     pub(super) pending_reveal_tab: Cell<Option<TabId>>,
     pub(super) scroll_hold_task: Rc<RefCell<Option<gpui::Task<()>>>>,
@@ -447,6 +454,8 @@ impl TabStripUiState {
         Self {
             scroll: ScrollHandle::new(),
             smooth_scroll: new_smooth_scroll_handle(),
+            vertical_scroll: ScrollHandle::new(),
+            vertical_smooth_scroll: new_smooth_scroll_handle(),
             scroll_buttons: RefCell::new(TabScrollButtonsState::new(now)),
             pending_reveal_tab: Cell::new(active_tab),
             scroll_hold_task: Rc::new(RefCell::new(None)),
@@ -471,12 +480,49 @@ impl TabStripUiState {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct SidePanelResizeState {
+    pub(super) panel_id: String,
+    pub(super) edge: PanelEdge,
+    pub(super) start_screen_x: i32,
+    pub(super) start_width_px: f32,
+    pub(super) pre_resize_snapshot: Option<super::drag::CustomizeToolbarSnapshot>,
+}
+
+#[derive(Default)]
+pub(super) struct SidePanelOverlaySlot {
+    pub(super) opening: bool,
+    pub(super) window: Option<WindowHandle<super::render_viewport::SidePanelOverlayView>>,
+    pub(super) hwnd: usize,
+    pub(super) visible: bool,
+    pub(super) last_rect: Option<crate::fullscreen_anim::PhysicalRect>,
+    pub(super) frame_clip: super::render_viewport::SidePanelOverlayFrameClip,
+}
+
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "tracks independent hover flags for all four window edges"
+)]
 pub(super) struct ChromeMetricsState {
     pub(super) pointer_near_top: bool,
     pub(super) pointer_near_bottom: bool,
+    pub(super) pointer_near_left: bool,
+    pub(super) pointer_near_right: bool,
+    pub(super) left_hover_entered_at: Option<Instant>,
+    pub(super) right_hover_entered_at: Option<Instant>,
     pub(super) expanded_chrome_bottom_y: Rc<RefCell<f32>>,
     pub(super) bottom_chrome_top_y: Rc<RefCell<Option<f32>>>,
     pub(super) real_bottom_chrome_top_y: Rc<RefCell<Option<f32>>>,
+    pub(super) left_chrome_right_x: Rc<RefCell<Option<f32>>>,
+    pub(super) real_left_chrome_right_x: Rc<RefCell<Option<f32>>>,
+    pub(super) left_chrome_y_bounds: Rc<RefCell<Option<(f32, f32)>>>,
+    pub(super) right_chrome_left_x: Rc<RefCell<Option<f32>>>,
+    pub(super) real_right_chrome_left_x: Rc<RefCell<Option<f32>>>,
+    pub(super) right_chrome_y_bounds: Rc<RefCell<Option<(f32, f32)>>>,
+    pub(super) side_panel_resize: Option<SidePanelResizeState>,
+    pub(super) side_panel_resize_generation: u64,
+    pub(super) left_overlay: SidePanelOverlaySlot,
+    pub(super) right_overlay: SidePanelOverlaySlot,
     pub(super) panel_slides: HashMap<String, TabBarSlideState>,
     pub(super) panel_slides_initialized: bool,
     pub(super) prev_panel_layout: Vec<(String, PanelEdge, usize)>,
@@ -497,9 +543,23 @@ impl Default for ChromeMetricsState {
         Self {
             pointer_near_top: false,
             pointer_near_bottom: false,
+            pointer_near_left: false,
+            pointer_near_right: false,
+            left_hover_entered_at: None,
+            right_hover_entered_at: None,
             expanded_chrome_bottom_y: Rc::new(RefCell::new(DEFAULT_EXPANDED_CHROME_BOTTOM_Y)),
             bottom_chrome_top_y: Rc::new(RefCell::new(None)),
             real_bottom_chrome_top_y: Rc::new(RefCell::new(None)),
+            left_chrome_right_x: Rc::new(RefCell::new(None)),
+            real_left_chrome_right_x: Rc::new(RefCell::new(None)),
+            left_chrome_y_bounds: Rc::new(RefCell::new(None)),
+            right_chrome_left_x: Rc::new(RefCell::new(None)),
+            real_right_chrome_left_x: Rc::new(RefCell::new(None)),
+            right_chrome_y_bounds: Rc::new(RefCell::new(None)),
+            side_panel_resize: None,
+            side_panel_resize_generation: 0,
+            left_overlay: SidePanelOverlaySlot::default(),
+            right_overlay: SidePanelOverlaySlot::default(),
             panel_slides: HashMap::new(),
             panel_slides_initialized: false,
             prev_panel_layout: Vec::new(),

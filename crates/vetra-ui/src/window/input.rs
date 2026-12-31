@@ -570,6 +570,15 @@ impl VetraWindow {
                     let _ = self.engine.exit_fullscreen(tab_id, will_resize);
                 }
             }
+            ShortcutAction::ToggleSidePanels => {
+                self.toggle_side_panels_auto_hide(None, cx);
+            }
+            ShortcutAction::ToggleLeftSidePanel => {
+                self.toggle_side_panels_auto_hide(Some(PanelEdge::Left), cx);
+            }
+            ShortcutAction::ToggleRightSidePanel => {
+                self.toggle_side_panels_auto_hide(Some(PanelEdge::Right), cx);
+            }
             ShortcutAction::OpenFile => self.prompt_and_open_files(cx),
             ShortcutAction::OpenHistory => self.open_internal_tab(InternalPage::History, cx),
             ShortcutAction::OpenDownloads => self.open_internal_tab(InternalPage::Downloads, cx),
@@ -581,6 +590,30 @@ impl VetraWindow {
             ShortcutAction::ExitApp => self.exit_app(window, cx),
             _ => {}
         }
+    }
+
+    fn toggle_side_panels_auto_hide(
+        &mut self,
+        edge_filter: Option<PanelEdge>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target_auto_hide) =
+            apply_side_panels_auto_hide_toggle(&mut self.settings, &mut self.state, edge_filter)
+        else {
+            return;
+        };
+        if target_auto_hide {
+            match edge_filter {
+                Some(PanelEdge::Left) => self.chrome_metrics.pointer_near_left = false,
+                Some(PanelEdge::Right) => self.chrome_metrics.pointer_near_right = false,
+                _ => {
+                    self.chrome_metrics.pointer_near_left = false;
+                    self.chrome_metrics.pointer_near_right = false;
+                }
+            }
+        }
+        self.persist_and_sync_settings(cx);
+        cx.notify();
     }
 
     fn execute_tab_shortcut_action(
@@ -1439,28 +1472,72 @@ impl VetraWindow {
         }
 
         let vp_size = window.viewport_size();
+        let px_x = f32::from(event.position.x);
         let py = f32::from(event.position.y);
+        let vp_w = f32::from(vp_size.width);
         let vp_h = f32::from(vp_size.height);
+        let menu_open = self.is_any_popup_menu_open(cx);
         let near_top = next_top_edge_state(
             self.chrome_metrics.pointer_near_top,
             TopEdgePointerSample::WindowMove {
-                x: f32::from(event.position.x),
+                x: px_x,
                 y: py,
-                client_width: f32::from(vp_size.width),
+                client_width: vp_w,
             },
             *self.chrome_metrics.expanded_chrome_bottom_y.borrow(),
-            self.is_any_popup_menu_open(cx),
+            menu_open,
         );
-        let bottom_threshold = self
-            .chrome_metrics
-            .bottom_chrome_top_y
-            .borrow()
-            .map_or((vp_h - 10.0).max(0.0), |top| (top - 4.0).max(0.0));
-        let near_bottom = py >= bottom_threshold && py <= vp_h + 2.0;
-        let bottom_changed = self.chrome_metrics.pointer_near_bottom != near_bottom;
-        self.chrome_metrics.pointer_near_bottom = near_bottom;
-        if self.update_pointer_near_top(near_top) || bottom_changed {
+        let next_edges = compute_side_and_bottom_edge_hover(
+            EdgeHoverState {
+                near_left: self.chrome_metrics.pointer_near_left,
+                near_right: self.chrome_metrics.pointer_near_right,
+                near_bottom: self.chrome_metrics.pointer_near_bottom,
+            },
+            Some((px_x, py)),
+            self.build_side_and_bottom_edge_geometry(vp_w, vp_h),
+            menu_open,
+        );
+        let bottom_changed = self.chrome_metrics.pointer_near_bottom != next_edges.near_bottom;
+        self.chrome_metrics.pointer_near_bottom = next_edges.near_bottom;
+        let left_changed = self.chrome_metrics.pointer_near_left != next_edges.near_left;
+        self.chrome_metrics.pointer_near_left = next_edges.near_left;
+        let right_changed = self.chrome_metrics.pointer_near_right != next_edges.near_right;
+        self.chrome_metrics.pointer_near_right = next_edges.near_right;
+
+        if self.update_pointer_near_top(near_top) || bottom_changed || left_changed || right_changed
+        {
             cx.notify();
         }
     }
+}
+
+pub(in crate::window) fn apply_side_panels_auto_hide_toggle(
+    settings: &mut AppSettings,
+    state: &mut BrowserState,
+    edge_filter: Option<PanelEdge>,
+) -> Option<bool> {
+    let matching_indices: Vec<usize> = settings
+        .panels
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, p)| {
+            let matches_edge = match edge_filter {
+                Some(edge) => p.edge == edge,
+                None => p.edge.is_vertical(),
+            };
+            matches_edge.then_some(idx)
+        })
+        .collect();
+    if matching_indices.is_empty() {
+        return None;
+    }
+    let target_auto_hide = matching_indices
+        .iter()
+        .any(|&idx| !settings.panels[idx].auto_hide);
+    for idx in matching_indices {
+        settings.panels[idx].auto_hide = target_auto_hide;
+        let panel_id = settings.panels[idx].id.clone();
+        state.set_panel_visible(&panel_id, !target_auto_hide);
+    }
+    Some(target_auto_hide)
 }

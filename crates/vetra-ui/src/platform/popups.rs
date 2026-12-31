@@ -252,15 +252,19 @@ unsafe fn position_popup_hwnd(
                     SWP_NOACTIVATE | SWP_FRAMECHANGED | show_flag,
                 );
             }
-            PopupHwndKind::OwnedFloatingPanel { .. } => {
+            PopupHwndKind::OwnedFloatingPanel { owner_hwnd_raw } => {
+                use windows_sys::Win32::Foundation::HWND;
+                use windows_sys::Win32::UI::WindowsAndMessaging::SWP_NOOWNERZORDER;
+
+                let insert_after = resolve_insert_after_above_owner(hwnd, owner_hwnd_raw as HWND);
                 let _ = SetWindowPos(
                     hwnd,
-                    HWND_TOP,
+                    insert_after,
                     placement.target_x_px,
                     placement.target_y_px,
                     placement.w_px,
                     placement.h_px,
-                    SWP_NOACTIVATE | SWP_FRAMECHANGED | show_flag,
+                    SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_FRAMECHANGED | show_flag,
                 );
             }
             PopupHwndKind::OwnedModalDialog { .. } => {
@@ -390,7 +394,6 @@ pub(crate) fn configure_frameless_popup_menu_hwnd_hidden(
 /// Configures a frameless `WS_POPUP` floating tool window owned by `owner_hwnd_raw`
 /// so it stays above the browser window and its CEF child `HWND`s without using
 /// `HWND_TOPMOST` (so switching to another application cleanly covers it).
-#[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
     reason = "Win32 popup positioning takes explicit anchor, cursor, size, and monitor bounds"
@@ -472,6 +475,28 @@ pub(crate) fn configure_owned_floating_panel_hwnd_hidden(
     );
 }
 
+#[cfg(target_os = "windows")]
+unsafe fn resolve_insert_after_above_owner(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    owner: windows_sys::Win32::Foundation::HWND,
+) -> windows_sys::Win32::Foundation::HWND {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GW_HWNDPREV, GW_OWNER, GetWindow, HWND_TOP, IsWindow,
+    };
+
+    if owner.is_null() || unsafe { IsWindow(owner) } == 0 {
+        return HWND_TOP;
+    }
+    let mut cur = unsafe { GetWindow(owner, GW_HWNDPREV) };
+    while !cur.is_null() {
+        if cur != hwnd && unsafe { GetWindow(cur, GW_OWNER) } != owner {
+            return cur;
+        }
+        cur = unsafe { GetWindow(cur, GW_HWNDPREV) };
+    }
+    HWND_TOP
+}
+
 /// Reveals an already-configured `NOACTIVATE` popup menu or owned floating panel in place and
 /// flushes Frame 0 via `UpdateWindow` without stealing focus or triggering another resize.
 pub(crate) fn show_noactivate_popup_hwnd(hwnd_raw: usize, topmost: bool, background_test: bool) {
@@ -480,14 +505,26 @@ pub(crate) fn show_noactivate_popup_hwnd(hwnd_raw: usize, topmost: bool, backgro
         use windows_sys::Win32::Foundation::HWND;
         use windows_sys::Win32::Graphics::Gdi::UpdateWindow;
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            HWND_TOP, HWND_TOPMOST, IsWindow, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-            SWP_SHOWWINDOW, SetWindowPos,
+            GW_OWNER, GetWindow, HWND_TOP, HWND_TOPMOST, IsWindow, SWP_NOACTIVATE, SWP_NOMOVE,
+            SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowPos,
         };
 
         let hwnd = hwnd_raw as HWND;
         unsafe {
             if IsWindow(hwnd) != 0 && !is_hwnd_quiesced_for_removal(hwnd) {
-                let z_order = if topmost { HWND_TOPMOST } else { HWND_TOP };
+                let (z_order, extra_flags) = if topmost {
+                    (HWND_TOPMOST, 0)
+                } else {
+                    let owner = GetWindow(hwnd, GW_OWNER);
+                    if owner.is_null() {
+                        (HWND_TOP, 0)
+                    } else {
+                        (
+                            resolve_insert_after_above_owner(hwnd, owner),
+                            SWP_NOOWNERZORDER,
+                        )
+                    }
+                };
                 let _ = SetWindowPos(
                     hwnd,
                     z_order,
@@ -495,7 +532,7 @@ pub(crate) fn show_noactivate_popup_hwnd(hwnd_raw: usize, topmost: bool, backgro
                     0,
                     0,
                     0,
-                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | extra_flags,
                 );
                 let _ = UpdateWindow(hwnd);
             }
@@ -723,6 +760,119 @@ pub(crate) fn hide_drag_ghost_hwnd(hwnd_raw: usize) {
     }
     #[cfg(not(target_os = "windows"))]
     let _ = hwnd_raw;
+}
+
+/// Configures a click-through `WS_POPUP` empty-edge drag-hints overlay covering `rect` (in
+/// physical screen pixels), owned by `owner_hwnd_raw` and inserted strictly beneath
+/// `below_hwnd_raw` (e.g. `CustomizeToolbarBarView`) so it sits above CEF and the dimming scrim
+/// while staying below the central palette and drag ghost.
+pub(crate) fn configure_edge_hints_overlay_hwnd(
+    hwnd_raw: usize,
+    owner_hwnd_raw: usize,
+    below_hwnd_raw: usize,
+    rect: crate::fullscreen_anim::PhysicalRect,
+    background_test: bool,
+) {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::Graphics::Dwm::{
+            DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_NCRENDERING_POLICY,
+            DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmSetWindowAttribute,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GWL_EXSTYLE, GWL_STYLE, GWLP_HWNDPARENT, GetWindowLongPtrW, HWND_TOP, IsWindow,
+            SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPos,
+            WS_BORDER, WS_CAPTION, WS_DLGFRAME, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+        };
+
+        if hwnd_raw == 0 {
+            return;
+        }
+        let hwnd = hwnd_raw as HWND;
+        unsafe {
+            if IsWindow(hwnd) == 0 || is_hwnd_quiesced_for_removal(hwnd) {
+                return;
+            }
+            let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+            let strip = vetra_core::num::u32_to_isize(
+                WS_CAPTION
+                    | WS_THICKFRAME
+                    | WS_MINIMIZEBOX
+                    | WS_MAXIMIZEBOX
+                    | WS_SYSMENU
+                    | WS_BORDER
+                    | WS_DLGFRAME,
+            );
+            let new_style = (style & !strip) | vetra_core::num::u32_to_isize(WS_POPUP);
+            if new_style != style {
+                SetWindowLongPtrW(hwnd, GWL_STYLE, new_style);
+            }
+            let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let new_ex = (ex_style & !vetra_core::num::u32_to_isize(WS_EX_APPWINDOW))
+                | vetra_core::num::u32_to_isize(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE);
+            if new_ex != ex_style {
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex);
+            }
+            if owner_hwnd_raw != 0 && IsWindow(owner_hwnd_raw as HWND) != 0 {
+                let _ = SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, owner_hwnd_raw.cast_signed());
+            }
+            let corner_pref = DWMWCP_DONOTROUND as u32;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+                (&raw const corner_pref).cast(),
+                vetra_core::num::usize_to_u32(std::mem::size_of::<u32>()),
+            );
+            let nc_policy = DWMNCRP_DISABLED as u32;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_NCRENDERING_POLICY as u32,
+                (&raw const nc_policy).cast(),
+                vetra_core::num::usize_to_u32(std::mem::size_of::<u32>()),
+            );
+            let border_none = DWMWA_COLOR_NONE;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR as u32,
+                (&raw const border_none).cast(),
+                vetra_core::num::usize_to_u32(std::mem::size_of::<u32>()),
+            );
+            ensure_clickthrough_popup_hwnd(hwnd);
+
+            let (x, y, w, h) = if background_test {
+                (-30_500, -30_500, 1, 1)
+            } else {
+                (rect.left, rect.top, rect.width.max(1), rect.height.max(1))
+            };
+            let insert_after = if below_hwnd_raw != 0
+                && below_hwnd_raw != hwnd_raw
+                && IsWindow(below_hwnd_raw as HWND) != 0
+            {
+                below_hwnd_raw as HWND
+            } else {
+                HWND_TOP
+            };
+            let _ = SetWindowPos(
+                hwnd,
+                insert_after,
+                x,
+                y,
+                w,
+                h,
+                SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+            );
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = (
+        hwnd_raw,
+        owner_hwnd_raw,
+        below_hwnd_raw,
+        rect,
+        background_test,
+    );
 }
 
 pub(crate) fn resize_popup_hwnd(

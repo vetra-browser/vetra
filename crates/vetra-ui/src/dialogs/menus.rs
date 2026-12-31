@@ -197,18 +197,27 @@ pub fn measure_main_menu_width(
     base_w.max(zoom_row_w)
 }
 
-pub fn toolbar_context_menu_height(
-    has_reload_ignore_cache: bool,
-    has_panel_actions: bool,
-    has_move_to_other_edge: bool,
-) -> f32 {
-    if has_panel_actions {
-        let rows = if has_move_to_other_edge { 5 } else { 4 };
-        menu_popup_height(rows, 2)
-    } else if has_reload_ignore_cache {
-        menu_popup_height(2, 1)
-    } else {
-        menu_popup_height(1, 0)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolbarContextMenuKind {
+    Default,
+    ReloadIgnoreCache,
+    Panel {
+        has_move_to_other_edge: bool,
+        is_vertical: bool,
+    },
+}
+
+pub fn toolbar_context_menu_height(kind: ToolbarContextMenuKind) -> f32 {
+    match kind {
+        ToolbarContextMenuKind::Panel {
+            has_move_to_other_edge,
+            is_vertical,
+        } => {
+            let rows = 4 + usize::from(has_move_to_other_edge) + usize::from(is_vertical);
+            menu_popup_height(rows, 2)
+        }
+        ToolbarContextMenuKind::ReloadIgnoreCache => menu_popup_height(2, 1),
+        ToolbarContextMenuKind::Default => menu_popup_height(1, 0),
     }
 }
 
@@ -227,9 +236,10 @@ pub fn measure_toolbar_context_menu_width(
     } else {
         strings.menu_customize_toolbar
     };
-    let mut rows = Vec::with_capacity(6);
+    let mut rows = Vec::with_capacity(7);
     if has_panel_actions {
         rows.push((strings.toolbar_panel_auto_hide, None));
+        rows.push((strings.toolbar_panel_full_height, None));
         rows.push((strings.toolbar_panel_move_up, None));
         rows.push((strings.toolbar_panel_move_down, None));
         if let Some(edge_label) = panel_other_edge_label {
@@ -296,9 +306,20 @@ pub fn measure_tab_context_menu_width(
             strings.tab_menu_unload_others,
             hints.unload_others.as_deref(),
         ),
-        (strings.tab_menu_new_tab_left, hints.new_tab_left.as_deref()),
         (
-            strings.tab_menu_new_tab_right,
+            if flags.is_vertical_tabs {
+                strings.tab_menu_new_tab_above
+            } else {
+                strings.tab_menu_new_tab_left
+            },
+            hints.new_tab_left.as_deref(),
+        ),
+        (
+            if flags.is_vertical_tabs {
+                strings.tab_menu_new_tab_below
+            } else {
+                strings.tab_menu_new_tab_right
+            },
             hints.new_tab_right.as_deref(),
         ),
         (strings.menu_new_window, hints.new_window.as_deref()),
@@ -308,7 +329,14 @@ pub fn measure_tab_context_menu_width(
         ),
         (strings.tab_menu_close, hints.close_tab.as_deref()),
         (strings.tab_menu_close_others, hints.close_others.as_deref()),
-        (strings.tab_menu_close_right, hints.close_right.as_deref()),
+        (
+            if flags.is_vertical_tabs {
+                strings.tab_menu_close_below
+            } else {
+                strings.tab_menu_close_right
+            },
+            hints.close_right.as_deref(),
+        ),
         (
             strings.tab_menu_reopen_closed,
             hints.reopen_closed.as_deref(),
@@ -1141,6 +1169,7 @@ pub struct TabContextMenuFlags {
     pub can_close_others: bool,
     pub can_close_right: bool,
     pub can_reopen_closed: bool,
+    pub is_vertical_tabs: bool,
 }
 
 impl TabContextMenuFlags {
@@ -1174,6 +1203,7 @@ pub fn resolve_tab_context_menu_flags(
         can_close_others: state.tabs.len() > 1,
         can_close_right: idx + 1 < state.tabs.len(),
         can_reopen_closed: state.can_reopen_closed_tab(),
+        is_vertical_tabs: false,
     })
 }
 
@@ -1547,7 +1577,11 @@ impl TabContextMenuView {
             .divider()
             .item(self.build_context_item(
                 "tab-ctx-new-left",
-                strings.tab_menu_new_tab_left,
+                if flags.is_vertical_tabs {
+                    strings.tab_menu_new_tab_above
+                } else {
+                    strings.tab_menu_new_tab_left
+                },
                 hints.new_tab_left.clone(),
                 true,
                 TabContextAction::NewTabLeft,
@@ -1555,7 +1589,11 @@ impl TabContextMenuView {
             ))
             .item(self.build_context_item(
                 "tab-ctx-new-right",
-                strings.tab_menu_new_tab_right,
+                if flags.is_vertical_tabs {
+                    strings.tab_menu_new_tab_below
+                } else {
+                    strings.tab_menu_new_tab_right
+                },
                 hints.new_tab_right.clone(),
                 true,
                 TabContextAction::NewTabRight,
@@ -1596,7 +1634,11 @@ impl TabContextMenuView {
             ))
             .item(self.build_context_item(
                 "tab-ctx-close-right",
-                strings.tab_menu_close_right,
+                if flags.is_vertical_tabs {
+                    strings.tab_menu_close_below
+                } else {
+                    strings.tab_menu_close_right
+                },
                 hints.close_right.clone(),
                 flags.can_close_right,
                 TabContextAction::CloseTabsToRight,
@@ -1848,13 +1890,20 @@ pub struct ToolbarReloadActionSpec {
     pub on_trigger: AppCallback,
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "captures independent panel orientation, auto-hide, and reorder capability flags"
+)]
 #[derive(Clone)]
 pub struct ToolbarPanelMenuSpec {
+    pub is_vertical: bool,
     pub auto_hide: bool,
+    pub full_height: bool,
     pub can_move_up: bool,
     pub can_move_down: bool,
     pub move_to_other_edge_label: Option<&'static str>,
     pub on_toggle_auto_hide: AppCallback,
+    pub on_toggle_full_height: AppCallback,
     pub on_move_up: AppCallback,
     pub on_move_down: AppCallback,
     pub on_move_to_other_edge: AppCallback,
@@ -1955,6 +2004,88 @@ impl ToolbarContextMenuView {
     }
 }
 
+impl ToolbarContextMenuView {
+    fn append_panel_actions_section(
+        &self,
+        mut shell: PopupShell,
+        spec: ToolbarPanelMenuSpec,
+        cx: &mut Context<Self>,
+    ) -> PopupShell {
+        let p = self.palette;
+        let strings = self.language.strings();
+        let on_auto_hide = spec.on_toggle_auto_hide;
+        let on_full_height = spec.on_toggle_full_height;
+        let on_up = spec.on_move_up;
+        let on_down = spec.on_move_down;
+        let on_edge = spec.on_move_to_other_edge;
+        let (move_prev_label, move_next_label) = if spec.is_vertical {
+            (
+                strings.toolbar_panel_move_left,
+                strings.toolbar_panel_move_right,
+            )
+        } else {
+            (
+                strings.toolbar_panel_move_up,
+                strings.toolbar_panel_move_down,
+            )
+        };
+        shell = shell.item(
+            MenuItem::new("toolbar-panel-auto-hide", strings.toolbar_panel_auto_hide)
+                .palette(p)
+                .checked(spec.auto_hide)
+                .on_click(cx.listener(move |this, _, _window, cx| {
+                    let cb = on_auto_hide.clone();
+                    this.motion.dispatch_terminal(move |cx| cb(cx), cx);
+                })),
+        );
+        if spec.is_vertical {
+            shell = shell.item(
+                MenuItem::new(
+                    "toolbar-panel-full-height",
+                    strings.toolbar_panel_full_height,
+                )
+                .palette(p)
+                .checked(spec.full_height)
+                .on_click(cx.listener(move |this, _, _window, cx| {
+                    let cb = on_full_height.clone();
+                    this.motion.dispatch_terminal(move |cx| cb(cx), cx);
+                })),
+            );
+        }
+        shell = shell
+            .divider()
+            .item(
+                MenuItem::new("toolbar-panel-move-up", move_prev_label)
+                    .palette(p)
+                    .disabled(!spec.can_move_up)
+                    .on_click(cx.listener(move |this, _, _window, cx| {
+                        let cb = on_up.clone();
+                        this.motion.dispatch_terminal(move |cx| cb(cx), cx);
+                    })),
+            )
+            .item(
+                MenuItem::new("toolbar-panel-move-down", move_next_label)
+                    .palette(p)
+                    .disabled(!spec.can_move_down)
+                    .on_click(cx.listener(move |this, _, _window, cx| {
+                        let cb = on_down.clone();
+                        this.motion.dispatch_terminal(move |cx| cb(cx), cx);
+                    })),
+            );
+        if let Some(edge_label) = spec.move_to_other_edge_label {
+            shell = shell.item(
+                MenuItem::new("toolbar-panel-move-edge", edge_label)
+                    .palette(p)
+                    .on_click(cx.listener(move |this, _, _window, cx| {
+                        let cb = on_edge.clone();
+                        this.motion.dispatch_terminal(move |cx| cb(cx), cx);
+                    })),
+            );
+        }
+        shell.divider()
+    }
+}
+
 impl Render for ToolbarContextMenuView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         sync_window_hover_state(window, cx);
@@ -1984,50 +2115,7 @@ impl Render for ToolbarContextMenuView {
         if self.customizing_toolbar
             && let Some(spec) = self.panel_actions.clone()
         {
-            let on_auto_hide = spec.on_toggle_auto_hide;
-            let on_up = spec.on_move_up;
-            let on_down = spec.on_move_down;
-            let on_edge = spec.on_move_to_other_edge;
-            shell = shell
-                .item(
-                    MenuItem::new("toolbar-panel-auto-hide", strings.toolbar_panel_auto_hide)
-                        .palette(p)
-                        .checked(spec.auto_hide)
-                        .on_click(cx.listener(move |this, _, _window, cx| {
-                            let cb = on_auto_hide.clone();
-                            this.motion.dispatch_terminal(move |cx| cb(cx), cx);
-                        })),
-                )
-                .divider()
-                .item(
-                    MenuItem::new("toolbar-panel-move-up", strings.toolbar_panel_move_up)
-                        .palette(p)
-                        .disabled(!spec.can_move_up)
-                        .on_click(cx.listener(move |this, _, _window, cx| {
-                            let cb = on_up.clone();
-                            this.motion.dispatch_terminal(move |cx| cb(cx), cx);
-                        })),
-                )
-                .item(
-                    MenuItem::new("toolbar-panel-move-down", strings.toolbar_panel_move_down)
-                        .palette(p)
-                        .disabled(!spec.can_move_down)
-                        .on_click(cx.listener(move |this, _, _window, cx| {
-                            let cb = on_down.clone();
-                            this.motion.dispatch_terminal(move |cx| cb(cx), cx);
-                        })),
-                );
-            if let Some(edge_label) = spec.move_to_other_edge_label {
-                shell = shell.item(
-                    MenuItem::new("toolbar-panel-move-edge", edge_label)
-                        .palette(p)
-                        .on_click(cx.listener(move |this, _, _window, cx| {
-                            let cb = on_edge.clone();
-                            this.motion.dispatch_terminal(move |cx| cb(cx), cx);
-                        })),
-                );
-            }
-            shell = shell.divider();
+            shell = self.append_panel_actions_section(shell, spec, cx);
         } else if !self.customizing_toolbar
             && let Some(spec) = self.reload_ignore_cache.clone()
         {

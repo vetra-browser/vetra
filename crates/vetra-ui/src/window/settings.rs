@@ -955,6 +955,7 @@ impl VetraWindow {
             self.cancel_customize_toolbar(cx);
         }
         self.close_customize_toolbar_bar(cx);
+        self.close_side_panel_overlays(cx);
         let close_now = Instant::now();
         let mine = self.current_window_session();
         let defer_favicon_disk_flush = {
@@ -1348,6 +1349,14 @@ impl VetraWindow {
             return;
         }
         self.settings.tab_audio_icon_position = position;
+        self.persist_and_sync_settings(cx);
+        self.sync_widget_popover_settings(cx);
+        cx.notify();
+    }
+
+    pub(super) fn toggle_vertical_new_tab_show_label(&mut self, cx: &mut Context<Self>) {
+        self.push_customize_undo();
+        self.settings.vertical_new_tab_show_label = !self.settings.vertical_new_tab_show_label;
         self.persist_and_sync_settings(cx);
         self.sync_widget_popover_settings(cx);
         cx.notify();

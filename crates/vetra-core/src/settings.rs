@@ -45,6 +45,9 @@ impl TabMinWidth {
 }
 
 pub const MAX_PANELS_PER_EDGE: usize = 4;
+pub const SIDE_PANEL_DEFAULT_WIDTH_PX: u16 = 240;
+pub const SIDE_PANEL_MIN_WIDTH_PX: u16 = 180;
+pub const SIDE_PANEL_MAX_WIDTH_PX: u16 = 420;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum PanelEdge {
@@ -56,6 +59,8 @@ pub enum PanelEdge {
 }
 
 impl PanelEdge {
+    pub const ALL: [Self; 4] = [Self::Top, Self::Bottom, Self::Left, Self::Right];
+
     #[must_use]
     pub const fn config_key(self) -> &'static str {
         match self {
@@ -80,6 +85,11 @@ impl PanelEdge {
     #[must_use]
     pub const fn is_horizontal(self) -> bool {
         matches!(self, Self::Top | Self::Bottom)
+    }
+
+    #[must_use]
+    pub const fn is_vertical(self) -> bool {
+        !self.is_horizontal()
     }
 }
 
@@ -219,9 +229,24 @@ pub struct ChromePanelConfig {
     pub edge: PanelEdge,
     pub auto_hide: bool,
     pub items: Vec<ToolbarItem>,
+    #[serde(default)]
+    pub width_px: Option<u16>,
+    #[serde(default)]
+    pub full_height: bool,
 }
 
 impl ChromePanelConfig {
+    #[must_use]
+    pub fn resolved_width_px(&self) -> u16 {
+        self.width_px
+            .unwrap_or(SIDE_PANEL_DEFAULT_WIDTH_PX)
+            .clamp(SIDE_PANEL_MIN_WIDTH_PX, SIDE_PANEL_MAX_WIDTH_PX)
+    }
+
+    pub fn set_width_px(&mut self, width: u16) {
+        self.width_px = Some(width.clamp(SIDE_PANEL_MIN_WIDTH_PX, SIDE_PANEL_MAX_WIDTH_PX));
+    }
+
     #[must_use]
     pub fn default_panels() -> Vec<Self> {
         vec![
@@ -230,12 +255,16 @@ impl ChromePanelConfig {
                 edge: PanelEdge::Top,
                 auto_hide: false,
                 items: ToolbarItem::default_tab_bar_order(),
+                width_px: None,
+                full_height: false,
             },
             Self {
                 id: "url-bar".to_string(),
                 edge: PanelEdge::Top,
                 auto_hide: false,
                 items: ToolbarItem::default_order(),
+                width_px: None,
+                full_height: false,
             },
         ]
     }
@@ -252,32 +281,72 @@ impl ChromePanelConfig {
     #[must_use]
     pub fn serialize_line(&self) -> String {
         let mode = if self.auto_hide { "auto_hide" } else { "fixed" };
-        format!(
+        let base = format!(
             "{} | {} | {} | {}",
             self.edge.config_key(),
             self.id,
             mode,
             ToolbarItem::format_order(&self.items)
-        )
+        );
+        if self.edge.is_vertical() {
+            let mut extras: Vec<String> = Vec::new();
+            if let Some(w) = self.width_px {
+                let clamped = w.clamp(SIDE_PANEL_MIN_WIDTH_PX, SIDE_PANEL_MAX_WIDTH_PX);
+                extras.push(format!("width={clamped}"));
+            }
+            if self.full_height {
+                extras.push("full_height".to_string());
+            }
+            if !extras.is_empty() {
+                return format!("{base} | {}", extras.join(", "));
+            }
+        }
+        base
     }
 
     #[must_use]
     pub fn parse_line(raw: &str) -> Option<Self> {
-        let mut parts = raw.splitn(4, '|').map(str::trim);
+        let mut parts = raw.splitn(5, '|').map(str::trim);
         let edge = PanelEdge::parse_config_key(parts.next()?)?;
         let id = Self::sanitize_id(parts.next()?);
         let mode_raw = parts.next()?;
         let items_raw = parts.next().unwrap_or("");
+        let extra_raw = parts.next().unwrap_or("");
         let auto_hide = matches!(
             mode_raw.to_ascii_lowercase().as_str(),
             "auto_hide" | "auto-hide" | "true" | "1"
         );
         let items = ToolbarItem::parse_raw_list(items_raw);
+        let mut width_px = None;
+        let mut full_height = false;
+        if edge.is_vertical() {
+            for token in extra_raw
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if let Some(w_raw) = token
+                    .strip_prefix("width=")
+                    .or_else(|| token.strip_prefix("width:"))
+                {
+                    if let Ok(w) = w_raw.trim().parse::<u16>() {
+                        width_px = Some(w.clamp(SIDE_PANEL_MIN_WIDTH_PX, SIDE_PANEL_MAX_WIDTH_PX));
+                    }
+                } else if matches!(
+                    token.to_ascii_lowercase().as_str(),
+                    "full_height" | "full-height" | "full_height=true" | "full_height=1"
+                ) {
+                    full_height = true;
+                }
+            }
+        }
         Some(Self {
             id,
             edge,
             auto_hide,
             items,
+            width_px,
+            full_height,
         })
     }
 
@@ -322,6 +391,11 @@ impl ChromePanelConfig {
 
         let mut seen_items = Vec::with_capacity(ToolbarItem::ALL_ITEMS.len());
         for panel in panels.iter_mut() {
+            if panel.edge.is_horizontal() {
+                panel.width_px = None;
+            } else if let Some(w) = panel.width_px {
+                panel.width_px = Some(w.clamp(SIDE_PANEL_MIN_WIDTH_PX, SIDE_PANEL_MAX_WIDTH_PX));
+            }
             panel.items.retain(|item| {
                 if item.is_repeatable() {
                     return true;
@@ -510,6 +584,7 @@ pub struct AppSettings {
     pub tab_min_width: TabMinWidth,
     pub tab_max_width_px: u16,
     pub tab_audio_icon_position: TabAudioIconPosition,
+    pub vertical_new_tab_show_label: bool,
     pub menu_button_icon: MenuButtonIcon,
     pub menu_button_logo_color: bool,
     pub menu_button_logo_chevron: bool,
@@ -550,6 +625,7 @@ impl Default for AppSettings {
             tab_min_width: TabMinWidth::default(),
             tab_max_width_px: DEFAULT_TAB_MAX_WIDTH_PX,
             tab_audio_icon_position: TabAudioIconPosition::default(),
+            vertical_new_tab_show_label: true,
             menu_button_icon: MenuButtonIcon::default(),
             menu_button_logo_color: false,
             menu_button_logo_chevron: true,
@@ -645,6 +721,7 @@ impl AppSettingsParser {
             "ask_where_to_save_downloads" => &mut self.settings.ask_where_to_save_downloads,
             "menu_button_logo_color" => &mut self.settings.menu_button_logo_color,
             "menu_button_logo_chevron" => &mut self.settings.menu_button_logo_chevron,
+            "vertical_new_tab_show_label" => &mut self.settings.vertical_new_tab_show_label,
             _ => return false,
         };
         *target = parsed;
@@ -850,12 +927,16 @@ impl AppSettingsParser {
                 edge: PanelEdge::Top,
                 auto_hide: auto_hide_tabs,
                 items: tab_items,
+                width_px: None,
+                full_height: false,
             };
             let url_panel = ChromePanelConfig {
                 id: "url-bar".to_string(),
                 edge: PanelEdge::Top,
                 auto_hide: false,
                 items: url_items,
+                width_px: None,
+                full_height: false,
             };
             let mut panels = if tab_above {
                 vec![tab_panel, url_panel]
@@ -921,6 +1002,11 @@ impl AppSettings {
     #[must_use]
     pub fn panel_count_on_edge(&self, edge: PanelEdge) -> usize {
         self.panels.iter().filter(|p| p.edge == edge).count()
+    }
+
+    #[must_use]
+    pub fn has_full_height_panel_on_edge(&self, edge: PanelEdge) -> bool {
+        edge.is_vertical() && self.panels.iter().any(|p| p.edge == edge && p.full_height)
     }
 
     pub fn panels_on_edge(
@@ -1007,7 +1093,7 @@ impl AppSettings {
             .as_ref()
             .map_or_default(|p| p.to_string_lossy().into_owned());
         let mut out = format!(
-            "language = {}\nsearch_engine = {}\naddress_bar_history_suggestions = {}\naddress_bar_inline_autocomplete = {}\naddress_bar_search_suggestions = {}\naddress_bar_search_suggestions_in_anonymous = {}\nurl_part_scheme = {}\nurl_part_www = {}\nurl_part_port = {}\nurl_part_path = {}\nurl_part_query = {}\nurl_part_fragment = {}\nanimations = {}\nsystem_window_frame = {}\nrestore_previous_tabs = {}\nunload_background_tabs_on_startup = {}\ndefer_background_tab_media = {}\nhistory_retention = {}\nauto_load_unloaded_tabs = {}\nidle_unload_timeout = {}\nprefer_related_tab_on_close = {}\nclose_tab_activation = {}\nalt_click_toggle_tab_load = {}\nmiddle_click_close_tab = {}\ntab_drag_reorder = {}\ntab_bar_wheel_scroll = {}\nhide_back_when_empty = {}\nhide_forward_when_empty = {}\nhide_downloads_when_empty = {}\ndownloads_dir = {}\nask_where_to_save_downloads = {}\ntab_min_width = {}\ntab_max_width = {}\ntab_audio_icon_position = {}\nmenu_button_icon = {}\nmenu_button_logo_color = {}\nmenu_button_logo_chevron = {}\n",
+            "language = {}\nsearch_engine = {}\naddress_bar_history_suggestions = {}\naddress_bar_inline_autocomplete = {}\naddress_bar_search_suggestions = {}\naddress_bar_search_suggestions_in_anonymous = {}\nurl_part_scheme = {}\nurl_part_www = {}\nurl_part_port = {}\nurl_part_path = {}\nurl_part_query = {}\nurl_part_fragment = {}\nanimations = {}\nsystem_window_frame = {}\nrestore_previous_tabs = {}\nunload_background_tabs_on_startup = {}\ndefer_background_tab_media = {}\nhistory_retention = {}\nauto_load_unloaded_tabs = {}\nidle_unload_timeout = {}\nprefer_related_tab_on_close = {}\nclose_tab_activation = {}\nalt_click_toggle_tab_load = {}\nmiddle_click_close_tab = {}\ntab_drag_reorder = {}\ntab_bar_wheel_scroll = {}\nhide_back_when_empty = {}\nhide_forward_when_empty = {}\nhide_downloads_when_empty = {}\ndownloads_dir = {}\nask_where_to_save_downloads = {}\ntab_min_width = {}\ntab_max_width = {}\ntab_audio_icon_position = {}\nvertical_new_tab_show_label = {}\nmenu_button_icon = {}\nmenu_button_logo_color = {}\nmenu_button_logo_chevron = {}\n",
             self.language.code(),
             self.search_engines.default_id(),
             self.address_bar_history_suggestions,
@@ -1042,6 +1128,7 @@ impl AppSettings {
             min_str,
             self.tab_max_width_px,
             self.tab_audio_icon_position.config_key(),
+            self.vertical_new_tab_show_label,
             self.menu_button_icon.config_key(),
             self.menu_button_logo_color,
             self.menu_button_logo_chevron,
@@ -1406,17 +1493,22 @@ mod tests {
                     edge: PanelEdge::Top,
                     auto_hide: true,
                     items: ToolbarItem::default_tab_bar_order(),
+                    width_px: None,
+                    full_height: false,
                 },
                 ChromePanelConfig {
                     id: "url-bar".to_string(),
                     edge: PanelEdge::Top,
                     auto_hide: false,
                     items: ToolbarItem::default_order(),
+                    width_px: None,
+                    full_height: false,
                 },
             ],
             tab_min_width: TabMinWidth::Auto,
             tab_max_width_px: 280,
             tab_audio_icon_position: TabAudioIconPosition::LeftOfCloseButton,
+            vertical_new_tab_show_label: true,
             menu_button_icon: MenuButtonIcon::Bars,
             menu_button_logo_color: false,
             menu_button_logo_chevron: true,
@@ -1493,17 +1585,22 @@ mod tests {
                         ToolbarItem::Separator,
                         ToolbarItem::Spacer,
                     ],
+                    width_px: None,
+                    full_height: false,
                 },
                 ChromePanelConfig {
                     id: "tab-bar".to_string(),
                     edge: PanelEdge::Bottom,
                     auto_hide: true,
                     items: vec![ToolbarItem::TabStrip],
+                    width_px: None,
+                    full_height: false,
                 },
             ],
             tab_min_width: TabMinWidth::Px(110),
             tab_max_width_px: 200,
             tab_audio_icon_position: TabAudioIconPosition::RightOfSiteIcon,
+            vertical_new_tab_show_label: false,
             menu_button_icon: MenuButtonIcon::Logo,
             menu_button_logo_color: true,
             menu_button_logo_chevron: false,
@@ -1993,6 +2090,9 @@ mod tests {
             in_group(ShortcutGroup::Window),
             vec![
                 ShortcutAction::ToggleFullscreen,
+                ShortcutAction::ToggleSidePanels,
+                ShortcutAction::ToggleLeftSidePanel,
+                ShortcutAction::ToggleRightSidePanel,
                 ShortcutAction::NewWindow,
                 ShortcutAction::NewAnonymousWindow,
                 ShortcutAction::CloseWindow,
@@ -2074,9 +2174,23 @@ mod tests {
                 ToolbarItem::Separator,
                 ToolbarItem::Spacer,
             ],
+            width_px: None,
+            full_height: false,
+        });
+        settings.panels.push(ChromePanelConfig {
+            id: "panel-4".to_string(),
+            edge: PanelEdge::Left,
+            auto_hide: true,
+            items: vec![ToolbarItem::Separator],
+            width_px: Some(280),
+            full_height: true,
         });
         let parsed = AppSettings::parse(&settings.serialize());
         assert_eq!(parsed.panels, settings.panels);
+        assert_eq!(parsed.panels[3].resolved_width_px(), 280);
+        assert!(parsed.panels[3].full_height);
+        assert!(parsed.has_full_height_panel_on_edge(PanelEdge::Left));
+        assert!(!parsed.has_full_height_panel_on_edge(PanelEdge::Right));
 
         let partial = AppSettings::parse("url_bar_items = menu, unknown, menu, address_bar\n");
         assert_eq!(partial.panels.len(), 2);

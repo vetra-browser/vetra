@@ -1240,10 +1240,15 @@ impl VetraWindow {
             })
         };
 
+        let (move_prev_label, move_next_label) = if flags.is_vertical_tabs {
+            (strings.tab_menu_move_up, strings.tab_menu_move_down)
+        } else {
+            (strings.tab_menu_move_left, strings.tab_menu_move_right)
+        };
         let mut entries: Vec<SubmenuEntry> = vec![
             SubmenuEntry::Item(SubmenuItemSpec {
                 id: "tab-move-left".into(),
-                label: strings.tab_menu_move_left.into(),
+                label: move_prev_label.into(),
                 hint: move_hints.left,
                 subtitle: None,
                 icon: None,
@@ -1253,7 +1258,7 @@ impl VetraWindow {
             }),
             SubmenuEntry::Item(SubmenuItemSpec {
                 id: "tab-move-right".into(),
-                label: strings.tab_menu_move_right.into(),
+                label: move_next_label.into(),
                 hint: move_hints.right,
                 subtitle: None,
                 icon: None,
@@ -1409,6 +1414,7 @@ impl VetraWindow {
         flags.has_other_windows = hub.windows.iter().any(|e| {
             e.host_id != self.host_id && !e.is_popup && e.is_anonymous == self.is_anonymous
         });
+        flags.is_vertical_tabs = self.is_tab_strip_vertical();
         Some(flags)
     }
 

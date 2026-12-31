@@ -629,27 +629,61 @@ impl FullscreenToastMotion {
     }
 }
 
+/// Motion profile for [`TabBarSlideState`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PanelSlideDynamics {
+    /// Crisp spatial spring for compact horizontal top/bottom bars (~36px travel).
+    #[default]
+    HorizontalBar,
+    /// Jerk-limited S-curve (ramped lead target + critically damped follower) with first-frame
+    /// `dt` capping for wide floating side-panel overlays (190-370px travel).
+    SideOverlay,
+}
+
 /// Coordinates smooth GPUI slide/opacity animation of `#tab-bar` with single-shot native CEF
 /// child-HWND viewport updates (avoiding 120Hz `SetWindowPos` Chromium reflow thrashing).
 #[derive(Clone, Debug)]
 pub struct TabBarSlideState {
     target_visible: bool,
+    dynamics: PanelSlideDynamics,
+    lead_target: f32,
     spring: SpringState,
     settled: bool,
+    was_animating: bool,
     last_step: Instant,
 }
 
 impl TabBarSlideState {
     #[must_use]
     pub fn new(initial_visible: bool, now: Instant) -> Self {
+        Self::new_with_dynamics(initial_visible, PanelSlideDynamics::HorizontalBar, now)
+    }
+
+    #[must_use]
+    pub fn new_with_dynamics(
+        initial_visible: bool,
+        dynamics: PanelSlideDynamics,
+        now: Instant,
+    ) -> Self {
+        let pos = if initial_visible { 1.0 } else { 0.0 };
         Self {
             target_visible: initial_visible,
+            dynamics,
+            lead_target: pos,
             spring: SpringState {
-                position: if initial_visible { 1.0 } else { 0.0 },
+                position: pos,
                 velocity: 0.0,
             },
             settled: true,
+            was_animating: false,
             last_step: now,
+        }
+    }
+
+    pub fn set_dynamics(&mut self, dynamics: PanelSlideDynamics) {
+        if self.dynamics != dynamics {
+            self.dynamics = dynamics;
+            self.lead_target = self.spring.position.clamp(0.0, 1.0);
         }
     }
 
@@ -676,11 +710,14 @@ impl TabBarSlideState {
         self.target_visible = visible;
         self.last_step = now;
         if reduce_motion {
+            let pos = if visible { 1.0 } else { 0.0 };
+            self.lead_target = pos;
             self.spring = SpringState {
-                position: if visible { 1.0 } else { 0.0 },
+                position: pos,
                 velocity: 0.0,
             };
             self.settled = true;
+            self.was_animating = false;
         } else {
             self.settled = false;
         }
@@ -690,29 +727,84 @@ impl TabBarSlideState {
     pub fn step(&mut self, now: Instant, reduce_motion: bool) -> (f32, bool) {
         let target = if self.target_visible { 1.0 } else { 0.0 };
         if reduce_motion {
+            self.lead_target = target;
             self.spring = SpringState {
                 position: target,
                 velocity: 0.0,
             };
             self.settled = true;
+            self.was_animating = false;
             self.last_step = now;
             return (target, true);
         }
 
-        let dt = now
+        let raw_dt = now
             .saturating_duration_since(self.last_step)
             .as_secs_f32()
-            .min(0.1);
+            .max(0.0);
         self.last_step = now;
-        if dt > 0.0 && !self.settled {
-            let cfg = spatial_fast_spring();
-            self.spring = cfg.step(self.spring, target, dt);
-            if cfg.is_settled(self.spring, target, SPRING_SETTLE_EPSILON) {
-                self.spring = SpringState {
-                    position: target,
-                    velocity: 0.0,
+        if self.settled {
+            self.was_animating = false;
+            return (self.spring.position.clamp(0.0, 1.0), true);
+        }
+
+        match self.dynamics {
+            PanelSlideDynamics::HorizontalBar => {
+                let dt = raw_dt.min(0.1);
+                if dt > 0.0 {
+                    self.was_animating = true;
+                    let cfg = spatial_fast_spring();
+                    self.spring = cfg.step(self.spring, target, dt);
+                    if cfg.is_settled(self.spring, target, SPRING_SETTLE_EPSILON) {
+                        self.spring = SpringState {
+                            position: target,
+                            velocity: 0.0,
+                        };
+                        self.settled = true;
+                        self.was_animating = false;
+                    }
+                    self.lead_target = self.spring.position.clamp(0.0, 1.0);
+                }
+            }
+            PanelSlideDynamics::SideOverlay => {
+                let dt = if self.was_animating {
+                    raw_dt.min(1.0 / 30.0)
+                } else {
+                    raw_dt.min(1.0 / 120.0)
                 };
-                self.settled = true;
+                if dt > 0.0 {
+                    self.was_animating = true;
+                    let (ramp_s, follow_ms) = if self.target_visible {
+                        (0.085_f32, 110_u32)
+                    } else {
+                        (0.070_f32, 100_u32)
+                    };
+                    let cfg = spring_for_duration_ms(follow_ms, 1.0)
+                        .unwrap_or_else(effects_standard_spring);
+                    let substeps = vetra_core::num::f32_to_u32((dt / 0.004).ceil()).clamp(1, 16);
+                    let sub_dt = dt / vetra_core::num::u32_to_f32(substeps);
+                    let max_lead_delta = sub_dt / ramp_s;
+                    for _ in 0..substeps {
+                        let diff = target - self.lead_target;
+                        if diff.abs() <= max_lead_delta {
+                            self.lead_target = target;
+                        } else {
+                            self.lead_target += diff.signum() * max_lead_delta;
+                        }
+                        self.spring = cfg.step(self.spring, self.lead_target, sub_dt);
+                    }
+                    if (self.lead_target - target).abs() <= 1e-6
+                        && cfg.is_settled(self.spring, target, SPRING_SETTLE_EPSILON)
+                    {
+                        self.lead_target = target;
+                        self.spring = SpringState {
+                            position: target,
+                            velocity: 0.0,
+                        };
+                        self.settled = true;
+                        self.was_animating = false;
+                    }
+                }
             }
         }
         (self.spring.position.clamp(0.0, 1.0), self.settled)

@@ -8,10 +8,10 @@ struct ActiveClosingTabGhost<'a> {
     opacity: f32,
 }
 
-struct TabAudioStepResult {
-    states: Vec<(f32, f32, bool)>,
-    per_tab_floors_px: Vec<f32>,
-    any_animating: bool,
+pub(super) struct TabAudioStepResult {
+    pub(super) states: Vec<(f32, f32, bool)>,
+    pub(super) per_tab_floors_px: Vec<f32>,
+    pub(super) any_animating: bool,
 }
 
 struct TabScrollButtonSpec<'a> {
@@ -54,12 +54,12 @@ struct TabStripScrollHostParams<'a> {
     fade_color: Hsla,
 }
 
-struct TabMouseHandlers {
-    activate: ChromeMouseDownHandler,
-    middle_down: ChromeMouseDownHandler,
-    middle_up: ChromeMouseUpHandler,
-    right_down: ChromeMouseDownHandler,
-    right_up: ChromeMouseUpHandler,
+pub(super) struct TabMouseHandlers {
+    pub(super) activate: ChromeMouseDownHandler,
+    pub(super) middle_down: ChromeMouseDownHandler,
+    pub(super) middle_up: ChromeMouseUpHandler,
+    pub(super) right_down: ChromeMouseDownHandler,
+    pub(super) right_up: ChromeMouseUpHandler,
 }
 
 struct TabStripItemsBuildInput<'a> {
@@ -574,6 +574,13 @@ impl TabItemRenderCtx<'_> {
     }
 }
 
+pub(super) fn build_tab_mouse_handlers_for(
+    tab_id: TabId,
+    cx: &mut Context<VetraWindow>,
+) -> TabMouseHandlers {
+    TabItemRenderCtx::build_tab_mouse_handlers(tab_id, cx)
+}
+
 impl VetraWindow {
     fn resolve_tab_strip_bar_inner_width(
         &self,
@@ -621,7 +628,11 @@ impl VetraWindow {
         }
     }
 
-    fn compute_live_tab_open_factors(&self, now: Instant, reduce_motion: bool) -> Vec<f32> {
+    pub(super) fn compute_live_tab_open_factors(
+        &self,
+        now: Instant,
+        reduce_motion: bool,
+    ) -> Vec<f32> {
         self.state
             .tabs
             .iter()
@@ -738,7 +749,7 @@ impl VetraWindow {
         (min_tab_width_px, max_tab_width_px)
     }
 
-    fn step_tab_audio_indicators(
+    pub(super) fn step_tab_audio_indicators(
         &self,
         min_tab_width_px: f32,
         now: Instant,

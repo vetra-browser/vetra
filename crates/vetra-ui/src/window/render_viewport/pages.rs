@@ -66,6 +66,19 @@ fn attach_engine_host_on_first_paint(
     }
 }
 
+pub(in crate::window) fn compute_cef_tab_bar_reserve_logical(
+    is_fullscreen: bool,
+    tab_strip_on_top: bool,
+    slide: &crate::motion::TabBarSlideState,
+    measured_tab_bar_height: f32,
+) -> f32 {
+    if !is_fullscreen && tab_strip_on_top && slide.cef_reserves_tab_bar() && !slide.is_settled() {
+        measured_tab_bar_height * (1.0 - slide.phase())
+    } else {
+        0.0
+    }
+}
+
 impl VetraWindow {
     fn build_viewport_host_canvas(&self, is_fullscreen: bool) -> impl IntoElement {
         let active_tab = self.state.active_tab().cloned();
@@ -83,14 +96,17 @@ impl VetraWindow {
                 })
                 .map(|t| (t.id, t.url.clone()))
         };
-        let cef_extra_reserve_logical = if !is_fullscreen
-            && self.tab_strip.slide.cef_reserves_tab_bar()
-            && !self.tab_strip.slide.is_settled()
-        {
-            self.chrome_metrics.measured_tab_bar_height.get() * (1.0 - self.tab_strip.slide.phase())
-        } else {
-            0.0
-        };
+        let tab_strip_on_top = self
+            .settings
+            .panels
+            .iter()
+            .any(|p| p.edge == PanelEdge::Top && p.items.contains(&ToolbarItem::TabStrip));
+        let cef_extra_reserve_logical = compute_cef_tab_bar_reserve_logical(
+            is_fullscreen,
+            tab_strip_on_top,
+            &self.tab_strip.slide,
+            self.chrome_metrics.measured_tab_bar_height.get(),
+        );
         let attach_ctx = ViewportAttachContext {
             engine_rc: self.engine.clone(),
             host_attached: self.host_attached.clone(),

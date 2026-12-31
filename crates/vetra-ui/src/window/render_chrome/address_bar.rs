@@ -1014,6 +1014,9 @@ impl ChromePanelRenderCtx<'_> {
         window: &mut Window,
         cx: &mut Context<VetraWindow>,
     ) -> AnyElement {
+        if self.is_vertical && self.side_collapsed {
+            return self.render_collapsed_address_bar_button(item_state, cx);
+        }
         let focused = !self.customizing && self.window_ref.address.focused;
         let bounds_probe = self.make_bounds_probe(item_state.key, item_state.visual_dx, None);
         let handlers = self.make_toolbar_drag_handlers(item_state.item_idx, cx);
@@ -1095,12 +1098,17 @@ impl ChromePanelRenderCtx<'_> {
                 .hover_spring(self.input_hover_spring)
                 .active_spring(self.input_active_spring),
             );
+        let min_w = if self.is_vertical {
+            super::SIDE_PANEL_ADDRESS_MIN_WIDTH_PX
+        } else {
+            super::ADDRESS_BAR_MIN_WIDTH_PX
+        };
         self.wrap_toolbar_item(
             item_state,
             addr_box.into_any_element(),
             super::ToolbarSlotFlex::Grow {
                 weight: super::ADDRESS_BAR_FLEX_WEIGHT,
-                min_width_px: super::ADDRESS_BAR_MIN_WIDTH_PX + item_state.leading_gap,
+                min_width_px: min_w + item_state.leading_gap,
             },
         )
     }

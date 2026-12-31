@@ -298,6 +298,8 @@ impl VetraWindow {
                 }
             }
             self.chrome_metrics.pointer_near_bottom = false;
+            self.chrome_metrics.pointer_near_left = false;
+            self.chrome_metrics.pointer_near_right = false;
         } else {
             self.fullscreen_ui.chrome_reveal_started_at = None;
         }
@@ -569,9 +571,37 @@ impl VetraWindow {
             return false;
         }
 
-        if self.chrome_metrics.pointer_near_top && !window.is_window_hovered() {
-            let menu_open = self.is_any_popup_menu_open(cx);
-            let near_top = if let Some(p) = leave_poll {
+        if !window.is_window_hovered() {
+            return self.sync_unhovered_auto_hide_edges(leave_poll, window, cx);
+        }
+        false
+    }
+}
+
+pub(in crate::window) fn resolve_unhovered_edge_cursor_sample(
+    leave_poll: Option<ClientCursorPoll>,
+) -> Option<(f32, f32)> {
+    leave_poll.and_then(|p| {
+        let in_client = p.cursor_over_window
+            && p.x >= -2.0
+            && p.x <= p.client_width + 2.0
+            && p.y >= -2.0
+            && p.y <= p.client_height + 2.0;
+        in_client.then_some((p.x, p.y))
+    })
+}
+
+impl VetraWindow {
+    fn sync_unhovered_auto_hide_edges(
+        &mut self,
+        leave_poll: Option<ClientCursorPoll>,
+        window: &Window,
+        cx: &App,
+    ) -> bool {
+        let menu_open = self.is_any_popup_menu_open(cx);
+        let mut changed = false;
+        if self.chrome_metrics.pointer_near_top {
+            let near_top = if let Some(p) = leave_poll.filter(|p| p.cursor_over_window) {
                 next_top_edge_state(
                     self.chrome_metrics.pointer_near_top,
                     TopEdgePointerSample::LeavePoll {
@@ -585,9 +615,43 @@ impl VetraWindow {
             } else {
                 menu_open
             };
-            return self.update_pointer_near_top(near_top);
+            if self.update_pointer_near_top(near_top) {
+                changed = true;
+            }
         }
-        false
+        if self.chrome_metrics.pointer_near_left
+            || self.chrome_metrics.pointer_near_right
+            || self.chrome_metrics.pointer_near_bottom
+        {
+            let vp_size = window.viewport_size();
+            let sample = resolve_unhovered_edge_cursor_sample(leave_poll);
+            let next = compute_side_and_bottom_edge_hover(
+                EdgeHoverState {
+                    near_left: self.chrome_metrics.pointer_near_left,
+                    near_right: self.chrome_metrics.pointer_near_right,
+                    near_bottom: self.chrome_metrics.pointer_near_bottom,
+                },
+                sample,
+                self.build_side_and_bottom_edge_geometry(
+                    f32::from(vp_size.width),
+                    f32::from(vp_size.height),
+                ),
+                menu_open,
+            );
+            if self.chrome_metrics.pointer_near_left != next.near_left {
+                self.chrome_metrics.pointer_near_left = next.near_left;
+                changed = true;
+            }
+            if self.chrome_metrics.pointer_near_right != next.near_right {
+                self.chrome_metrics.pointer_near_right = next.near_right;
+                changed = true;
+            }
+            if self.chrome_metrics.pointer_near_bottom != next.near_bottom {
+                self.chrome_metrics.pointer_near_bottom = next.near_bottom;
+                changed = true;
+            }
+        }
+        changed
     }
 
     fn handle_engine_event(

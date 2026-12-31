@@ -1,10 +1,17 @@
 mod address_bar;
+mod side_panel;
 mod tab_strip;
 mod toolbar_items;
+mod vertical_tab_strip;
 mod window_controls;
 
+pub(in crate::window) use side_panel::{
+    SIDE_PANEL_ADDRESS_MIN_WIDTH_PX, SIDE_PANEL_COLLAPSED_WIDTH_PX,
+    SIDE_PANEL_RESIZE_HANDLE_WIDTH_PX, SidePanelRow, pack_side_panel_rows,
+};
 #[cfg(test)]
 pub(super) use toolbar_items::{build_separator_box, compute_separator_device_metrics};
+pub(in crate::window) use vertical_tab_strip::VerticalTabStripRenderOptions;
 #[cfg(test)]
 pub(super) use window_controls::resolve_frozen_badge_snapshot;
 #[cfg(test)]
@@ -23,6 +30,7 @@ pub(super) struct ToolbarItemRenderState {
     pub(super) item_customize_border: Hsla,
     pub(super) leading_gap: f32,
     pub(super) item_visible: bool,
+    pub(super) fill_width: bool,
 }
 
 pub(super) type ChromeMouseDownHandler =
@@ -43,6 +51,9 @@ pub(super) struct ToolbarCustomizeHandlers {
 pub(super) struct ChromePanelRenderCtx<'a> {
     pub(super) window_ref: &'a VetraWindow,
     pub(super) panel: ChromePanel,
+    pub(super) is_vertical: bool,
+    pub(super) side_collapsed: bool,
+    pub(super) side_panel_width_px: f32,
     pub(super) bar_style: vetra_core::style::StyleDeclaration,
     pub(super) nav_btn_style: ResolvedInteractiveStyle,
     pub(super) btn_hover_spring: Option<gpui::SpringConfig>,
@@ -78,6 +89,7 @@ pub(in crate::window) const ADDRESS_BAR_MIN_WIDTH_PX: f32 = 200.0;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(in crate::window) enum ToolbarSlotFlex {
     Fixed,
+    EqualShare,
     Grow { weight: f32, min_width_px: f32 },
     Preferred { basis_px: f32, min_width_px: f32 },
     GrowFromMin { weight: f32, min_width_px: f32 },
@@ -87,15 +99,21 @@ impl<'a> ChromePanelRenderCtx<'a> {
     fn new(
         window_ref: &'a VetraWindow,
         panel: ChromePanel,
+        side_panel_width_px: Option<f32>,
+        side_collapsed: bool,
         scale_factor: f32,
         now: Instant,
         reduce_motion: bool,
     ) -> Self {
-        let panel_id = window_ref
-            .settings
-            .panels
-            .get(panel)
-            .map_or("panel", |p| p.id.as_str());
+        let panel_cfg = window_ref.settings.panels.get(panel);
+        let panel_id = panel_cfg.map_or("panel", |p| p.id.as_str());
+        let edge = panel_cfg.map_or(PanelEdge::Top, |p| p.edge);
+        let is_vertical = edge.is_vertical();
+        let resolved_side_w = side_panel_width_px.unwrap_or_else(|| {
+            panel_cfg.map_or(f32::from(vetra_core::SIDE_PANEL_DEFAULT_WIDTH_PX), |p| {
+                f32::from(p.resolved_width_px())
+            })
+        });
         let bar_style = window_ref.resolve_chrome_style(Some(panel_id), &["panel"]);
         let nav_btn_style = window_ref.resolve_chrome_interactive(None, &["nav-btn"]);
         let (btn_hover_spring, btn_active_spring) = resolve_css_motion_springs(&nav_btn_style.base);
@@ -134,6 +152,9 @@ impl<'a> ChromePanelRenderCtx<'a> {
         Self {
             window_ref,
             panel,
+            is_vertical,
+            side_collapsed,
+            side_panel_width_px: resolved_side_w,
             bar_style,
             nav_btn_style,
             btn_hover_spring,
@@ -256,6 +277,7 @@ impl<'a> ChromePanelRenderCtx<'a> {
         }
         let slot = match flex {
             ToolbarSlotFlex::Fixed => div().flex_shrink_0(),
+            ToolbarSlotFlex::EqualShare => div().flex_1().min_w_0(),
             ToolbarSlotFlex::Grow {
                 weight,
                 min_width_px,
@@ -357,6 +379,7 @@ impl<'a> ChromePanelRenderCtx<'a> {
                 0.0
             },
             item_visible,
+            fill_width: false,
         }
     }
 
@@ -398,25 +421,36 @@ impl<'a> ChromePanelRenderCtx<'a> {
         (is_stop, reload_anim)
     }
 
+    pub(in crate::window) const fn should_render_panel_customize_outline(
+        customizing: bool,
+        is_empty: bool,
+    ) -> bool {
+        customizing && is_empty
+    }
+
     fn apply_chrome_bar_interaction(
         &self,
         mut chrome_bar: gpui::Stateful<gpui::Div>,
+        is_empty: bool,
         cx: &mut Context<VetraWindow>,
     ) -> (gpui::Stateful<gpui::Div>, Option<gpui::Div>) {
         let bar_border_insets = style_border_widths(&self.bar_style);
         let bar_radius = self.bar_style.border_radius.unwrap_or(0.0);
         if self.customizing {
-            let pulse = toolbar_customize_pulse(self.elapsed_secs, self.reduce_motion);
-            let bar_outline_color = self.customize_border.opacity(0.32 + 0.36 * pulse);
-            let outline = customize_outline_overlay(
-                bar_border_insets,
-                bar_radius,
-                bar_outline_color,
-                true,
-                None,
-            );
-            chrome_bar = chrome_bar.border_color(gpui::transparent_black());
-            return (chrome_bar, Some(outline));
+            if Self::should_render_panel_customize_outline(true, is_empty) {
+                let pulse = toolbar_customize_pulse(self.elapsed_secs, self.reduce_motion);
+                let bar_outline_color = self.customize_border.opacity(0.32 + 0.36 * pulse);
+                let outline = customize_outline_overlay(
+                    bar_border_insets,
+                    bar_radius,
+                    bar_outline_color,
+                    true,
+                    None,
+                );
+                chrome_bar = chrome_bar.border_color(gpui::transparent_black());
+                return (chrome_bar, Some(outline));
+            }
+            return (chrome_bar, None);
         }
         if !self.window_ref.startup_system_window_frame {
             chrome_bar = chrome_bar.on_mouse_down(
@@ -543,7 +577,6 @@ impl<'a> ChromePanelRenderCtx<'a> {
         let current_panel = self.panel;
         let panel_items = self.window_ref.panel_items(self.panel);
         let is_empty = panel_items.is_empty();
-        let has_tab_strip = panel_items.contains(&ToolbarItem::TabStrip);
         let empty_min_h = self
             .window_ref
             .chrome_metrics
@@ -568,18 +601,30 @@ impl<'a> ChromePanelRenderCtx<'a> {
             }
         });
         let bar_id = gpui::ElementId::Name(SharedString::from(panel_id.to_string()));
-        let chrome_bar = apply_style(div().id(bar_id), &self.bar_style)
-            .relative()
-            .w_full()
-            .gap(px(0.0))
-            .items_center()
-            .when(has_tab_strip, gpui::Styled::overflow_hidden)
-            .when(self.customizing && is_empty, |el| el.min_h(px(empty_min_h)))
+        let mut chrome_bar = apply_style(div().id(bar_id), &self.bar_style).relative();
+        if self.is_vertical {
+            chrome_bar = chrome_bar
+                .flex()
+                .flex_col()
+                .w(px(self.side_panel_width_px))
+                .h_full()
+                .gap(px(self.bar_gap_px))
+                .items_stretch()
+                .overflow_hidden();
+        } else {
+            chrome_bar = chrome_bar
+                .w_full()
+                .gap(px(0.0))
+                .items_center()
+                .overflow_hidden()
+                .when(self.customizing && is_empty, |el| el.min_h(px(empty_min_h)));
+        }
+        chrome_bar = chrome_bar
             .on_mouse_down(gpui::MouseButton::Right, bar_right_down)
             .on_mouse_up(gpui::MouseButton::Right, bar_right_up)
             .child(self.build_bar_height_probe(panel_id, panel_settled, is_empty));
         let (mut chrome_bar, bar_customize_outline) =
-            self.apply_chrome_bar_interaction(chrome_bar, cx);
+            self.apply_chrome_bar_interaction(chrome_bar, is_empty, cx);
         chrome_bar = chrome_bar.children(bar_items);
         if let Some(outline) = bar_customize_outline {
             chrome_bar = chrome_bar.child(outline);
@@ -588,20 +633,184 @@ impl<'a> ChromePanelRenderCtx<'a> {
     }
 }
 
+struct PanelRenderFrame {
+    panel_len: usize,
+    is_topmost_visible_panel: bool,
+    is_stop: bool,
+    reload_anim: ReloadIconAnim,
+}
+
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "bundles independent panel render flags and timing parameters"
+)]
+pub(in crate::window) struct ChromePanelRenderOptions {
+    pub(in crate::window) is_topmost_visible_panel: bool,
+    pub(in crate::window) panel_settled: bool,
+    pub(in crate::window) side_panel_width_px: Option<f32>,
+    pub(in crate::window) side_collapsed: bool,
+    pub(in crate::window) scale_factor: f32,
+    pub(in crate::window) now: Instant,
+    pub(in crate::window) reduce_motion: bool,
+}
+
+impl ChromePanelRenderCtx<'_> {
+    fn render_single_panel_item(
+        &self,
+        item_state: &ToolbarItemRenderState,
+        frame: &PanelRenderFrame,
+        tab_strip_el: &mut Option<AnyElement>,
+        window: &mut Window,
+        cx: &mut Context<VetraWindow>,
+    ) -> Option<AnyElement> {
+        match item_state.key.item {
+            ToolbarItem::TabStrip => tab_strip_el
+                .take()
+                .map(|strip| self.render_tab_strip_slot(item_state, strip, cx)),
+            ToolbarItem::Back | ToolbarItem::Forward => {
+                Some(self.render_nav_history_button(item_state, cx))
+            }
+            ToolbarItem::Reload => {
+                Some(self.render_reload_button(item_state, frame.is_stop, frame.reload_anim, cx))
+            }
+            ToolbarItem::History => Some(self.render_history_button(item_state, cx)),
+            ToolbarItem::Downloads => Some(self.render_downloads_button(item_state, cx)),
+            ToolbarItem::Menu => Some(self.render_menu_button(item_state, cx)),
+            ToolbarItem::AddressBar => Some(self.render_address_bar_item(item_state, window, cx)),
+            ToolbarItem::WindowControls => self.render_window_controls_item(
+                item_state,
+                frame.panel_len,
+                frame.is_topmost_visible_panel,
+                window,
+                cx,
+            ),
+            ToolbarItem::Separator => Some(if self.is_vertical {
+                self.render_vertical_separator_item(item_state, cx)
+            } else {
+                self.render_separator_item(item_state, cx)
+            }),
+            ToolbarItem::Spacer => Some(if self.is_vertical {
+                self.render_vertical_spacer_item(item_state, false, cx)
+            } else {
+                self.render_spacer_item(item_state, false, cx)
+            }),
+            ToolbarItem::FlexibleSpacer => Some(if self.is_vertical {
+                self.render_vertical_spacer_item(item_state, true, cx)
+            } else {
+                self.render_spacer_item(item_state, true, cx)
+            }),
+        }
+    }
+
+    fn render_vertical_inline_row(
+        &self,
+        panel_keys: &[ToolbarItemKey],
+        indices: Vec<usize>,
+        fill_width: bool,
+        frame: &PanelRenderFrame,
+        window: &mut Window,
+        cx: &mut Context<VetraWindow>,
+    ) -> AnyElement {
+        let mut row_div = div()
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(0.0));
+        let mut no_strip = None;
+        for (pos, idx) in indices.into_iter().enumerate() {
+            let mut st = self.compute_item_state(idx, panel_keys[idx], pos > 0, cx);
+            st.fill_width = fill_width;
+            if let Some(el) = self.render_single_panel_item(&st, frame, &mut no_strip, window, cx) {
+                row_div = row_div.child(el);
+            }
+        }
+        row_div.into_any_element()
+    }
+
+    fn build_vertical_panel_rows(
+        &self,
+        panel_keys: &[ToolbarItemKey],
+        frame: &PanelRenderFrame,
+        tab_strip_el: &mut Option<AnyElement>,
+        window: &mut Window,
+        cx: &mut Context<VetraWindow>,
+    ) -> Vec<AnyElement> {
+        let items: Vec<ToolbarItem> = panel_keys.iter().map(|k| k.item).collect();
+        let states: Vec<ToolbarItemRenderState> = panel_keys
+            .iter()
+            .enumerate()
+            .map(|(idx, &key)| {
+                let mut st = self.compute_item_state(idx, key, false, cx);
+                if self.window_ref.is_popup_window && key.item == ToolbarItem::Menu {
+                    st.item_visible = false;
+                }
+                st
+            })
+            .collect();
+        let visible: Vec<bool> = states.iter().map(|s| s.item_visible).collect();
+        let pad_x = style_horizontal_pad_and_border(&self.bar_style);
+        let avail_w = (self.side_panel_width_px - pad_x).max(24.0);
+        let rows = pack_side_panel_rows(
+            &items,
+            &visible,
+            avail_w,
+            self.bar_gap_px,
+            self.side_collapsed,
+        );
+        let mut out = Vec::with_capacity(rows.len());
+
+        for row in rows {
+            match row {
+                SidePanelRow::TabStrip(idx) => {
+                    if let Some(el) =
+                        self.render_single_panel_item(&states[idx], frame, tab_strip_el, window, cx)
+                    {
+                        out.push(
+                            div()
+                                .w_full()
+                                .flex_1()
+                                .min_h_0()
+                                .flex()
+                                .flex_col()
+                                .child(el)
+                                .into_any_element(),
+                        );
+                    }
+                }
+                SidePanelRow::Separator(idx) => {
+                    out.push(self.render_vertical_separator_item(&states[idx], cx));
+                }
+                SidePanelRow::Spacer { item_idx, flexible } => {
+                    out.push(self.render_vertical_spacer_item(&states[item_idx], flexible, cx));
+                }
+                SidePanelRow::ButtonRow(indices) => {
+                    out.push(
+                        self.render_vertical_inline_row(
+                            panel_keys, indices, true, frame, window, cx,
+                        ),
+                    );
+                }
+                SidePanelRow::AddressRow(indices) => {
+                    out.push(
+                        self.render_vertical_inline_row(
+                            panel_keys, indices, false, frame, window, cx,
+                        ),
+                    );
+                }
+            }
+        }
+        out
+    }
+}
+
 impl VetraWindow {
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "chrome panel renderer threads layout metrics, palette, and theme rules"
-    )]
     pub(super) fn render_chrome_panel(
         &self,
         panel: ChromePanel,
         mut tab_strip_el: Option<AnyElement>,
-        is_topmost_visible_panel: bool,
-        panel_settled: bool,
-        scale_factor: f32,
-        now: Instant,
-        reduce_motion: bool,
+        options: &ChromePanelRenderOptions,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
@@ -611,55 +820,50 @@ impl VetraWindow {
             .get(panel)
             .map_or("panel", |p| p.id.as_str())
             .to_string();
-        let render_ctx = ChromePanelRenderCtx::new(self, panel, scale_factor, now, reduce_motion);
+        let render_ctx = ChromePanelRenderCtx::new(
+            self,
+            panel,
+            options.side_panel_width_px,
+            options.side_collapsed,
+            options.scale_factor,
+            options.now,
+            options.reduce_motion,
+        );
         let (is_stop, reload_anim) = render_ctx.resolve_reload_state();
         let panel_keys = self.global_panel_keys(panel);
-        let panel_len = panel_keys.len();
-        let mut bar_items: Vec<AnyElement> = Vec::with_capacity(panel_len);
-        let mut any_visible_before = false;
-
-        for (item_idx, &key) in panel_keys.iter().enumerate() {
-            if self.is_popup_window && key.item == ToolbarItem::Menu {
-                continue;
-            }
-            let item_state = render_ctx.compute_item_state(item_idx, key, any_visible_before, cx);
-            let built = match key.item {
-                ToolbarItem::TabStrip => tab_strip_el
-                    .take()
-                    .map(|strip| render_ctx.render_tab_strip_slot(&item_state, strip, cx)),
-                ToolbarItem::Back | ToolbarItem::Forward => {
-                    Some(render_ctx.render_nav_history_button(&item_state, cx))
+        let frame = PanelRenderFrame {
+            panel_len: panel_keys.len(),
+            is_topmost_visible_panel: options.is_topmost_visible_panel,
+            is_stop,
+            reload_anim,
+        };
+        let bar_items = if render_ctx.is_vertical {
+            render_ctx.build_vertical_panel_rows(&panel_keys, &frame, &mut tab_strip_el, window, cx)
+        } else {
+            let mut items: Vec<AnyElement> = Vec::with_capacity(panel_keys.len());
+            let mut any_visible_before = false;
+            for (item_idx, &key) in panel_keys.iter().enumerate() {
+                if self.is_popup_window && key.item == ToolbarItem::Menu {
+                    continue;
                 }
-                ToolbarItem::Reload => {
-                    Some(render_ctx.render_reload_button(&item_state, is_stop, reload_anim, cx))
-                }
-                ToolbarItem::History => Some(render_ctx.render_history_button(&item_state, cx)),
-                ToolbarItem::Downloads => Some(render_ctx.render_downloads_button(&item_state, cx)),
-                ToolbarItem::Menu => Some(render_ctx.render_menu_button(&item_state, cx)),
-                ToolbarItem::AddressBar => {
-                    Some(render_ctx.render_address_bar_item(&item_state, window, cx))
-                }
-                ToolbarItem::WindowControls => render_ctx.render_window_controls_item(
+                let item_state =
+                    render_ctx.compute_item_state(item_idx, key, any_visible_before, cx);
+                if let Some(el) = render_ctx.render_single_panel_item(
                     &item_state,
-                    panel_len,
-                    is_topmost_visible_panel,
+                    &frame,
+                    &mut tab_strip_el,
                     window,
                     cx,
-                ),
-                ToolbarItem::Separator => Some(render_ctx.render_separator_item(&item_state, cx)),
-                ToolbarItem::Spacer => Some(render_ctx.render_spacer_item(&item_state, false, cx)),
-                ToolbarItem::FlexibleSpacer => {
-                    Some(render_ctx.render_spacer_item(&item_state, true, cx))
-                }
-            };
-            if let Some(el) = built {
-                bar_items.push(el);
-                if item_state.item_visible {
-                    any_visible_before = true;
+                ) {
+                    items.push(el);
+                    if item_state.item_visible {
+                        any_visible_before = true;
+                    }
                 }
             }
-        }
+            items
+        };
 
-        render_ctx.assemble_chrome_bar(&panel_id, bar_items, panel_settled, cx)
+        render_ctx.assemble_chrome_bar(&panel_id, bar_items, options.panel_settled, cx)
     }
 }

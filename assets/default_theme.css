@@ -21,6 +21,20 @@
     border-top: 1px solid #2b3040;
 }
 
+#chrome-left {
+    display: flex;
+    flex-direction: row;
+    background: linear-gradient(180deg, #1b1e28 0%, #161922 100%);
+    border-right: 1px solid #2b3040;
+}
+
+#chrome-right {
+    display: flex;
+    flex-direction: row;
+    background: linear-gradient(180deg, #1b1e28 0%, #161922 100%);
+    border-left: 1px solid #2b3040;
+}
+
 .panel {
     display: flex;
     flex-direction: row;
@@ -121,6 +135,16 @@
 #chrome-bottom.anonymous {
     background: linear-gradient(180deg, #1c152b 0%, #251a38 100%);
     border-top: 1px solid #3d2c59;
+}
+
+#chrome-left.anonymous {
+    background: linear-gradient(180deg, #251a38 0%, #1c152b 100%);
+    border-right: 1px solid #3d2c59;
+}
+
+#chrome-right.anonymous {
+    background: linear-gradient(180deg, #251a38 0%, #1c152b 100%);
+    border-left: 1px solid #3d2c59;
 }
 
 .tab.anonymous {

@@ -37,10 +37,12 @@ pub enum ToolbarWidgetSettingsState {
     NavHideWhenEmpty(bool),
     DownloadsHideWhenEmpty(bool),
     TabStrip {
+        is_vertical: bool,
         tab_min_width_lower_px: u16,
         tab_min_width: TabMinWidth,
         tab_max_width_px: u16,
         tab_audio_icon_position: TabAudioIconPosition,
+        show_new_tab_label: bool,
     },
     None,
 }
@@ -58,6 +60,7 @@ pub struct ToolbarWidgetPopoverCallbacks {
     pub change_tab_min_width: Option<SliderAppCallback>,
     pub change_tab_max_width: Option<SliderAppCallback>,
     pub set_tab_audio_icon_position: Option<AudioIconPosCallback>,
+    pub toggle_new_tab_show_label: Option<PopupAppCallback>,
     pub remove: PopupAppCallback,
     pub dismiss: PopupAppCallback,
 }
@@ -91,6 +94,12 @@ pub fn toolbar_widget_popover_height(
             }
         }
         (ToolbarItem::Back | ToolbarItem::Forward | ToolbarItem::Downloads, _) => 126.0,
+        (
+            ToolbarItem::TabStrip,
+            ToolbarWidgetSettingsState::TabStrip {
+                is_vertical: true, ..
+            },
+        ) => 290.0,
         (ToolbarItem::TabStrip, _) => 252.0,
         _ => 84.0,
     }
@@ -714,16 +723,55 @@ impl ToolbarWidgetPopoverView {
             ))
     }
 
+    fn render_tab_new_button_label_row(
+        &self,
+        checked: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let strings = self.language.strings();
+        let on_toggle = self.callbacks.toggle_new_tab_show_label.clone();
+        let on_click = cx.listener(move |this, _, _window, cx| {
+            if !this.motion.can_accept_input() {
+                return;
+            }
+            if let ToolbarWidgetSettingsState::TabStrip {
+                ref mut show_new_tab_label,
+                ..
+            } = this.settings
+            {
+                *show_new_tab_label = !*show_new_tab_label;
+            }
+            cx.notify();
+            if let Some(ref cb) = on_toggle {
+                let cb = cb.clone();
+                this.motion.dispatch_live(move |cx| cb(cx), cx);
+            }
+        });
+        div()
+            .w_full()
+            .pt(px(8.0))
+            .child(render_checkbox_setting_row(
+                "widget-tab-new-tab-label-row",
+                "widget-tab-new-tab-label",
+                checked,
+                strings.widget_popover_new_tab_show_label,
+                &self.palette,
+                on_click,
+            ))
+    }
+
     fn render_tab_strip_settings(
         &self,
         accent: gpui::Hsla,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement> {
         let ToolbarWidgetSettingsState::TabStrip {
+            is_vertical,
             tab_min_width_lower_px,
             tab_min_width,
             tab_max_width_px,
             tab_audio_icon_position,
+            show_new_tab_label,
         } = self.settings
         else {
             return None;
@@ -764,7 +812,10 @@ impl ToolbarWidgetPopoverView {
                             accent,
                             cx,
                         )),
-                ),
+                )
+                .when(is_vertical, |el| {
+                    el.child(self.render_tab_new_button_label_row(show_new_tab_label, cx))
+                }),
         )
     }
 

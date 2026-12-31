@@ -912,6 +912,8 @@ fn palette_lists_repeatable_and_removed_items_with_unique_spacer_keys() {
             edge: PanelEdge::Top,
             auto_hide: false,
             items: vec![ToolbarItem::TabStrip, ToolbarItem::Spacer],
+            width_px: None,
+            full_height: false,
         },
         ChromePanelConfig {
             id: "url-bar".to_string(),
@@ -923,6 +925,8 @@ fn palette_lists_repeatable_and_removed_items_with_unique_spacer_keys() {
                 ToolbarItem::Spacer,
                 ToolbarItem::Separator,
             ],
+            width_px: None,
+            full_height: false,
         },
     ];
 
@@ -1170,6 +1174,8 @@ fn palette_drag_retains_dragged_unique_item_until_drop_preventing_mid_drag_row_j
             ToolbarItem::AddressBar,
             ToolbarItem::WindowControls,
         ],
+        width_px: None,
+        full_height: false,
     }];
     let before = available_palette_items_with_active_drag(&panels, true, None);
     assert_eq!(before.len(), 6);
@@ -1308,6 +1314,7 @@ impl gpui::Render for FlexRowLayoutProbe {
             let widths = self.widths.clone();
             let mut slot = match flex_spec {
                 ToolbarSlotFlex::Fixed => div().flex_shrink_0(),
+                ToolbarSlotFlex::EqualShare => div().flex_1().min_w_0(),
                 ToolbarSlotFlex::Grow {
                     weight,
                     min_width_px,
@@ -1498,4 +1505,245 @@ fn tab_strip_reclaims_space_from_flexible_spacers_when_tabs_overflow(
     assert!((w["f1"] - 28.0).abs() < 1.5, "got {w:?}");
     assert!((w["addr"] - 200.0).abs() < 1.5, "got {w:?}");
     assert!((w["tabs"] - 148.0).abs() < 1.5, "got {w:?}");
+}
+
+#[test]
+fn side_panel_seam_hit_testing_covers_left_and_right_viewport_reach() {
+    use crate::toolbar_drag::{NewPanelDropSlot, hit_test_panel_seam_slot};
+    use vetra_core::PanelEdge;
+
+    let left_panels = [(0.0, 240.0)];
+    // Viewport-facing right edge of a Left panel reaches 24px into the viewport.
+    assert_eq!(
+        hit_test_panel_seam_slot(PanelEdge::Left, &left_panels, 258.0, &[]),
+        Some(NewPanelDropSlot {
+            edge: PanelEdge::Left,
+            edge_slot_idx: 1,
+        })
+    );
+    assert_eq!(
+        hit_test_panel_seam_slot(PanelEdge::Left, &left_panels, 270.0, &[]),
+        None
+    );
+
+    let right_panels = [(760.0, 1000.0)];
+    // Viewport-facing left edge of a Right panel reaches 24px into the viewport.
+    assert_eq!(
+        hit_test_panel_seam_slot(PanelEdge::Right, &right_panels, 742.0, &[]),
+        Some(NewPanelDropSlot {
+            edge: PanelEdge::Right,
+            edge_slot_idx: 0,
+        })
+    );
+    assert_eq!(
+        hit_test_panel_seam_slot(PanelEdge::Right, &right_panels, 730.0, &[]),
+        None
+    );
+}
+
+#[test]
+fn panel_seam_hit_test_yields_to_existing_perpendicular_panels() {
+    use crate::toolbar_drag::{NewPanelDropSlot, hit_test_panel_seam_slot_2d};
+    use vetra_core::PanelEdge;
+
+    let left_panels = [(0.0, 240.0)];
+    let top_panel_rects = [(241.0, 0.0, 1200.0, 40.0), (241.0, 40.0, 1200.0, 80.0)];
+    // Dragging into the start of the top panel (right next to a full-height left panel) must NOT
+    // be hijacked by the left panel's 24px viewport-reach seam.
+    assert_eq!(
+        hit_test_panel_seam_slot_2d(
+            PanelEdge::Left,
+            &left_panels,
+            248.0,
+            20.0,
+            &top_panel_rects,
+            &[],
+        ),
+        None
+    );
+    // Below the top panels (over the web viewport), the left panel's seam still activates.
+    assert_eq!(
+        hit_test_panel_seam_slot_2d(
+            PanelEdge::Left,
+            &left_panels,
+            248.0,
+            200.0,
+            &top_panel_rects,
+            &[],
+        ),
+        Some(NewPanelDropSlot {
+            edge: PanelEdge::Left,
+            edge_slot_idx: 1,
+        })
+    );
+
+    // Symmetrically, a Top panel's bottom viewport-reach seam must not hijack drops near the top
+    // of a non-full-height Left panel.
+    let top_panels = [(0.0, 40.0), (40.0, 80.0)];
+    let side_panel_rects = [(0.0, 81.0, 240.0, 800.0)];
+    assert_eq!(
+        hit_test_panel_seam_slot_2d(
+            PanelEdge::Top,
+            &top_panels,
+            120.0,
+            92.0,
+            &side_panel_rects,
+            &[],
+        ),
+        None
+    );
+    assert_eq!(
+        hit_test_panel_seam_slot_2d(
+            PanelEdge::Top,
+            &top_panels,
+            400.0,
+            92.0,
+            &side_panel_rects,
+            &[],
+        ),
+        Some(NewPanelDropSlot {
+            edge: PanelEdge::Top,
+            edge_slot_idx: 2,
+        })
+    );
+}
+
+#[test]
+fn removing_leading_flexible_spacer_cancels_pending_negative_slide_offset() {
+    use crate::toolbar_drag::{
+        ToolbarItemKey, ToolbarSlideOffset, predict_toolbar_slot_lefts_by_key,
+    };
+    use vetra_core::ToolbarItem;
+
+    let k_flex = ToolbarItemKey {
+        item: ToolbarItem::FlexibleSpacer,
+        occurrence: 0,
+    };
+    let k_back = ToolbarItemKey {
+        item: ToolbarItem::Back,
+        occurrence: 0,
+    };
+    let k_reload = ToolbarItemKey {
+        item: ToolbarItem::Reload,
+        occurrence: 0,
+    };
+    let gap = 6.0_f32;
+    // After FlexibleSpacer (200px) swapped before Back (34px), Back moved from 249 -> 455
+    // and still carries an in-flight negative slide offset (-180px, visually at 275px).
+    let bounds_with_flex = [
+        (k_flex, 249.0, 200.0),
+        (k_back, 455.0, 34.0),
+        (k_reload, 495.0, 34.0),
+    ];
+    let mut back_slide = ToolbarSlideOffset {
+        x: -180.0,
+        ..ToolbarSlideOffset::default()
+    };
+
+    // Removing FlexibleSpacer predicts Back returning to 249.0 (+206px delta), which cancels the
+    // negative offset to +26px so Back stays visually at 275px instead of flying left to 69px.
+    let predicted = predict_toolbar_slot_lefts_by_key(&[k_back, k_reload], &bounds_with_flex, gap);
+    let (_, new_back_left, _) = predicted
+        .iter()
+        .copied()
+        .find(|(k, _, _)| *k == k_back)
+        .expect("back predicted");
+    let delta = 455.0 - new_back_left;
+    back_slide.add_delta(delta);
+    assert!((new_back_left - 249.0).abs() < 0.01);
+    assert!(
+        (new_back_left + back_slide.x - 275.0).abs() < 0.01,
+        "visual position must remain continuous at 275px, got {}",
+        new_back_left + back_slide.x
+    );
+}
+
+#[test]
+fn vertical_toolbar_2d_insert_and_reorder_handle_rows_and_columns() {
+    use crate::toolbar_drag::{
+        ToolbarItemKey, compute_vertical_toolbar_insert_index_by_key,
+        compute_vertical_toolbar_reorder_by_key,
+    };
+    use vetra_core::ToolbarItem;
+
+    let k_back = ToolbarItemKey {
+        item: ToolbarItem::Back,
+        occurrence: 0,
+    };
+    let k_fwd = ToolbarItemKey {
+        item: ToolbarItem::Forward,
+        occurrence: 0,
+    };
+    let k_addr = ToolbarItemKey {
+        item: ToolbarItem::AddressBar,
+        occurrence: 0,
+    };
+    let k_tabs = ToolbarItemKey {
+        item: ToolbarItem::TabStrip,
+        occurrence: 0,
+    };
+    let keys = [k_back, k_fwd, k_addr, k_tabs];
+    // Row 0: Back (0..100, y=0..30), Forward (106..206, y=0..30)
+    // Row 1: AddressBar (0..206, y=36..66)
+    // Row 2: TabStrip (0..206, y=72..400)
+    let bounds = [
+        (k_back, 0.0, 0.0, 100.0, 30.0),
+        (k_fwd, 106.0, 0.0, 100.0, 30.0),
+        (k_addr, 0.0, 36.0, 206.0, 30.0),
+        (k_tabs, 0.0, 72.0, 206.0, 328.0),
+    ];
+
+    assert_eq!(
+        compute_vertical_toolbar_insert_index_by_key(&keys, 20.0, 15.0, &bounds),
+        0
+    );
+    assert_eq!(
+        compute_vertical_toolbar_insert_index_by_key(&keys, 120.0, 15.0, &bounds),
+        1
+    );
+    assert_eq!(
+        compute_vertical_toolbar_insert_index_by_key(&keys, 80.0, 50.0, &bounds),
+        2
+    );
+    assert_eq!(
+        compute_vertical_toolbar_insert_index_by_key(&keys, 150.0, 390.0, &bounds),
+        4
+    );
+
+    // Dragging AddressBar above row 0 moves it to index 0.
+    let (next, new_idx) =
+        compute_vertical_toolbar_reorder_by_key(&keys, 2, 40.0, 10.0, &bounds).expect("reorder");
+    assert_eq!(new_idx, 0);
+    assert_eq!(next[0], k_addr);
+}
+
+#[test]
+fn customize_scrim_4_edges_excludes_left_and_right_side_panels() {
+    use super::super::compute_customize_scrim_geometry_4_edges;
+    use crate::fullscreen_anim::PhysicalRect;
+    use crate::platform::ModalScrimGeometry;
+
+    let full = ModalScrimGeometry {
+        rect: PhysicalRect {
+            left: 100,
+            top: 50,
+            width: 1000,
+            height: 800,
+        },
+        top_radius_px: 8.0,
+        bottom_radius_px: 8.0,
+    };
+    let scrim =
+        compute_customize_scrim_geometry_4_edges(full, 120, Some(810), Some(340), Some(900));
+    assert_eq!(
+        scrim.rect,
+        PhysicalRect {
+            left: 340,
+            top: 120,
+            width: 560,
+            height: 690,
+        }
+    );
+    assert_eq!(scrim.top_radius_px, 0.0);
+    assert_eq!(scrim.bottom_radius_px, 0.0);
 }

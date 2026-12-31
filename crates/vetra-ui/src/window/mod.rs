@@ -64,7 +64,8 @@ use crate::platform::{
     apply_background_test_window_fullscreen, apply_hidden_test_window_bounds, apply_window_z_order,
     bring_restarted_window_to_front, capture_cursor_screen_pos,
     clear_staged_customize_overlay_sync, client_point_to_screen_px,
-    compute_customize_scrim_geometry, configure_drag_ghost_hwnd,
+    compute_customize_scrim_geometry, compute_customize_scrim_geometry_4_edges,
+    configure_drag_ghost_hwnd, configure_edge_hints_overlay_hwnd,
     configure_frameless_popup_menu_hwnd_hidden, configure_owned_floating_panel_hwnd_hidden,
     configure_owned_modal_dialog_hwnd, destroy_dimming_scrim_hwnd, ensure_dimming_scrim_hwnd,
     ensure_initial_window_maximized, ensure_initial_window_minimized,
@@ -110,8 +111,6 @@ use crate::tab_layout::{
     sync_active_tab_to_engine, tab_icon_slot,
 };
 use crate::text_input::{TextInputController, TextInputKeyOutcome};
-#[cfg(test)]
-use crate::toolbar_drag::available_palette_items;
 use crate::toolbar_drag::{
     ChromePanel, CrossfadeGhost, NewPanelDropSlot, PANEL_SEAM_DRAG_MIN_DY_PX, PaletteDragState,
     TOOLBAR_CROSSFADE_DURATION, TOOLBAR_DRAG_THRESHOLD_PX, ToolbarDragDropTarget, ToolbarDragState,
@@ -119,11 +118,13 @@ use crate::toolbar_drag::{
     collect_panel_seam_positions, compute_toolbar_insert_index_by_key,
     compute_toolbar_reorder_by_key, compute_toolbar_sync_slide_deltas,
     detect_single_moved_strip_item, detect_single_moved_toolbar_item, global_panel_keys_for,
-    hit_test_panel_seam_slot, is_redundant_new_panel_slot, is_toolbar_layout_default,
+    hit_test_panel_seam_slot_2d, is_redundant_new_panel_slot, is_toolbar_layout_default,
     predict_toolbar_panel_sync_lefts, predict_toolbar_slot_lefts_by_key,
     resolve_toolbar_drag_drop_target, resolve_toolbar_item_resting_x, toolbar_crossfade_progress,
     toolbar_customize_pulse,
 };
+#[cfg(test)]
+use crate::toolbar_drag::{available_palette_items, hit_test_panel_seam_slot};
 use crate::window_placement::{
     BrowserWindowOptionsSpec, DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, PreFullscreenGeometry,
     ResolvedInitialWindow, ViewportTransitionGuard, browser_window_options,
@@ -167,13 +168,14 @@ use vetra_engine::{
 
 use crate::dialogs::{
     CLOSE_CONFIRM_DIALOG_HEIGHT, CLOSE_CONFIRM_DIALOG_WIDTH, CloseConfirmDialogView,
-    CustomizePaletteLayout, CustomizeToolbarBarView, FULLSCREEN_TOAST_HEIGHT, FullscreenToastView,
-    MENU_POPUP_HEIGHT, MenuButtonIconConfig, MenuPopupView, ModalConfirmActionSpec,
-    ModalConfirmPlacement, ModalConfirmSpec, ModalOverlayDriver, NavHistoryDirection,
-    NavHistoryMenuAction, NavHistoryMenuEntry, NavHistoryMenuView, PageContextMenuView,
-    PageSubmenuEvent, SubmenuEntry, SubmenuItemSpec, SubmenuPopupView, TabContextAction,
-    TabContextMenuFlags, TabContextMenuView, TabMoveWindowTarget, TabSubmenuEvent,
-    ToolbarContextMenuView, ToolbarDragGhostView, ToolbarPanelMenuSpec, ToolbarReloadActionSpec,
+    CustomizePaletteLayout, CustomizeToolbarBarView, EmptyEdgeHintSnapshot,
+    EmptyEdgeHintsOverlayView, FULLSCREEN_TOAST_HEIGHT, FullscreenToastView, MENU_POPUP_HEIGHT,
+    MenuButtonIconConfig, MenuPopupView, ModalConfirmActionSpec, ModalConfirmPlacement,
+    ModalConfirmSpec, ModalOverlayDriver, NavHistoryDirection, NavHistoryMenuAction,
+    NavHistoryMenuEntry, NavHistoryMenuView, PageContextMenuView, PageSubmenuEvent, SubmenuEntry,
+    SubmenuItemSpec, SubmenuPopupView, TabContextAction, TabContextMenuFlags, TabContextMenuView,
+    TabMoveWindowTarget, TabSubmenuEvent, ToolbarContextMenuKind, ToolbarContextMenuView,
+    ToolbarDragGhostView, ToolbarPanelMenuSpec, ToolbarReloadActionSpec,
     ToolbarWidgetPopoverCallbacks, ToolbarWidgetPopoverView, ToolbarWidgetSettingsState,
     WIDGET_POPOVER_GAP_BELOW_ITEM_PX, clamp_context_menu_origin, clamp_submenu_origin,
     compute_customize_palette_layout, compute_modal_confirm_layout,
@@ -512,7 +514,7 @@ fn resolve_tab_leading_visual(
     has_decoded_favicon: bool,
 ) -> TabLeadingVisual {
     match tab.internal_page() {
-        Some(InternalPage::NewTab) => TabLeadingVisual::Internal(IconGlyph::Plus),
+        Some(InternalPage::NewTab) => TabLeadingVisual::Internal(IconGlyph::File),
         Some(InternalPage::History) => TabLeadingVisual::Internal(IconGlyph::History),
         Some(InternalPage::Downloads) => TabLeadingVisual::Internal(IconGlyph::Download),
         Some(InternalPage::Settings(_)) => TabLeadingVisual::Internal(IconGlyph::Settings),
@@ -724,6 +726,89 @@ fn next_top_edge_state(
     };
     let keep_bottom = expanded_chrome_bottom_y.max(TOP_EDGE_REVEAL_Y);
     (0.0..client_width.max(1.0)).contains(&x) && (-TOP_EDGE_KEEP_SLOP_Y..=keep_bottom).contains(&y)
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(in crate::window) struct EdgeHoverState {
+    pub(in crate::window) near_left: bool,
+    pub(in crate::window) near_right: bool,
+    pub(in crate::window) near_bottom: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(in crate::window) struct SideAndBottomEdgeGeometry {
+    pub(in crate::window) viewport_width: f32,
+    pub(in crate::window) viewport_height: f32,
+    pub(in crate::window) top_chrome_bottom_y: f32,
+    pub(in crate::window) bottom_chrome_top_y: Option<f32>,
+    pub(in crate::window) real_bottom_chrome_top_y: Option<f32>,
+    pub(in crate::window) left_chrome_right_x: Option<f32>,
+    pub(in crate::window) right_chrome_left_x: Option<f32>,
+    pub(in crate::window) left_full_height: bool,
+    pub(in crate::window) right_full_height: bool,
+}
+
+pub(in crate::window) fn compute_side_and_bottom_edge_hover(
+    prev: EdgeHoverState,
+    pointer: Option<(f32, f32)>,
+    geom: SideAndBottomEdgeGeometry,
+    menu_popup_open: bool,
+) -> EdgeHoverState {
+    let Some((px_x, py)) = pointer else {
+        return EdgeHoverState {
+            near_left: prev.near_left && menu_popup_open,
+            near_right: prev.near_right && menu_popup_open,
+            near_bottom: prev.near_bottom && menu_popup_open,
+        };
+    };
+    let side_top = geom.top_chrome_bottom_y.max(0.0);
+    let side_bottom = geom
+        .real_bottom_chrome_top_y
+        .unwrap_or(geom.viewport_height)
+        .max(side_top);
+    let in_full_height_band = py >= -2.0 && py <= geom.viewport_height + 2.0;
+    let in_side_band = py >= side_top && py <= side_bottom;
+    let in_left_band = if geom.left_full_height {
+        in_full_height_band
+    } else {
+        in_side_band
+    };
+    let in_right_band = if geom.right_full_height {
+        in_full_height_band
+    } else {
+        in_side_band
+    };
+
+    let left_threshold = geom
+        .left_chrome_right_x
+        .map_or(10.0, |right| (right + 4.0).max(10.0));
+    let near_left = (prev.near_left && menu_popup_open)
+        || (in_left_band && px_x >= -2.0 && px_x <= left_threshold);
+
+    let right_threshold = geom
+        .right_chrome_left_x
+        .map_or((geom.viewport_width - 10.0).max(0.0), |left| {
+            (left - 4.0).max(0.0)
+        });
+    let near_right = (prev.near_right && menu_popup_open)
+        || (in_right_band && px_x >= right_threshold && px_x <= geom.viewport_width + 2.0);
+
+    let bottom_threshold = geom
+        .bottom_chrome_top_y
+        .map_or((geom.viewport_height - 10.0).max(0.0), |top| {
+            (top - 4.0).max(0.0)
+        });
+    let near_bottom = (prev.near_bottom && menu_popup_open)
+        || (py >= bottom_threshold
+            && py <= geom.viewport_height + 2.0
+            && px_x >= -2.0
+            && px_x <= geom.viewport_width + 2.0);
+
+    EdgeHoverState {
+        near_left,
+        near_right,
+        near_bottom,
+    }
 }
 
 fn emit_script_log(level: ScriptLogLevel, message: &str) {
