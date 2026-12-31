@@ -215,8 +215,10 @@ unsafe fn position_popup_hwnd(
 
     unsafe {
         if placement.background_test {
-            let (bg_x, bg_y) = if matches!(kind, PopupHwndKind::OwnedFloatingPanel { .. })
-                && placement.target_x_px <= -10_000
+            let (bg_x, bg_y) = if matches!(
+                kind,
+                PopupHwndKind::OwnedFloatingPanel { .. } | PopupHwndKind::OwnedModalDialog { .. }
+            ) && placement.target_x_px <= -10_000
                 && placement.target_y_px <= -10_000
             {
                 (placement.target_x_px, placement.target_y_px)

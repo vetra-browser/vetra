@@ -11,5 +11,5 @@ pub use events::{
     PermissionPromptResponse, PopupWindowSpec, ViewportRect,
 };
 pub use host::HostEngine;
-pub use stub::StubEngine;
+pub use stub::{StubEngine, StubFindRequest};
 pub use wake::PumpWakeSignal;

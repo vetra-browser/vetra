@@ -65,65 +65,55 @@ impl VetraWindow {
         if let Some(js_dlg) = self.js_dialogs.window {
             let _ = js_dlg.update(cx, |view, _win, cx| view.set_palette(&palette, cx));
         }
+        if let Some(fb) = self.find_bar.window {
+            let _ = fb.update(cx, |view, _win, cx| view.set_palette(&palette, cx));
+        }
         self.sync_address_suggestions_palette(&palette, cx);
     }
 
+    fn sync_main_menu_shortcut_hints(&self, cx: &mut Context<Self>) {
+        let Some(menu) = self.main_menu.window else {
+            return;
+        };
+        let hint = |action| {
+            self.settings
+                .shortcuts
+                .primary_display(action)
+                .map(SharedString::from)
+        };
+        let new_window_hint = hint(ShortcutAction::NewWindow);
+        let new_anonymous_window_hint = hint(ShortcutAction::NewAnonymousWindow);
+        let open_file_hint = hint(ShortcutAction::OpenFile);
+        let find_in_page_hint = hint(ShortcutAction::FindInPage);
+        let history_hint = hint(ShortcutAction::OpenHistory);
+        let settings_hint = hint(ShortcutAction::OpenSettings);
+        let close_window_hint = hint(ShortcutAction::CloseWindow);
+        let restart_hint = hint(ShortcutAction::RestartApp);
+        let exit_hint = hint(ShortcutAction::ExitApp);
+        let _ = menu.update(cx, |view, _win, cx| {
+            view.set_new_window_hint(new_window_hint, cx);
+            view.set_new_anonymous_window_hint(new_anonymous_window_hint, cx);
+            view.set_open_file_hint(open_file_hint, cx);
+            view.set_find_in_page_hint(find_in_page_hint, cx);
+            view.set_close_window_hint(close_window_hint, cx);
+            view.set_history_hint(history_hint, cx);
+            view.set_settings_hint(settings_hint, cx);
+            view.set_restart_hint(restart_hint, cx);
+            view.set_exit_hint(exit_hint, cx);
+        });
+    }
+
     pub(super) fn sync_dialog_shortcut_hints(&mut self, cx: &mut Context<Self>) {
-        let new_window_hint = self
-            .settings
-            .shortcuts
-            .primary_display(ShortcutAction::NewWindow)
-            .map(SharedString::from);
-        let new_anonymous_window_hint = self
-            .settings
-            .shortcuts
-            .primary_display(ShortcutAction::NewAnonymousWindow)
-            .map(SharedString::from);
-        let open_file_hint = self
-            .settings
-            .shortcuts
-            .primary_display(ShortcutAction::OpenFile)
-            .map(SharedString::from);
-        let history_hint = self
-            .settings
-            .shortcuts
-            .primary_display(ShortcutAction::OpenHistory)
-            .map(SharedString::from);
-        let settings_hint = self
-            .settings
-            .shortcuts
-            .primary_display(ShortcutAction::OpenSettings)
-            .map(SharedString::from);
-        let close_window_hint = self
-            .settings
-            .shortcuts
-            .primary_display(ShortcutAction::CloseWindow)
-            .map(SharedString::from);
-        let restart_hint = self
-            .settings
-            .shortcuts
-            .primary_display(ShortcutAction::RestartApp)
-            .map(SharedString::from);
-        let exit_hint = self
-            .settings
-            .shortcuts
-            .primary_display(ShortcutAction::ExitApp)
-            .map(SharedString::from);
-        if let Some(menu) = self.main_menu.window {
-            let _ = menu.update(cx, |view, _win, cx| {
-                view.set_new_window_hint(new_window_hint, cx);
-                view.set_new_anonymous_window_hint(new_anonymous_window_hint, cx);
-                view.set_open_file_hint(open_file_hint, cx);
-                view.set_close_window_hint(close_window_hint, cx);
-                view.set_history_hint(history_hint, cx);
-                view.set_settings_hint(settings_hint, cx);
-                view.set_restart_hint(restart_hint, cx);
-                view.set_exit_hint(exit_hint, cx);
-            });
-        }
+        self.sync_main_menu_shortcut_hints(cx);
         let tab_hints = resolve_tab_context_menu_hints(&self.settings.shortcuts);
         if let Some(tab_menu) = self.tab_context_menu.window {
             let _ = tab_menu.update(cx, |view, _win, cx| view.set_hints(tab_hints, cx));
+        }
+        let find_bar_hints = self.find_bar_shortcut_hints();
+        if let Some(find_bar) = self.find_bar.window {
+            let _ = find_bar.update(cx, |view, _win, cx| {
+                view.set_shortcut_hints(find_bar_hints, cx);
+            });
         }
         if let Some(tab_sub) = self.tab_context_menu.submenu_window {
             let move_hints = resolve_tab_move_submenu_hints(&self.settings.shortcuts);
@@ -484,6 +474,16 @@ impl VetraWindow {
         self.blur_active_settings_inputs();
         self.address.focus_select_all(Instant::now());
         self.set_js_dialog_chrome_focus_override(true, cx);
+        let parent_hwnd_raw = self.window_hwnd.load(Ordering::Relaxed);
+        let find_hwnd = self.find_bar.hwnd;
+        if find_hwnd != 0 && parent_hwnd_raw != 0 {
+            let bg_test = is_background_test_mode();
+            cx.foreground_executor()
+                .spawn(async move {
+                    focus_owner_from_modal_popup_hwnd(parent_hwnd_raw, find_hwnd, bg_test);
+                })
+                .detach();
+        }
         self.focus_handle.focus(window, cx);
         self.sync_engine_keyboard_focus_claim();
         let _ = self.engine.focus_host();
@@ -550,7 +550,9 @@ impl VetraWindow {
                     self.suppress_selected_address_suggestion(cx);
                 }
             }
-            ShortcutAction::FindInPage => self.focus_active_internal_page_search(window, cx),
+            ShortcutAction::FindInPage => self.trigger_find_in_page(true, window, cx),
+            ShortcutAction::FindNext => self.step_find_in_page(true, window, cx),
+            ShortcutAction::FindPrevious => self.step_find_in_page(false, window, cx),
             ShortcutAction::ZoomIn => {
                 self.step_active_tab_zoom(true, cx);
             }
@@ -728,7 +730,11 @@ impl VetraWindow {
         true
     }
 
-    fn focus_active_internal_page_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn focus_active_internal_page_search(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(page) = self
             .state
             .active_tab()
@@ -927,6 +933,10 @@ impl VetraWindow {
         }
         if self.tab_strip.drag.is_some() {
             self.finish_tab_drag(cx);
+            return true;
+        }
+        if self.is_find_bar_open(cx) {
+            self.close_active_find_bar(true, cx);
             return true;
         }
         false

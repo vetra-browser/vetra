@@ -283,6 +283,8 @@ pub enum ShortcutAction {
     FocusAddressBar,
     DeleteAddressSuggestion,
     FindInPage,
+    FindNext,
+    FindPrevious,
     ZoomIn,
     ZoomOut,
     ResetZoom,
@@ -350,6 +352,8 @@ impl ShortcutAction {
         Self::ReloadTab,
         Self::ReloadTabIgnoreCache,
         Self::FindInPage,
+        Self::FindNext,
+        Self::FindPrevious,
         Self::ZoomIn,
         Self::ZoomOut,
         Self::ResetZoom,
@@ -397,6 +401,8 @@ impl ShortcutAction {
             Self::ReloadTab
             | Self::ReloadTabIgnoreCache
             | Self::FindInPage
+            | Self::FindNext
+            | Self::FindPrevious
             | Self::ZoomIn
             | Self::ZoomOut
             | Self::ResetZoom => ShortcutGroup::Pages,
@@ -451,6 +457,8 @@ impl ShortcutAction {
             Self::FocusAddressBar => "focus_address_bar",
             Self::DeleteAddressSuggestion => "delete_address_suggestion",
             Self::FindInPage => "find_in_page",
+            Self::FindNext => "find_next",
+            Self::FindPrevious => "find_previous",
             Self::ZoomIn => "zoom_in",
             Self::ZoomOut => "zoom_out",
             Self::ResetZoom => "reset_zoom",
@@ -512,6 +520,8 @@ impl ShortcutAction {
             Self::FocusAddressBar => &["ctrl+l", "alt+d", "f6"],
             Self::DeleteAddressSuggestion => &["shift+delete"],
             Self::FindInPage => &["ctrl+f"],
+            Self::FindNext => &["f3", "ctrl+g"],
+            Self::FindPrevious => &["shift+f3", "ctrl+shift+g"],
             Self::ZoomIn => &["ctrl++", "ctrl+="],
             Self::ZoomOut => &["ctrl+-"],
             Self::ResetZoom => &["ctrl+0"],
@@ -554,7 +564,7 @@ impl ShortcutAction {
 
     #[must_use]
     pub const fn intercept_in_web_pages(self) -> bool {
-        !matches!(self, Self::FindInPage | Self::DeleteAddressSuggestion)
+        !matches!(self, Self::DeleteAddressSuggestion)
     }
 
     #[must_use]
@@ -580,6 +590,8 @@ impl ShortcutAction {
             Self::FocusAddressBar => s.shortcut_focus_address_bar,
             Self::DeleteAddressSuggestion => s.shortcut_delete_address_suggestion,
             Self::FindInPage => s.shortcut_find_in_page,
+            Self::FindNext => s.shortcut_find_next,
+            Self::FindPrevious => s.shortcut_find_previous,
             Self::ZoomIn => s.shortcut_zoom_in,
             Self::ZoomOut => s.shortcut_zoom_out,
             Self::ResetZoom => s.shortcut_reset_zoom,
@@ -1125,5 +1137,55 @@ mod tests {
             format_shortcut_display("ctrl+shift+/").as_deref(),
             Some("Ctrl+Shift+/")
         );
+    }
+
+    #[test]
+    fn find_in_page_shortcuts_have_expected_defaults_keys_and_interception() {
+        let defaults = ShortcutBindings::default();
+        assert_eq!(ShortcutAction::FindInPage.config_key(), "find_in_page");
+        assert_eq!(ShortcutAction::FindNext.config_key(), "find_next");
+        assert_eq!(ShortcutAction::FindPrevious.config_key(), "find_previous");
+        assert_eq!(ShortcutAction::FindInPage.group(), ShortcutGroup::Pages);
+        assert_eq!(ShortcutAction::FindNext.group(), ShortcutGroup::Pages);
+        assert_eq!(ShortcutAction::FindPrevious.group(), ShortcutGroup::Pages);
+        assert!(ShortcutAction::FindInPage.intercept_in_web_pages());
+        assert!(ShortcutAction::FindNext.intercept_in_web_pages());
+        assert!(ShortcutAction::FindPrevious.intercept_in_web_pages());
+
+        assert_eq!(
+            defaults.action_for_shortcut("Ctrl+F"),
+            Some(ShortcutAction::FindInPage)
+        );
+        assert_eq!(
+            defaults.action_for_shortcut("Ctrl+А"),
+            Some(ShortcutAction::FindInPage)
+        );
+        assert_eq!(
+            defaults.action_for_shortcut("F3"),
+            Some(ShortcutAction::FindNext)
+        );
+        assert_eq!(
+            defaults.action_for_shortcut("Ctrl+G"),
+            Some(ShortcutAction::FindNext)
+        );
+        assert_eq!(
+            defaults.action_for_shortcut("Ctrl+П"),
+            Some(ShortcutAction::FindNext)
+        );
+        assert_eq!(
+            defaults.action_for_shortcut("Shift+F3"),
+            Some(ShortcutAction::FindPrevious)
+        );
+        assert_eq!(
+            defaults.action_for_shortcut("Ctrl+Shift+G"),
+            Some(ShortcutAction::FindPrevious)
+        );
+        let intercepted = defaults.all_intercepted_canonical_shortcuts();
+        for sc in ["ctrl+f", "f3", "ctrl+g", "shift+f3", "ctrl+shift+g"] {
+            assert!(
+                intercepted.iter().any(|s| s == sc),
+                "expected {sc} to be intercepted on web pages"
+            );
+        }
     }
 }

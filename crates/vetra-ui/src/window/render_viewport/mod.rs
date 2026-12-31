@@ -93,6 +93,7 @@ impl VetraWindow {
         self.sync_window_fullscreen(window, cx);
         self.sync_permission_prompt_for_active_tab(window, cx);
         self.sync_js_dialog_for_active_tab(window, cx);
+        self.sync_find_bar_for_active_tab(window, cx);
         if !self.address.focused && self.is_address_suggestions_open(cx) {
             self.close_address_suggestions(false, cx);
         }

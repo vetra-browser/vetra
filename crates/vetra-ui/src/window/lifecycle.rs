@@ -839,12 +839,34 @@ impl VetraWindow {
                 self.handle_download_updated(&ev, window, cx);
                 true
             }
-            other => self.handle_engine_site_info_event(other, cx),
+            other => self.handle_engine_site_info_event(other, window, cx),
         }
     }
 
-    fn handle_engine_site_info_event(&mut self, ev: EngineEvent, cx: &mut Context<Self>) -> bool {
+    fn handle_engine_site_info_event(
+        &mut self,
+        ev: EngineEvent,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         match ev {
+            EngineEvent::FindResult {
+                tab_id,
+                count,
+                active_match_ordinal,
+                selection_rect,
+                final_update,
+            } => self.handle_engine_find_result(
+                tab_id,
+                crate::dialogs::FindBarMatchState {
+                    active_match: active_match_ordinal,
+                    total_matches: count,
+                    final_update,
+                },
+                selection_rect,
+                window,
+                cx,
+            ),
             EngineEvent::SecurityInfoChanged { tab_id, security } => {
                 self.handle_security_info_changed(tab_id, security, cx);
                 true
@@ -962,6 +984,7 @@ impl VetraWindow {
         if document_changed {
             self.clear_blocked_popups_for_tab(tab_id, cx);
             self.clear_tab_site_info_dirty(tab_id);
+            self.clear_find_bar_for_tab(tab_id, cx);
         }
         if updated {
             self.record_or_redirect_tab_visit(tab_id, url, Instant::now());

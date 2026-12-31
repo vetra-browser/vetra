@@ -29,6 +29,11 @@ struct SearchEngineSettingsCallbacks {
     delete: crate::widgets::ClickHandler,
     cancel_edit: crate::widgets::ClickHandler,
     save_edit: crate::widgets::ClickHandler,
+    toggle_find_bar_position_select: crate::widgets::ClickHandler,
+    dismiss_find_bar_position_select: crate::pages::SelectDismissHandler,
+    select_find_bar_position: crate::pages::FindBarPositionSelectHandler,
+    toggle_find_in_page_toggle_on_shortcut: crate::widgets::ClickHandler,
+    reset_find_in_page: crate::widgets::ClickHandler,
 }
 
 struct LinkClickSettingsCallbacks {
@@ -39,6 +44,24 @@ struct LinkClickSettingsCallbacks {
     reset_action: crate::pages::ResetLinkClickActionHandler,
     confirm_conflict: crate::widgets::ClickHandler,
     cancel_edit: crate::widgets::ClickHandler,
+}
+
+struct SiteSettingsCallbacks {
+    toggle_site_select: crate::pages::ToggleSiteSelectHandler,
+    dismiss_site_select: crate::pages::DismissSiteSelectHandler,
+    set_site_permission: crate::pages::SetSitePermissionHandler,
+    set_site_zoom: crate::pages::SetSiteZoomHandler,
+    remove_site_permissions: crate::pages::RemoveSitePermissionsHandler,
+    request_clear_all_site_permissions: crate::pages::ClearAllSitePermissionsHandler,
+    set_default_permission: crate::pages::SetDefaultPermissionHandler,
+    set_default_zoom: crate::pages::SetDefaultZoomHandler,
+    reset_default_permissions: crate::pages::ResetDefaultPermissionsHandler,
+    toggle_add_site_form: crate::widgets::ClickHandler,
+    add_site_mouse_down: crate::widgets::TextInputMouseDownHandler,
+    clear_add_site: crate::widgets::ClickHandler,
+    submit_add_site: crate::widgets::ClickHandler,
+    toggle_site_expanded: crate::pages::ToggleSiteExpandedHandler,
+    toggle_default_group_expanded: crate::pages::ToggleDefaultGroupExpandedHandler,
 }
 
 struct TabSettingsCallbacks {
@@ -155,6 +178,11 @@ impl VetraWindow {
             smooth_scroll: st.settings_smooth_scroll.clone(),
             overlay_scrollbars: self.prefers_overlay_scrollbars,
             language_select_open: self.select_state.is_open("setting-language-select"),
+            find_bar_position: s.find_bar_position,
+            find_bar_position_select_open: self
+                .select_state
+                .is_open("setting-find-bar-position-select"),
+            find_in_page_toggle_on_shortcut: s.find_in_page_toggle_on_shortcut,
             history_retention_select_open: self
                 .select_state
                 .is_open("setting-history-retention-select"),
@@ -878,6 +906,38 @@ impl VetraWindow {
         self.reset_default_permissions_from_settings(cx);
     }
 
+    fn handle_select_find_bar_position(
+        &mut self,
+        position: vetra_core::FindBarPosition,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_state.dismiss();
+        self.set_find_bar_position(position, cx);
+    }
+
+    fn toggle_find_pos_sel(
+        &mut self,
+        _: &gpui::ClickEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.cancel_active_shortcut_recording();
+        self.select_state.toggle("setting-find-bar-position-select");
+        cx.notify();
+    }
+
+    fn toggle_find_shortcut_close(
+        &mut self,
+        _: &gpui::ClickEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_find_in_page_toggle_on_shortcut(
+            !self.settings.find_in_page_toggle_on_shortcut,
+            cx,
+        );
+    }
+
     fn toggle_addr_hist_sugg(
         &mut self,
         _: &gpui::ClickEvent,
@@ -1190,6 +1250,13 @@ impl VetraWindow {
             delete: box_cb(cx, Self::on_cfg_del_se),
             cancel_edit: box_cb(cx, Self::on_cfg_cancel_se),
             save_edit: box_cb(cx, Self::on_cfg_save_se),
+            toggle_find_bar_position_select: box_cb(cx, Self::toggle_find_pos_sel),
+            dismiss_find_bar_position_select: box_cb(cx, Self::on_cfg_dismiss_sel),
+            select_find_bar_position: rc_cb(cx, |w, &pos, _, cx| {
+                w.handle_select_find_bar_position(pos, cx);
+            }),
+            toggle_find_in_page_toggle_on_shortcut: box_cb(cx, Self::toggle_find_shortcut_close),
+            reset_find_in_page: box_cb(cx, |w, _, _, cx| w.reset_find_in_page_settings(cx)),
         }
     }
 
@@ -1215,11 +1282,36 @@ impl VetraWindow {
         }
     }
 
+    fn build_site_settings_callbacks(cx: &mut Context<Self>) -> SiteSettingsCallbacks {
+        SiteSettingsCallbacks {
+            toggle_site_select: rc_cb(cx, Self::handle_toggle_site_select),
+            dismiss_site_select: rc_cb(cx, Self::on_cfg_dismiss_sel),
+            set_site_permission: rc_cb(cx, Self::on_cfg_site_perm),
+            set_site_zoom: rc_cb(cx, Self::on_cfg_site_zoom),
+            remove_site_permissions: rc_cb(cx, Self::on_cfg_rm_site),
+            request_clear_all_site_permissions: rc_cb(cx, Self::on_cfg_clear_sites),
+            set_default_permission: rc_cb(cx, |w, &(p, pol), _, cx| {
+                w.handle_set_default_permission(p, pol, cx);
+            }),
+            set_default_zoom: rc_cb(cx, |w, &pct, _, cx| w.handle_set_default_zoom(pct, cx)),
+            reset_default_permissions: rc_cb(cx, Self::on_cfg_reset_def_perms),
+            toggle_add_site_form: box_cb(cx, |w, _, win, cx| w.toggle_add_site_form(win, cx)),
+            add_site_mouse_down: box_cb(cx, Self::handle_add_site_mouse_down),
+            clear_add_site: box_cb(cx, |w, _, _, cx| w.handle_clear_add_site(cx)),
+            submit_add_site: box_cb(cx, |w, _, _, cx| w.submit_add_site(cx)),
+            toggle_site_expanded: rc_cb(cx, Self::on_cfg_site_exp),
+            toggle_default_group_expanded: rc_cb(cx, |w, &g, _, cx| {
+                w.toggle_default_group_expanded(g, cx);
+            }),
+        }
+    }
+
     fn build_settings_page_actions(cx: &mut Context<Self>) -> SettingsPageActions {
         let se = Self::build_search_engine_settings_callbacks(cx);
         let addr = Self::build_address_bar_settings_callbacks(cx);
         let tabs = Self::build_tab_settings_callbacks(cx);
         let lc = Self::build_link_click_settings_callbacks(cx);
+        let sites = Self::build_site_settings_callbacks(cx);
         SettingsPageActions {
             select_section: rc_cb(cx, |w, &(s, d), win, cx| {
                 w.handle_settings_select_section(s, d, win, cx);
@@ -1238,6 +1330,11 @@ impl VetraWindow {
             delete_search_engine: se.delete,
             cancel_search_engine_edit: se.cancel_edit,
             save_search_engine_edit: se.save_edit,
+            toggle_find_bar_position_select: se.toggle_find_bar_position_select,
+            dismiss_find_bar_position_select: se.dismiss_find_bar_position_select,
+            select_find_bar_position: se.select_find_bar_position,
+            toggle_find_in_page_toggle_on_shortcut: se.toggle_find_in_page_toggle_on_shortcut,
+            reset_find_in_page: se.reset_find_in_page,
             toggle_address_bar_history_suggestions: addr.history_suggestions,
             toggle_address_bar_inline_autocomplete: addr.inline_autocomplete,
             toggle_address_bar_search_suggestions: addr.search_suggestions,
@@ -1294,25 +1391,21 @@ impl VetraWindow {
             toggle_numbered_shortcuts: box_cb(cx, Self::on_cfg_num_sc),
             restart_app: box_cb(cx, |w, _, win, cx| w.restart_app(win, cx)),
             open_settings_file: box_cb(cx, |w, _, _, cx| w.reveal_settings_file(cx)),
-            toggle_site_select: rc_cb(cx, Self::handle_toggle_site_select),
-            dismiss_site_select: rc_cb(cx, Self::on_cfg_dismiss_sel),
-            set_site_permission: rc_cb(cx, Self::on_cfg_site_perm),
-            set_site_zoom: rc_cb(cx, Self::on_cfg_site_zoom),
-            remove_site_permissions: rc_cb(cx, Self::on_cfg_rm_site),
-            request_clear_all_site_permissions: rc_cb(cx, Self::on_cfg_clear_sites),
-            set_default_permission: rc_cb(cx, |w, &(p, pol), _, cx| {
-                w.handle_set_default_permission(p, pol, cx);
-            }),
-            set_default_zoom: rc_cb(cx, |w, &pct, _, cx| w.handle_set_default_zoom(pct, cx)),
-            reset_default_permissions: rc_cb(cx, Self::on_cfg_reset_def_perms),
-            toggle_add_site_form: box_cb(cx, |w, _, win, cx| w.toggle_add_site_form(win, cx)),
-            add_site_mouse_down: box_cb(cx, Self::handle_add_site_mouse_down),
-            clear_add_site: box_cb(cx, |w, _, _, cx| w.handle_clear_add_site(cx)),
-            submit_add_site: box_cb(cx, |w, _, _, cx| w.submit_add_site(cx)),
-            toggle_site_expanded: rc_cb(cx, Self::on_cfg_site_exp),
-            toggle_default_group_expanded: rc_cb(cx, |w, &g, _, cx| {
-                w.toggle_default_group_expanded(g, cx);
-            }),
+            toggle_site_select: sites.toggle_site_select,
+            dismiss_site_select: sites.dismiss_site_select,
+            set_site_permission: sites.set_site_permission,
+            set_site_zoom: sites.set_site_zoom,
+            remove_site_permissions: sites.remove_site_permissions,
+            request_clear_all_site_permissions: sites.request_clear_all_site_permissions,
+            set_default_permission: sites.set_default_permission,
+            set_default_zoom: sites.set_default_zoom,
+            reset_default_permissions: sites.reset_default_permissions,
+            toggle_add_site_form: sites.toggle_add_site_form,
+            add_site_mouse_down: sites.add_site_mouse_down,
+            clear_add_site: sites.clear_add_site,
+            submit_add_site: sites.submit_add_site,
+            toggle_site_expanded: sites.toggle_site_expanded,
+            toggle_default_group_expanded: sites.toggle_default_group_expanded,
         }
     }
 

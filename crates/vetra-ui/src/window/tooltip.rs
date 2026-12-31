@@ -14,6 +14,7 @@ pub(super) struct ChromeTooltipSpec {
     pub(super) label: SharedString,
     pub(super) shortcut: Option<SharedString>,
     pub(super) anchor_bounds: Bounds<Pixels>,
+    pub(super) anchor_hwnd: usize,
 }
 
 #[derive(Default)]
@@ -114,6 +115,34 @@ impl VetraWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let anchor_hwnd = raw_window_hwnd_usize(window);
+        self.set_chrome_tooltip_hover_for_hwnd(
+            key,
+            hovered,
+            label,
+            shortcut,
+            anchor_bounds,
+            anchor_hwnd,
+            window,
+            cx,
+        );
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "hover handler receives tooltip identity, text, shortcut, anchor, HWND, and GPUI handles"
+    )]
+    pub(super) fn set_chrome_tooltip_hover_for_hwnd(
+        &mut self,
+        key: &SharedString,
+        hovered: bool,
+        label: SharedString,
+        shortcut: Option<SharedString>,
+        anchor_bounds: Option<Bounds<Pixels>>,
+        anchor_hwnd: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !hovered {
             if self
                 .chrome_tooltip
@@ -133,22 +162,27 @@ impl VetraWindow {
             return;
         };
 
+        let resolved_anchor_hwnd = if anchor_hwnd != 0 {
+            anchor_hwnd
+        } else {
+            raw_window_hwnd_usize(window)
+        };
         let spec = ChromeTooltipSpec {
             key: key.clone(),
             label,
             shortcut,
             anchor_bounds,
+            anchor_hwnd: resolved_anchor_hwnd,
         };
-        let parent_hwnd = raw_window_hwnd_usize(window);
         let scale = window.scale_factor();
         self.chrome_tooltip.active_anchor_screen_px = client_point_to_screen_px(
-            parent_hwnd,
+            resolved_anchor_hwnd,
             f32::from(anchor_bounds.origin.x),
             f32::from(anchor_bounds.origin.y),
             scale,
         )
         .zip(client_point_to_screen_px(
-            parent_hwnd,
+            resolved_anchor_hwnd,
             f32::from(anchor_bounds.right()),
             f32::from(anchor_bounds.bottom()),
             scale,
@@ -222,7 +256,11 @@ impl VetraWindow {
         window: &Window,
         cx: &App,
     ) -> (i32, i32, f32) {
-        let parent_hwnd = raw_window_hwnd_usize(window);
+        let anchor_hwnd = if spec.anchor_hwnd != 0 {
+            spec.anchor_hwnd
+        } else {
+            raw_window_hwnd_usize(window)
+        };
         let scale = window.scale_factor();
         let width_logical =
             measure_chrome_tooltip_width(spec.label.as_ref(), spec.shortcut.as_deref(), window);
@@ -236,7 +274,7 @@ impl VetraWindow {
 
         let parent_bounds = window.bounds();
         let (anchor_cx_px, anchor_bottom_px) = client_point_to_screen_px(
-            parent_hwnd,
+            anchor_hwnd,
             f32::from(spec.anchor_bounds.center().x),
             f32::from(spec.anchor_bounds.bottom()),
             scale,

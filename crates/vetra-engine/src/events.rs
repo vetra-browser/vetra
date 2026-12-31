@@ -219,6 +219,13 @@ pub enum EngineEvent {
         tab_id: TabId,
         zoom_percent: u16,
     },
+    FindResult {
+        tab_id: TabId,
+        count: usize,
+        active_match_ordinal: usize,
+        selection_rect: Option<(i32, i32, i32, i32)>,
+        final_update: bool,
+    },
     SecurityInfoChanged {
         tab_id: TabId,
         security: TabSecurityInfo,

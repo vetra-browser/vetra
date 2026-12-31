@@ -243,6 +243,9 @@ fn sample_settings_page_data(
         smooth_scroll: new_smooth_scroll_handle(),
         overlay_scrollbars: false,
         language_select_open: false,
+        find_bar_position: vetra_core::FindBarPosition::default(),
+        find_bar_position_select_open: false,
+        find_in_page_toggle_on_shortcut: false,
         history_retention_select_open: false,
         idle_unload_select_open: false,
         close_tab_activation_select_open: false,
@@ -325,6 +328,11 @@ fn noop_settings_page_actions() -> SettingsPageActions {
         delete_search_engine: Box::new(|_, _, _| {}),
         cancel_search_engine_edit: Box::new(|_, _, _| {}),
         save_search_engine_edit: Box::new(|_, _, _| {}),
+        toggle_find_bar_position_select: Box::new(|_, _, _| {}),
+        dismiss_find_bar_position_select: Box::new(|_, _, _| {}),
+        select_find_bar_position: Rc::new(|_, _, _| {}),
+        toggle_find_in_page_toggle_on_shortcut: Box::new(|_, _, _| {}),
+        reset_find_in_page: Box::new(|_, _, _| {}),
         toggle_address_bar_history_suggestions: Box::new(|_, _, _| {}),
         toggle_address_bar_inline_autocomplete: Box::new(|_, _, _| {}),
         toggle_address_bar_search_suggestions: Box::new(|_, _, _| {}),
@@ -1582,4 +1590,124 @@ fn tabs_settings_group_reset_buttons_appear_when_custom_and_reset_groups(
     assert!(vcx.debug_bounds("setting-tabs-startup-reset").is_none());
     assert!(vcx.debug_bounds("setting-tabs-background-reset").is_none());
     assert!(vcx.debug_bounds("setting-tabs-closing-reset").is_none());
+}
+
+#[test]
+fn settings_search_matches_find_in_page_position_and_shortcut_toggle() {
+    let bindings = ShortcutBindings::default();
+
+    let by_center_ru =
+        collect_settings_search_matches("по центру", Language::Russian, "settings.cfg", &bindings);
+    assert!(by_center_ru.has_search());
+    assert!(by_center_ru.search_find_bar_position);
+    assert!(!by_center_ru.search_find_toggle_on_shortcut);
+    assert_eq!(by_center_ru.search_engine_ids, Vec::<String>::new());
+
+    let by_toggle_ru = collect_settings_search_matches(
+        "повторным сочетанием",
+        Language::Russian,
+        "settings.cfg",
+        &bindings,
+    );
+    assert!(by_toggle_ru.has_search());
+    assert!(by_toggle_ru.search_find_toggle_on_shortcut);
+    assert!(!by_toggle_ru.search_find_bar_position);
+
+    let by_ctrl_f_en =
+        collect_settings_search_matches("ctrl+f", Language::English, "settings.cfg", &bindings);
+    assert!(by_ctrl_f_en.has_search());
+    assert!(by_ctrl_f_en.search_find_bar_position);
+    assert!(by_ctrl_f_en.search_find_toggle_on_shortcut);
+}
+
+#[gpui::test]
+fn find_in_page_settings_select_toggle_and_reset_update_state(cx: &mut gpui::TestAppContext) {
+    use crate::test_support::click_selector;
+    use vetra_core::FindBarPosition;
+
+    struct FindInPageSettingsHarness {
+        position: FindBarPosition,
+        position_select_open: bool,
+        toggle_on_shortcut: bool,
+    }
+
+    impl Render for FindInPageSettingsHarness {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let mut data = sample_settings_page_data(
+                Language::Russian,
+                SettingsSection::Search,
+                false,
+                vetra_core::LinkClickBindings::default(),
+                crate::pages::LinkClickEditState::Idle,
+                ShortcutBindings::default(),
+                ShortcutEditState::Idle,
+            );
+            data.find_bar_position = self.position;
+            data.find_bar_position_select_open = self.position_select_open;
+            data.find_in_page_toggle_on_shortcut = self.toggle_on_shortcut;
+
+            let mut actions = noop_settings_page_actions();
+            actions.toggle_find_bar_position_select = Box::new(cx.listener(|this, _, _, cx| {
+                this.position_select_open = !this.position_select_open;
+                cx.notify();
+            }));
+            actions.dismiss_find_bar_position_select = Box::new(cx.listener(|this, _, _, cx| {
+                this.position_select_open = false;
+                cx.notify();
+            }));
+            actions.select_find_bar_position = Rc::new(cx.listener(|this, &pos, _, cx| {
+                this.position = pos;
+                this.position_select_open = false;
+                cx.notify();
+            }));
+            actions.toggle_find_in_page_toggle_on_shortcut =
+                Box::new(cx.listener(|this, _, _, cx| {
+                    this.toggle_on_shortcut = !this.toggle_on_shortcut;
+                    cx.notify();
+                }));
+            actions.reset_find_in_page = Box::new(cx.listener(|this, _, _, cx| {
+                this.position = FindBarPosition::default();
+                this.toggle_on_shortcut = false;
+                cx.notify();
+            }));
+
+            render_settings_page(data, actions)
+        }
+    }
+
+    let (view, vcx) = cx.add_window_view(|_window, _cx| FindInPageSettingsHarness {
+        position: FindBarPosition::TopRight,
+        position_select_open: false,
+        toggle_on_shortcut: false,
+    });
+    vcx.simulate_resize(gpui::size(px(960.0), px(1400.0)));
+    vcx.run_until_parked();
+
+    assert!(vcx.debug_bounds("setting-find-in-page-reset").is_none());
+
+    click_selector(vcx, "setting-find-bar-position-select");
+    vcx.run_until_parked();
+    click_selector(vcx, "setting-find-bar-position-top_center");
+    vcx.run_until_parked();
+    click_selector(vcx, "setting-find-in-page-toggle-on-shortcut");
+    vcx.run_until_parked();
+
+    view.read_with(vcx, |this, _| {
+        assert_eq!(this.position, FindBarPosition::TopCenter);
+        assert!(this.toggle_on_shortcut);
+    });
+
+    for _ in 0..25 {
+        std::thread::sleep(std::time::Duration::from_millis(16));
+        vcx.update(|window, _| window.refresh());
+        vcx.run_until_parked();
+    }
+    assert!(vcx.debug_bounds("setting-find-in-page-reset").is_some());
+
+    click_selector(vcx, "setting-find-in-page-reset");
+    vcx.run_until_parked();
+    view.read_with(vcx, |this, _| {
+        assert_eq!(this.position, FindBarPosition::TopRight);
+        assert!(!this.toggle_on_shortcut);
+    });
 }

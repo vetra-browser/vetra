@@ -2,6 +2,7 @@ use super::zoom::{origins_share_chromium_host_zoom_bucket, sync_browser_zoom_for
 use super::{CefRuntime, CefUiResources};
 use crate::app::{notify_pump_wake_host, notify_pump_wake_ui};
 use crate::handlers;
+use crate::handlers::find::{should_flush_short_find_delay, should_use_smooth_find_scroll};
 use crate::handlers::navigation::{new_visitor, split_navigation_history};
 use crate::state::EngineOp;
 use crate::win32::focus_parent_window;
@@ -168,6 +169,26 @@ impl CefRuntime {
                 tab_id,
                 explicit_percent,
             } => self.apply_tab_zoom_now(tab_id, explicit_percent),
+            EngineOp::FindInPage {
+                tab_id,
+                query,
+                forward,
+                match_case,
+                find_next,
+            } => self.dispatch_find_in_page_op(tab_id, &query, forward, match_case, find_next),
+            EngineOp::StopFinding {
+                tab_id,
+                clear_selection,
+            } => {
+                self.shared
+                    .lock()
+                    .expect("cef state lock")
+                    .clear_tab_find_state(tab_id);
+                if let Some(host) = self.browser_for_tab(tab_id).and_then(|b| b.host()) {
+                    debug!(?tab_id, clear_selection, "Stopping CEF find in page");
+                    host.stop_finding(i32::from(clear_selection));
+                }
+            }
             EngineOp::ReleaseDeferredMedia { tab_id } => {
                 self.handle_release_deferred_media_op(tab_id);
             }
@@ -272,6 +293,87 @@ impl CefRuntime {
                 );
             }
             _ => {}
+        }
+    }
+
+    fn dispatch_find_in_page_op(
+        &self,
+        tab_id: TabId,
+        query: &str,
+        forward: bool,
+        match_case: bool,
+        find_next: bool,
+    ) {
+        let Some(host) = self.browser_for_tab(tab_id).and_then(|b| b.host()) else {
+            return;
+        };
+        if query.is_empty() {
+            debug!(?tab_id, "Stopping CEF find for empty query");
+            self.shared
+                .lock()
+                .expect("cef state lock")
+                .clear_tab_find_state(tab_id);
+            host.stop_finding(1);
+            return;
+        }
+        let (flush_short_delay, allow_smooth) = {
+            let mut state = self.shared.lock().expect("cef state lock");
+            let now = std::time::Instant::now();
+            let flush = should_flush_short_find_delay(
+                state.last_find_query.get(&tab_id),
+                query,
+                match_case,
+                find_next,
+            );
+            let smooth = should_use_smooth_find_scroll(
+                state.animations_enabled,
+                find_next,
+                state.last_find_step_at.get(&tab_id).copied(),
+                now,
+            );
+            state
+                .last_find_query
+                .insert(tab_id, (query.to_string(), match_case));
+            state.find_scroll_smooth.insert(tab_id, smooth);
+            if find_next {
+                state.last_find_step_at.insert(tab_id, now);
+            } else {
+                state.last_find_step_at.remove(&tab_id);
+                state.last_scrolled_find_match.remove(&tab_id);
+            }
+            (flush, smooth)
+        };
+        debug!(
+            ?tab_id,
+            forward,
+            match_case,
+            find_next,
+            flush_short_delay,
+            allow_smooth,
+            "Dispatching CEF find in page"
+        );
+        let cef_query = CefString::from(query);
+        // In Chromium 158, `CefBrowserHostBase::Find(..., findNext)` forwards `findNext` into
+        // `FindTabHelper::StartFinding(..., find_match, ...)`: passing `0` only counts matches
+        // (`active_match_ordinal = 0`), whereas `1` activates match #1 whenever
+        // `searchText`/`matchCase` changes and steps next/prev when they stay the same.
+        host.find(
+            Some(&cef_query),
+            i32::from(forward),
+            i32::from(match_case),
+            1,
+        );
+        if flush_short_delay {
+            // Chromium's `FindRequestManager::Find` delays new queries shorter than
+            // `kMinKeystrokesWithoutDelay` (4 UTF-16 code units) by 400ms, and immediately runs
+            // the pending `delayed_find_task_` without advancing past match #1 when a second
+            // `!new_session` `Find` arrives with the same query.
+            host.find(
+                Some(&cef_query),
+                i32::from(forward),
+                i32::from(match_case),
+                1,
+            );
         }
     }
 

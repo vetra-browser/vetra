@@ -8,6 +8,7 @@ pub(crate) mod display;
 pub(crate) mod download;
 pub(crate) mod drag;
 pub(crate) mod favicon_fetch;
+pub(crate) mod find;
 pub(crate) mod focus;
 pub(crate) mod js_dialog;
 pub(crate) mod keyboard;
@@ -26,9 +27,9 @@ use crate::state::{SharedState, is_current_tab_browser};
 use cef::rc::Rc;
 use cef::{
     Browser, CefString, Client, ContextMenuHandler, DisplayHandler, DownloadHandler, DragHandler,
-    FocusHandler, Frame, ImplClient, ImplFrame, ImplListValue, ImplProcessMessage, JsdialogHandler,
-    KeyboardHandler, LifeSpanHandler, LoadHandler, PermissionHandler, ProcessId, ProcessMessage,
-    RequestHandler, WrapClient, wrap_client,
+    FindHandler, FocusHandler, Frame, ImplClient, ImplFrame, ImplListValue, ImplProcessMessage,
+    JsdialogHandler, KeyboardHandler, LifeSpanHandler, LoadHandler, PermissionHandler, ProcessId,
+    ProcessMessage, RequestHandler, WrapClient, wrap_client,
 };
 use std::sync::{Arc, Mutex};
 use vetra_core::TabId;
@@ -37,6 +38,7 @@ use vetra_core::TabId;
 struct ClientHandlers {
     life_span: LifeSpanHandler,
     display: DisplayHandler,
+    find: FindHandler,
     focus: FocusHandler,
     load: LoadHandler,
     request: RequestHandler,
@@ -63,6 +65,10 @@ wrap_client! {
 
         fn display_handler(&self) -> Option<DisplayHandler> {
             Some(self.handlers.display.clone())
+        }
+
+        fn find_handler(&self) -> Option<FindHandler> {
+            Some(self.handlers.find.clone())
         }
 
         fn focus_handler(&self) -> Option<FocusHandler> {
@@ -193,6 +199,7 @@ pub(crate) fn new_client(
     let handlers = ClientHandlers {
         life_span: life_span::new(tab_id, shared.clone(), pump_wake.clone()),
         display: display::new(tab_id, shared.clone(), pump_wake.clone()),
+        find: find::new(tab_id, shared.clone(), pump_wake.clone()),
         focus: focus::new(tab_id, shared.clone(), pump_wake.clone()),
         load: load::new(tab_id, shared.clone()),
         request: request::new(tab_id, shared.clone(), pump_wake.clone()),

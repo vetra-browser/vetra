@@ -231,6 +231,11 @@ fn collects_script_and_builtin_intercepted_shortcuts() {
         "alt+left",
         "alt+right",
         "ctrl+l",
+        "ctrl+f",
+        "f3",
+        "ctrl+g",
+        "shift+f3",
+        "ctrl+shift+g",
         "f11",
         "ctrl+,",
         "ctrl+1",
@@ -241,7 +246,7 @@ fn collects_script_and_builtin_intercepted_shortcuts() {
             "expected {expected} in intercepted shortcuts {shortcuts:?}"
         );
     }
-    for removed in ["ctrl+b", "ctrl+shift+b", "ctrl+shift+d", "ctrl+f"] {
+    for removed in ["ctrl+b", "ctrl+shift+b", "ctrl+shift+d"] {
         assert!(
             !shortcuts.iter().any(|s| s == removed),
             "did not expect {removed} in default intercepted shortcuts {shortcuts:?}"

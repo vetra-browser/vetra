@@ -330,6 +330,7 @@ pub struct AnimatedHorizontalReveal {
     leading_gap_px: f32,
     known_width_px: Option<f32>,
     animate_on_mount: bool,
+    fast: bool,
     on_settled_closed: Option<Box<dyn FnOnce()>>,
     builder: Option<Box<dyn FnOnce() -> AnyElement>>,
 }
@@ -346,9 +347,15 @@ impl AnimatedHorizontalReveal {
             leading_gap_px: 0.0,
             known_width_px: None,
             animate_on_mount: false,
+            fast: false,
             on_settled_closed: None,
             builder: Some(Box::new(move || builder().into_any_element())),
         }
+    }
+
+    pub fn fast(mut self, fast: bool) -> Self {
+        self.fast = fast;
+        self
     }
 
     pub fn leading_gap_px(mut self, gap_px: f32) -> Self {
@@ -398,6 +405,7 @@ impl Element for AnimatedHorizontalReveal {
         let leading_gap_px = self.leading_gap_px;
         let known_width_px = self.known_width_px;
         let animate_on_mount = self.animate_on_mount;
+        let fast = self.fast;
 
         window.with_element_state(
             global_id.expect("AnimatedHorizontalReveal has ElementId"),
@@ -405,10 +413,12 @@ impl Element for AnimatedHorizontalReveal {
                 let now = Instant::now();
                 let (mut motion, cell) = state.unwrap_or_else(|| {
                     let initial_open = if animate_on_mount { false } else { open };
-                    (
-                        CollapseMotionState::new_inline(initial_open, now),
-                        Rc::new(Cell::new(None)),
-                    )
+                    let motion = if fast {
+                        CollapseMotionState::new_fast(initial_open, now)
+                    } else {
+                        CollapseMotionState::new_inline(initial_open, now)
+                    };
+                    (motion, Rc::new(Cell::new(None)))
                 });
                 if let Some(w) = known_width_px {
                     cell.set(Some(w));

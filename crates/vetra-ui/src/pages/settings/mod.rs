@@ -29,9 +29,49 @@ use super::{
 };
 use crate::motion::{PAGE_ENTER_DURATION, lerp_hsla, m3_emphasized_decelerate};
 use crate::widgets::{
-    AnimatedCollapse, Button, ButtonSize, ClickHandler, Divider, FLUENT_SCROLLBAR_THICKNESS_PX,
-    IconGlyph, SearchInput, SidebarNavItem, UiPalette, VectorIcon, VerticalScrollbar,
+    AnimatedCollapse, AnimatedHorizontalReveal, Button, ButtonSize, ClickHandler, Divider,
+    FLUENT_SCROLLBAR_THICKNESS_PX, IconButton, IconGlyph, SearchInput, SectionHeader,
+    SidebarNavItem, UiPalette, VectorIcon, VerticalScrollbar,
 };
+
+pub(super) struct GroupResetSpec {
+    pub reveal_id: &'static str,
+    pub button_id: &'static str,
+    pub is_custom: bool,
+    pub on_reset: ClickHandler,
+}
+
+pub(super) fn render_group_header_with_reset(
+    title: &'static str,
+    language: Language,
+    palette: &UiPalette,
+    reset: GroupResetSpec,
+) -> impl IntoElement + use<> {
+    let palette = *palette;
+    let s = language.strings();
+    div().pb(px(8.0)).child(
+        div()
+            .min_h(px(24.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .child(SectionHeader::new(title).palette(palette))
+            .child(
+                AnimatedHorizontalReveal::new(reset.reveal_id, reset.is_custom, move || {
+                    IconButton::new(reset.button_id, IconGlyph::RotateCw)
+                        .ghost()
+                        .danger_on_hover()
+                        .box_size(24.0)
+                        .icon_size(13.0)
+                        .palette(palette)
+                        .tooltip(s.settings_downloads_folder_reset)
+                        .on_click(reset.on_reset)
+                })
+                .leading_gap_px(6.0),
+            ),
+    )
+}
 
 pub(super) fn render_section_heading(
     title: &'static str,
@@ -115,6 +155,8 @@ fn resolve_settings_matches(data: &SettingsPageData, is_searching: bool) -> Sett
         } else {
             Vec::new()
         },
+        search_find_bar_position: active == SettingsSection::Search,
+        search_find_toggle_on_shortcut: active == SettingsSection::Search,
         address_bar_history_suggestions: is_addr,
         address_bar_inline_autocomplete: is_addr && data.address_bar_history_suggestions,
         address_bar_search_suggestions: is_addr,
@@ -416,6 +458,11 @@ fn build_general_and_search_sections(
             items: data.search_engine_items.clone(),
             editor: data.search_engine_editor.clone(),
             matched_engine_ids: matches.search_engine_ids.clone(),
+            show_find_bar_position: matches.search_find_bar_position,
+            show_find_toggle_on_shortcut: matches.search_find_toggle_on_shortcut,
+            find_bar_position: data.find_bar_position,
+            find_bar_position_select_open: data.find_bar_position_select_open,
+            find_in_page_toggle_on_shortcut: data.find_in_page_toggle_on_shortcut,
         },
         SearchSectionActions {
             inspect_search_engine: actions.inspect_search_engine.clone(),
@@ -427,6 +474,17 @@ fn build_general_and_search_sections(
             delete_search_engine: take_click(&mut actions.delete_search_engine),
             cancel_search_engine_edit: take_click(&mut actions.cancel_search_engine_edit),
             save_search_engine_edit: take_click(&mut actions.save_search_engine_edit),
+            toggle_find_bar_position_select: take_click(
+                &mut actions.toggle_find_bar_position_select,
+            ),
+            dismiss_find_bar_position_select: take_dismiss(
+                &mut actions.dismiss_find_bar_position_select,
+            ),
+            select_find_bar_position: actions.select_find_bar_position.clone(),
+            toggle_find_in_page_toggle_on_shortcut: take_click(
+                &mut actions.toggle_find_in_page_toggle_on_shortcut,
+            ),
+            reset_find_in_page: take_click(&mut actions.reset_find_in_page),
         },
     )
     .into_any_element();

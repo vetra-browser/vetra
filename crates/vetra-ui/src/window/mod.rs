@@ -2,6 +2,7 @@ mod address_suggestions;
 mod customize;
 mod downloads;
 mod drag;
+mod find_bar;
 mod hub;
 mod input;
 mod js_dialogs;
@@ -28,6 +29,7 @@ mod zoom;
 use address_suggestions::AddressSuggestionsState;
 use downloads::{SharedDownloadsStore, downloads_file_path, flush_shared_downloads_slot};
 use drag::CustomizeParentGeometryKey;
+use find_bar::FindBarUiState;
 pub use hub::{AppConfig, run_app};
 use hub::{
     ExitAllBatch, OpenBrowserWindowSpec, RecentlyClosedEntry, WindowHub, cascade_window_placement,
@@ -1156,6 +1158,7 @@ struct VetraWindow {
     address_suggestions: AddressSuggestionsState,
     permission_prompt: PermissionPromptUiState,
     js_dialogs: JsDialogUiState,
+    find_bar: FindBarUiState,
     blocked_popups: BlockedPopupsUiState,
     page_zoom: PageZoomPopupUiState,
     site_info: SiteInfoUiState,
@@ -1329,6 +1332,7 @@ impl VetraWindow {
             address_suggestions: AddressSuggestionsState::default(),
             permission_prompt: PermissionPromptUiState::default(),
             js_dialogs: JsDialogUiState::default(),
+            find_bar: FindBarUiState::default(),
             blocked_popups: BlockedPopupsUiState::default(),
             page_zoom: PageZoomPopupUiState::default(),
             site_info: SiteInfoUiState::default(),
@@ -1758,6 +1762,7 @@ fn init_window_script_engine(
         collect_intercepted_shortcuts(&settings.shortcuts, script_engine.as_ref());
     let _ = engine_rc.set_intercepted_shortcuts(&initial_shortcuts);
     engine_rc.set_defer_background_tab_media(settings.defer_background_tab_media);
+    engine_rc.set_animations_enabled(settings.animations);
     (script_engine, last_script_source)
 }
 
@@ -1808,6 +1813,7 @@ fn install_window_observers(window: &mut Window, cx: &mut Context<VetraWindow>) 
             this.close_permission_prompt_popup(true, cx);
         }
         this.sync_js_dialog_for_active_tab(window, cx);
+        this.sync_find_bar_for_active_tab(window, cx);
         if !this.visual_fullscreen() {
             this.sync_customize_toolbar_bar_window(window, cx);
         }

@@ -3,6 +3,7 @@ mod background_media;
 mod binary_resources;
 mod common;
 mod downloads;
+mod find_in_page;
 mod hotkeys;
 mod idle_unload;
 mod js_dialogs;

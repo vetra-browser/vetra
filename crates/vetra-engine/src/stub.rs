@@ -5,17 +5,29 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use vetra_core::{JsDialogResponse, TabId};
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StubFindRequest {
+    pub tab_id: TabId,
+    pub query: String,
+    pub forward: bool,
+    pub match_case: bool,
+    pub find_next: bool,
+}
+
 struct StubState {
     viewport: ViewportRect,
     live_tabs: HashMap<TabId, String>,
     muted_tabs: HashSet<TabId>,
     tab_zooms: HashMap<TabId, u16>,
     defer_background_tab_media: bool,
+    animations_enabled: bool,
     anonymous_hosts: HashSet<EngineHostId>,
     active: Option<TabId>,
     events: Vec<EngineEvent>,
     reloads: Vec<(TabId, bool)>,
     js_dialog_responses: Vec<(TabId, u64, JsDialogResponse)>,
+    find_requests: Vec<StubFindRequest>,
+    stop_findings: Vec<(TabId, bool)>,
 }
 
 impl Default for StubState {
@@ -26,11 +38,14 @@ impl Default for StubState {
             muted_tabs: HashSet::new(),
             tab_zooms: HashMap::new(),
             defer_background_tab_media: true,
+            animations_enabled: true,
             anonymous_hosts: HashSet::new(),
             active: None,
             events: Vec::new(),
             reloads: Vec::new(),
             js_dialog_responses: Vec::new(),
+            find_requests: Vec::new(),
+            stop_findings: Vec::new(),
         }
     }
 }
@@ -55,6 +70,10 @@ impl StubEngine {
         self.state.borrow().defer_background_tab_media
     }
 
+    pub fn animations_enabled(&self) -> bool {
+        self.state.borrow().animations_enabled
+    }
+
     pub fn is_host_anonymous(&self, host_id: EngineHostId) -> bool {
         self.state.borrow().anonymous_hosts.contains(&host_id)
     }
@@ -65,6 +84,18 @@ impl StubEngine {
 
     pub fn take_js_dialog_responses(&self) -> Vec<(TabId, u64, JsDialogResponse)> {
         std::mem::take(&mut self.state.borrow_mut().js_dialog_responses)
+    }
+
+    pub fn take_find_requests(&self) -> Vec<StubFindRequest> {
+        std::mem::take(&mut self.state.borrow_mut().find_requests)
+    }
+
+    pub fn take_stop_findings(&self) -> Vec<(TabId, bool)> {
+        std::mem::take(&mut self.state.borrow_mut().stop_findings)
+    }
+
+    pub fn push_event(&self, event: EngineEvent) {
+        self.state.borrow_mut().events.push(event);
     }
 }
 
@@ -206,8 +237,38 @@ impl WebEngine for StubEngine {
         Ok(())
     }
 
+    fn find_in_page(
+        &self,
+        tab_id: TabId,
+        query: &str,
+        forward: bool,
+        match_case: bool,
+        find_next: bool,
+    ) -> Result<(), EngineError> {
+        self.state.borrow_mut().find_requests.push(StubFindRequest {
+            tab_id,
+            query: query.to_string(),
+            forward,
+            match_case,
+            find_next,
+        });
+        Ok(())
+    }
+
+    fn stop_finding(&self, tab_id: TabId, clear_selection: bool) -> Result<(), EngineError> {
+        self.state
+            .borrow_mut()
+            .stop_findings
+            .push((tab_id, clear_selection));
+        Ok(())
+    }
+
     fn set_defer_background_tab_media(&self, enabled: bool) {
         self.state.borrow_mut().defer_background_tab_media = enabled;
+    }
+
+    fn set_animations_enabled(&self, enabled: bool) {
+        self.state.borrow_mut().animations_enabled = enabled;
     }
 
     fn request_site_cookies_count(&self, tab_id: TabId, url: &str) -> Result<(), EngineError> {
@@ -252,5 +313,7 @@ impl WebEngine for StubEngine {
         st.anonymous_hosts.clear();
         st.reloads.clear();
         st.js_dialog_responses.clear();
+        st.find_requests.clear();
+        st.stop_findings.clear();
     }
 }

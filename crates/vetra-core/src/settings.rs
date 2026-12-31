@@ -507,6 +507,37 @@ impl TabAudioIconPosition {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum FindBarPosition {
+    TopLeft,
+    TopCenter,
+    #[default]
+    TopRight,
+}
+
+impl FindBarPosition {
+    pub const ALL: [Self; 3] = [Self::TopLeft, Self::TopCenter, Self::TopRight];
+
+    #[must_use]
+    pub const fn config_key(self) -> &'static str {
+        match self {
+            Self::TopLeft => "top_left",
+            Self::TopCenter => "top_center",
+            Self::TopRight => "top_right",
+        }
+    }
+
+    #[must_use]
+    pub fn parse_config_key(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "top_left" | "top-left" | "left" => Some(Self::TopLeft),
+            "top_center" | "top-center" | "center" => Some(Self::TopCenter),
+            "top_right" | "top-right" | "right" => Some(Self::TopRight),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum MenuButtonIcon {
     #[default]
     Bars,
@@ -556,6 +587,8 @@ impl MenuButtonIcon {
 pub struct AppSettings {
     pub language: Language,
     pub search_engines: SearchEngineCatalog,
+    pub find_bar_position: FindBarPosition,
+    pub find_in_page_toggle_on_shortcut: bool,
     pub address_bar_history_suggestions: bool,
     pub address_bar_inline_autocomplete: bool,
     pub address_bar_search_suggestions: bool,
@@ -597,6 +630,8 @@ impl Default for AppSettings {
         Self {
             language: Language::default(),
             search_engines: SearchEngineCatalog::default(),
+            find_bar_position: FindBarPosition::default(),
+            find_in_page_toggle_on_shortcut: false,
             address_bar_history_suggestions: true,
             address_bar_inline_autocomplete: true,
             address_bar_search_suggestions: true,
@@ -693,6 +728,7 @@ impl AppSettingsParser {
             _ => {}
         }
         let target = match key {
+            "find_in_page_toggle_on_shortcut" => &mut self.settings.find_in_page_toggle_on_shortcut,
             "address_bar_history_suggestions" => &mut self.settings.address_bar_history_suggestions,
             "address_bar_inline_autocomplete" => &mut self.settings.address_bar_inline_autocomplete,
             "address_bar_search_suggestions" => &mut self.settings.address_bar_search_suggestions,
@@ -813,6 +849,11 @@ impl AppSettingsParser {
             "menu_button_icon" => {
                 if let Some(parsed) = MenuButtonIcon::parse_config_key(value) {
                     self.settings.menu_button_icon = parsed;
+                }
+            }
+            "find_bar_position" => {
+                if let Some(parsed) = FindBarPosition::parse_config_key(value) {
+                    self.settings.find_bar_position = parsed;
                 }
             }
             _ => return false,
@@ -1093,9 +1134,11 @@ impl AppSettings {
             .as_ref()
             .map_or_default(|p| p.to_string_lossy().into_owned());
         let mut out = format!(
-            "language = {}\nsearch_engine = {}\naddress_bar_history_suggestions = {}\naddress_bar_inline_autocomplete = {}\naddress_bar_search_suggestions = {}\naddress_bar_search_suggestions_in_anonymous = {}\nurl_part_scheme = {}\nurl_part_www = {}\nurl_part_port = {}\nurl_part_path = {}\nurl_part_query = {}\nurl_part_fragment = {}\nanimations = {}\nsystem_window_frame = {}\nrestore_previous_tabs = {}\nunload_background_tabs_on_startup = {}\ndefer_background_tab_media = {}\nhistory_retention = {}\nauto_load_unloaded_tabs = {}\nidle_unload_timeout = {}\nprefer_related_tab_on_close = {}\nclose_tab_activation = {}\nalt_click_toggle_tab_load = {}\nmiddle_click_close_tab = {}\ntab_drag_reorder = {}\ntab_bar_wheel_scroll = {}\nhide_back_when_empty = {}\nhide_forward_when_empty = {}\nhide_downloads_when_empty = {}\ndownloads_dir = {}\nask_where_to_save_downloads = {}\ntab_min_width = {}\ntab_max_width = {}\ntab_audio_icon_position = {}\nvertical_new_tab_show_label = {}\nmenu_button_icon = {}\nmenu_button_logo_color = {}\nmenu_button_logo_chevron = {}\n",
+            "language = {}\nsearch_engine = {}\nfind_bar_position = {}\nfind_in_page_toggle_on_shortcut = {}\naddress_bar_history_suggestions = {}\naddress_bar_inline_autocomplete = {}\naddress_bar_search_suggestions = {}\naddress_bar_search_suggestions_in_anonymous = {}\nurl_part_scheme = {}\nurl_part_www = {}\nurl_part_port = {}\nurl_part_path = {}\nurl_part_query = {}\nurl_part_fragment = {}\nanimations = {}\nsystem_window_frame = {}\nrestore_previous_tabs = {}\nunload_background_tabs_on_startup = {}\ndefer_background_tab_media = {}\nhistory_retention = {}\nauto_load_unloaded_tabs = {}\nidle_unload_timeout = {}\nprefer_related_tab_on_close = {}\nclose_tab_activation = {}\nalt_click_toggle_tab_load = {}\nmiddle_click_close_tab = {}\ntab_drag_reorder = {}\ntab_bar_wheel_scroll = {}\nhide_back_when_empty = {}\nhide_forward_when_empty = {}\nhide_downloads_when_empty = {}\ndownloads_dir = {}\nask_where_to_save_downloads = {}\ntab_min_width = {}\ntab_max_width = {}\ntab_audio_icon_position = {}\nvertical_new_tab_show_label = {}\nmenu_button_icon = {}\nmenu_button_logo_color = {}\nmenu_button_logo_chevron = {}\n",
             self.language.code(),
             self.search_engines.default_id(),
+            self.find_bar_position.config_key(),
+            self.find_in_page_toggle_on_shortcut,
             self.address_bar_history_suggestions,
             self.address_bar_inline_autocomplete,
             self.address_bar_search_suggestions,
@@ -1251,8 +1294,8 @@ fn parse_bool(value: &str) -> Result<bool, ()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        AppSettings, ChromePanelConfig, HistoryRetention, MAX_PANELS_PER_EDGE, MenuButtonIcon,
-        PanelEdge, ShortcutAction, TabAudioIconPosition, TabMinWidth, ToolbarItem,
+        AppSettings, ChromePanelConfig, FindBarPosition, HistoryRetention, MAX_PANELS_PER_EDGE,
+        MenuButtonIcon, PanelEdge, ShortcutAction, TabAudioIconPosition, TabMinWidth, ToolbarItem,
     };
     use super::{UrlDisplaySettings, UrlPartDisplayMode};
     use crate::i18n::Language;
@@ -1456,6 +1499,8 @@ mod tests {
             search_engines: super::SearchEngineCatalog::with_builtin_default(
                 super::SearchEngine::Google,
             ),
+            find_bar_position: FindBarPosition::TopRight,
+            find_in_page_toggle_on_shortcut: false,
             address_bar_history_suggestions: true,
             address_bar_inline_autocomplete: true,
             address_bar_search_suggestions: true,
@@ -1539,6 +1584,8 @@ mod tests {
             search_engines: super::SearchEngineCatalog::with_builtin_default(
                 super::SearchEngine::Yandex,
             ),
+            find_bar_position: FindBarPosition::TopLeft,
+            find_in_page_toggle_on_shortcut: true,
             address_bar_history_suggestions: false,
             address_bar_inline_autocomplete: false,
             address_bar_search_suggestions: false,
@@ -2068,6 +2115,8 @@ mod tests {
                 ShortcutAction::ReloadTab,
                 ShortcutAction::ReloadTabIgnoreCache,
                 ShortcutAction::FindInPage,
+                ShortcutAction::FindNext,
+                ShortcutAction::FindPrevious,
                 ShortcutAction::ZoomIn,
                 ShortcutAction::ZoomOut,
                 ShortcutAction::ResetZoom,
@@ -2558,5 +2607,46 @@ mod tests {
 
         settings.link_clicks.reset_all();
         assert!(settings.link_clicks.is_all_default());
+    }
+
+    #[test]
+    fn find_in_page_settings_default_parse_aliases_and_round_trip() {
+        let defaults = AppSettings::default();
+        assert_eq!(defaults.find_bar_position, FindBarPosition::TopRight);
+        assert!(!defaults.find_in_page_toggle_on_shortcut);
+
+        assert_eq!(
+            FindBarPosition::parse_config_key("top_left"),
+            Some(FindBarPosition::TopLeft)
+        );
+        assert_eq!(
+            FindBarPosition::parse_config_key("left"),
+            Some(FindBarPosition::TopLeft)
+        );
+        assert_eq!(
+            FindBarPosition::parse_config_key("top-center"),
+            Some(FindBarPosition::TopCenter)
+        );
+        assert_eq!(
+            FindBarPosition::parse_config_key("center"),
+            Some(FindBarPosition::TopCenter)
+        );
+        assert_eq!(
+            FindBarPosition::parse_config_key("top_right"),
+            Some(FindBarPosition::TopRight)
+        );
+        assert_eq!(FindBarPosition::parse_config_key("bottom"), None);
+
+        let custom = AppSettings {
+            find_bar_position: FindBarPosition::TopCenter,
+            find_in_page_toggle_on_shortcut: true,
+            ..AppSettings::default()
+        };
+        let serialized = custom.serialize();
+        assert!(serialized.contains("find_bar_position = top_center\n"));
+        assert!(serialized.contains("find_in_page_toggle_on_shortcut = true\n"));
+        let reparsed = AppSettings::parse(&serialized);
+        assert_eq!(reparsed.find_bar_position, FindBarPosition::TopCenter);
+        assert!(reparsed.find_in_page_toggle_on_shortcut);
     }
 }

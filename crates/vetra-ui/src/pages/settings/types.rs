@@ -6,10 +6,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 use vetra_core::{
-    CloseTabActivation, HistoryRetention, IdleUnloadTimeout, Language, LinkClickBindings,
-    LinkClickGesture, LinkOpenAction, PermissionDecision, SearchEngineCatalog, ShortcutAction,
-    ShortcutBindings, SitePermission, SitePermissionGroup, SitePermissions, TabAudioIconPosition,
-    UrlDisplaySettings, UrlPart, UrlPartDisplayMode,
+    CloseTabActivation, FindBarPosition, HistoryRetention, IdleUnloadTimeout, Language,
+    LinkClickBindings, LinkClickGesture, LinkOpenAction, PermissionDecision, SearchEngineCatalog,
+    ShortcutAction, ShortcutBindings, SitePermission, SitePermissionGroup, SitePermissions,
+    TabAudioIconPosition, UrlDisplaySettings, UrlPart, UrlPartDisplayMode,
 };
 
 use super::super::{
@@ -50,6 +50,7 @@ pub enum SearchEngineEditorField {
 pub type SelectSettingsSectionHandler =
     Rc<dyn Fn(&(SettingsSection, LinkClickDisposition), &mut Window, &mut App)>;
 pub type LanguageSelectHandler = Rc<dyn Fn(&Language, &mut Window, &mut App)>;
+pub type FindBarPositionSelectHandler = Rc<dyn Fn(&FindBarPosition, &mut Window, &mut App)>;
 pub type SearchEngineIdHandler = Rc<dyn Fn(&str, &mut Window, &mut App)>;
 pub type SearchEngineFieldMouseDownHandler =
     Rc<dyn Fn(&(SearchEngineEditorField, MouseDownEvent), &mut Window, &mut App)>;
@@ -68,6 +69,18 @@ pub type SelectLinkClickGestureHandler =
 pub type RemoveLinkClickGestureHandler =
     Rc<dyn Fn(&(LinkOpenAction, usize), &mut Window, &mut App)>;
 pub type ResetLinkClickActionHandler = Rc<dyn Fn(&LinkOpenAction, &mut Window, &mut App)>;
+
+pub const fn find_bar_position_label(
+    position: FindBarPosition,
+    language: Language,
+) -> &'static str {
+    let s = language.strings();
+    match position {
+        FindBarPosition::TopLeft => s.find_bar_position_top_left,
+        FindBarPosition::TopCenter => s.find_bar_position_top_center,
+        FindBarPosition::TopRight => s.find_bar_position_top_right,
+    }
+}
 
 pub const fn tab_audio_icon_position_label(
     position: TabAudioIconPosition,
@@ -286,6 +299,9 @@ pub struct SettingsPageData {
     pub smooth_scroll: SmoothScrollHandle,
     pub overlay_scrollbars: bool,
     pub language_select_open: bool,
+    pub find_bar_position: FindBarPosition,
+    pub find_bar_position_select_open: bool,
+    pub find_in_page_toggle_on_shortcut: bool,
     pub history_retention_select_open: bool,
     pub idle_unload_select_open: bool,
     pub close_tab_activation_select_open: bool,
@@ -366,6 +382,11 @@ pub struct SettingsPageActions {
     pub delete_search_engine: ClickHandler,
     pub cancel_search_engine_edit: ClickHandler,
     pub save_search_engine_edit: ClickHandler,
+    pub toggle_find_bar_position_select: ClickHandler,
+    pub dismiss_find_bar_position_select: SelectDismissHandler,
+    pub select_find_bar_position: FindBarPositionSelectHandler,
+    pub toggle_find_in_page_toggle_on_shortcut: ClickHandler,
+    pub reset_find_in_page: ClickHandler,
     pub toggle_address_bar_history_suggestions: ClickHandler,
     pub toggle_address_bar_inline_autocomplete: ClickHandler,
     pub toggle_address_bar_search_suggestions: ClickHandler,

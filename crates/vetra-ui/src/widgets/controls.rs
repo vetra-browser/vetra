@@ -341,6 +341,7 @@ impl RenderOnce for Button {
 
 struct IconTooltipView {
     text: SharedString,
+    shortcut: Option<SharedString>,
     palette: UiPalette,
     created_at: Instant,
 }
@@ -357,20 +358,40 @@ impl Render for IconTooltipView {
             }
             crate::motion::m3_emphasized_decelerate(raw)
         };
-        div()
+        let mut row = div()
             .px(px(8.0))
             .py(px(4.0))
             .rounded(px(6.0))
             .bg(self.palette.popup_bg)
             .border_1()
             .border_color(self.palette.popup_border)
-            .text_size(px(12.0))
-            .line_height(px(16.0))
-            .text_color(self.palette.text_primary)
-            .whitespace_nowrap()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
             .shadow_md()
             .opacity(opacity)
-            .child(UiLabel::new(self.text.clone()))
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .line_height(px(16.0))
+                    .text_color(self.palette.text_primary)
+                    .whitespace_nowrap()
+                    .child(UiLabel::new(self.text.clone())),
+            );
+        if let Some(ref sc) = self.shortcut
+            && !sc.is_empty()
+        {
+            row = row.child(
+                div()
+                    .text_size(px(11.5))
+                    .line_height(px(16.0))
+                    .text_color(self.palette.text_muted)
+                    .whitespace_nowrap()
+                    .child(UiLabel::new(sc.clone())),
+            );
+        }
+        row
     }
 }
 
@@ -378,11 +399,21 @@ pub(crate) fn make_icon_tooltip(
     text: SharedString,
     palette: &UiPalette,
 ) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView + 'static {
+    make_icon_tooltip_with_shortcut(text, None, palette)
+}
+
+pub(crate) fn make_icon_tooltip_with_shortcut(
+    text: SharedString,
+    shortcut: Option<SharedString>,
+    palette: &UiPalette,
+) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView + 'static {
     let palette = *palette;
     move |_window, cx| {
         let text = text.clone();
+        let shortcut = shortcut.clone();
         cx.new(move |_| IconTooltipView {
             text,
+            shortcut,
             palette,
             created_at: Instant::now(),
         })
@@ -407,6 +438,7 @@ pub struct IconButton {
     disabled: bool,
     palette: UiPalette,
     tooltip: Option<SharedString>,
+    tooltip_shortcut: Option<SharedString>,
     on_click: Option<ClickHandler>,
 }
 
@@ -423,6 +455,7 @@ impl IconButton {
             disabled: false,
             palette: UiPalette::default(),
             tooltip: None,
+            tooltip_shortcut: None,
             on_click: None,
         }
     }
@@ -467,6 +500,11 @@ impl IconButton {
         self
     }
 
+    pub fn tooltip_shortcut(mut self, shortcut: Option<impl Into<SharedString>>) -> Self {
+        self.tooltip_shortcut = shortcut.map(Into::into);
+        self
+    }
+
     pub fn on_click(
         mut self,
         handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -488,6 +526,7 @@ impl RenderOnce for IconButton {
         let active = self.active;
         let disabled = self.disabled;
         let tooltip = self.tooltip;
+        let tooltip_shortcut = self.tooltip_shortcut;
         let on_click = self.on_click;
 
         InteractiveMotion::new(id.clone(), move |frame| {
@@ -535,7 +574,7 @@ impl RenderOnce for IconButton {
                 el = el.border_1().border_color(border_color);
             }
             if let Some(tip) = tooltip {
-                el = el.tooltip(make_icon_tooltip(tip, &p));
+                el = el.tooltip(make_icon_tooltip_with_shortcut(tip, tooltip_shortcut, &p));
             }
 
             if disabled {
@@ -1834,6 +1873,7 @@ pub struct TextField {
     text_line: Option<Rc<RefCell<Option<ShapedLine>>>>,
     text_origin_x: Option<Rc<RefCell<f32>>>,
     palette: UiPalette,
+    trailing_badge: Option<(bool, SharedString, Hsla)>,
     on_mouse_down: Option<TextInputMouseDownHandler>,
     on_clear: Option<ClickHandler>,
 }
@@ -1856,6 +1896,7 @@ impl TextField {
             text_line: None,
             text_origin_x: None,
             palette: UiPalette::dark(),
+            trailing_badge: None,
             on_mouse_down: None,
             on_clear: None,
         }
@@ -1913,6 +1954,16 @@ impl TextField {
 
     pub fn palette(mut self, palette: UiPalette) -> Self {
         self.palette = palette;
+        self
+    }
+
+    pub fn trailing_badge(
+        mut self,
+        visible: bool,
+        text: impl Into<SharedString>,
+        color: Hsla,
+    ) -> Self {
+        self.trailing_badge = Some((visible, text.into(), color));
         self
     }
 
@@ -2066,6 +2117,29 @@ fn resolve_text_field_colors(
     (bg_rest, bg_hover, border_rest, border_focus)
 }
 
+fn build_text_field_trailing_badge(
+    id: &ElementId,
+    trailing_badge: Option<(bool, SharedString, Hsla)>,
+) -> Option<AnimatedHorizontalReveal> {
+    let (visible, badge_text, badge_color) = trailing_badge?;
+    let badge_reveal_id = ElementId::Name(SharedString::from(format!("{id:?}-badge-reveal")));
+    Some(
+        AnimatedHorizontalReveal::new(badge_reveal_id, visible, move || {
+            div()
+                .flex_shrink_0()
+                .cursor_default()
+                .text_size(px(12.0))
+                .line_height(px(16.0))
+                .text_color(badge_color)
+                .whitespace_nowrap()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(badge_text)
+        })
+        .leading_gap_px(6.0)
+        .fast(true),
+    )
+}
+
 impl RenderOnce for TextField {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
         let is_empty = self.value.is_empty();
@@ -2083,11 +2157,13 @@ impl RenderOnce for TextField {
             invalid,
             focused,
             palette,
+            trailing_badge,
             on_mouse_down,
             on_clear,
             ..
         } = self;
 
+        let badge_wrap = build_text_field_trailing_badge(&id, trailing_badge);
         let show_clear = !is_empty && on_clear.is_some();
         let clear_id = ElementId::Name(SharedString::from(format!("{id:?}-clear")));
         let clear_reveal_id = ElementId::Name(SharedString::from(format!("{id:?}-clear-reveal")));
@@ -2149,6 +2225,7 @@ impl RenderOnce for TextField {
                         .overflow_hidden()
                         .child(text_canvas),
                 )
+                .when_some(badge_wrap, gpui::ParentElement::child)
                 .child(clear_wrap);
 
             if let Some(handler) = on_mouse_down {

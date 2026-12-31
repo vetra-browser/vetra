@@ -145,8 +145,28 @@ impl WebEngine for HostEngine {
         self.inner.set_tab_zoom(tab_id, zoom_percent)
     }
 
+    fn find_in_page(
+        &self,
+        tab_id: TabId,
+        query: &str,
+        forward: bool,
+        match_case: bool,
+        find_next: bool,
+    ) -> Result<(), EngineError> {
+        self.inner
+            .find_in_page(tab_id, query, forward, match_case, find_next)
+    }
+
+    fn stop_finding(&self, tab_id: TabId, clear_selection: bool) -> Result<(), EngineError> {
+        self.inner.stop_finding(tab_id, clear_selection)
+    }
+
     fn set_defer_background_tab_media(&self, enabled: bool) {
         self.inner.set_defer_background_tab_media(enabled);
+    }
+
+    fn set_animations_enabled(&self, enabled: bool) {
+        self.inner.set_animations_enabled(enabled);
     }
 
     fn exit_fullscreen(&self, tab_id: TabId, will_cause_resize: bool) -> Result<(), EngineError> {

@@ -1,13 +1,13 @@
 use vetra_core::{
-    CloseTabActivation, HistoryRetention, IdleUnloadTimeout, Language, LinkClickGesture,
-    LinkOpenAction, SearchEngineCatalog, ShortcutAction, ShortcutBindings, SitePermission,
-    SitePermissions, format_permission_origin_for_display, format_shortcut_display,
+    CloseTabActivation, FindBarPosition, HistoryRetention, IdleUnloadTimeout, Language,
+    LinkClickGesture, LinkOpenAction, SearchEngineCatalog, ShortcutAction, ShortcutBindings,
+    SitePermission, SitePermissions, format_permission_origin_for_display, format_shortcut_display,
     format_zoom_percent,
 };
 
 use super::{
-    close_tab_activation_label, history_retention_label, idle_unload_timeout_label,
-    shortcut_group_title,
+    close_tab_activation_label, find_bar_position_label, history_retention_label,
+    idle_unload_timeout_label, shortcut_group_title,
 };
 
 pub fn normalize_settings_search_text(input: &str) -> String {
@@ -92,6 +92,8 @@ pub(crate) struct SettingsSearchMatches {
     pub general_downloads_ask: bool,
     pub general_file: bool,
     pub search_engine_ids: Vec<String>,
+    pub search_find_bar_position: bool,
+    pub search_find_toggle_on_shortcut: bool,
     pub address_bar_history_suggestions: bool,
     pub address_bar_inline_autocomplete: bool,
     pub address_bar_search_suggestions: bool,
@@ -136,6 +138,8 @@ impl SettingsSearchMatches {
 
     pub fn has_search(&self) -> bool {
         !self.search_engine_ids.is_empty()
+            || self.search_find_bar_position
+            || self.search_find_toggle_on_shortcut
     }
 
     pub fn has_address_bar(&self) -> bool {
@@ -479,6 +483,54 @@ impl SettingsSearchMatcher<'_> {
         }
     }
 
+    fn fill_find_in_page(&self, out: &mut SettingsSearchMatches) {
+        let s = self.s;
+        let title = s.settings_section_search;
+        let group = s.settings_find_in_page_group;
+        let mut position_fields = vec![
+            title,
+            group,
+            s.settings_find_bar_position_title,
+            s.settings_find_bar_position_description,
+            "ctrl+f",
+            "find",
+            "position",
+            "popup",
+            "left",
+            "center",
+            "right",
+            "поиск по странице",
+            "панель поиска",
+            "попап",
+            "расположение",
+            "слева",
+            "по центру",
+            "справа",
+        ];
+        for pos in FindBarPosition::ALL {
+            position_fields.push(find_bar_position_label(pos, self.language));
+        }
+        out.search_find_bar_position = self.matches(&position_fields);
+        out.search_find_toggle_on_shortcut = self.matches(&[
+            title,
+            group,
+            s.settings_find_toggle_on_shortcut_title,
+            s.settings_find_toggle_on_shortcut_description,
+            "ctrl+f",
+            "find",
+            "toggle",
+            "close",
+            "hide",
+            "shortcut",
+            "поиск по странице",
+            "панель поиска",
+            "закрывать",
+            "скрывать",
+            "повторно",
+            "сочетание",
+        ]);
+    }
+
     fn fill_address_bar(&self, out: &mut SettingsSearchMatches) {
         let s = self.s;
         let title = s.settings_section_address_bar;
@@ -805,6 +857,7 @@ pub(crate) fn collect_settings_search_matches_full(
     matcher.fill_sites(&mut out, site_permissions);
     matcher.fill_general(&mut out, settings_path);
     matcher.fill_search_engines(&mut out, search_engines);
+    matcher.fill_find_in_page(&mut out);
     matcher.fill_address_bar(&mut out);
     matcher.fill_tabs(&mut out);
     matcher.fill_shortcuts_and_mouse(&mut out, shortcuts, link_clicks);

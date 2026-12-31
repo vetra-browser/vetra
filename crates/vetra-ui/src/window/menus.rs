@@ -1715,6 +1715,7 @@ impl VetraWindow {
             hints.new_window.as_deref(),
             hints.new_anonymous_window.as_deref(),
             hints.open_file.as_deref(),
+            hints.find_in_page.as_deref(),
             hints.close_window.as_deref(),
             hints.history.as_deref(),
             hints.downloads.as_deref(),
@@ -1792,6 +1793,7 @@ impl VetraWindow {
         let geom = self.compute_main_menu_popup_geometry(&hints, fallback_y, window, cx);
         let callbacks = Self::build_main_menu_callbacks(window, cx);
         let menu_zoom = self.current_menu_zoom_state();
+        let can_find_in_page = self.can_find_in_active_tab();
         let animations_enabled = self.settings.animations;
         self.main_menu.open_gen = self.main_menu.open_gen.wrapping_add(1);
         let open_gen = self.main_menu.open_gen;
@@ -1808,6 +1810,7 @@ impl VetraWindow {
                             palette,
                             language,
                             zoom: menu_zoom,
+                            can_find_in_page,
                             hints,
                             customizing_toolbar,
                             animations_enabled,
@@ -1849,6 +1852,7 @@ impl VetraWindow {
             new_window: hint(ShortcutAction::NewWindow),
             new_anonymous_window: hint(ShortcutAction::NewAnonymousWindow),
             open_file: hint(ShortcutAction::OpenFile),
+            find_in_page: hint(ShortcutAction::FindInPage),
             close_window: hint(ShortcutAction::CloseWindow),
             history: hint(ShortcutAction::OpenHistory),
             downloads: hint(ShortcutAction::OpenDownloads),
@@ -1914,6 +1918,10 @@ impl VetraWindow {
             open_file: entity_cb(|this, cx| {
                 this.close_menu_popup(false, cx);
                 this.prompt_and_open_files(cx);
+            }),
+            find_in_page: window_cb(|this, win, cx| {
+                this.close_menu_popup(false, cx);
+                this.trigger_find_in_page(false, win, cx);
             }),
             zoom_out: entity_cb(|this, cx| {
                 this.step_active_tab_zoom(false, cx);

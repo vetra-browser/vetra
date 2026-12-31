@@ -120,14 +120,17 @@ impl DownloadRecord {
         if query_lower.is_empty() {
             return true;
         }
-        self.filename.to_lowercase().contains(query_lower)
-            || self.url.to_lowercase().contains(query_lower)
-            || self.original_url.to_lowercase().contains(query_lower)
-            || self
-                .full_path
-                .to_string_lossy()
-                .to_lowercase()
-                .contains(query_lower)
+        let fold = |s: &str| -> String {
+            s.chars()
+                .flat_map(char::to_lowercase)
+                .map(|ch| if ch == 'ё' { 'е' } else { ch })
+                .collect()
+        };
+        let needle = fold(query_lower);
+        fold(&self.filename).contains(&needle)
+            || fold(&self.url).contains(&needle)
+            || fold(&self.original_url).contains(&needle)
+            || fold(&self.full_path.to_string_lossy()).contains(&needle)
     }
 }
 
@@ -694,5 +697,16 @@ mod tests {
             format_download_eta(0, 1000, 200, Language::English).as_deref(),
             Some("5 s")
         );
+    }
+
+    #[test]
+    fn download_query_matches_ye_and_yo_interchangeably() {
+        let mut rec = sample_record(1, DownloadState::Completed);
+        rec.filename = "Зелёная_ёлка.pdf".to_string();
+        assert!(rec.matches_query("елка"));
+        assert!(rec.matches_query("ёлка"));
+        assert!(rec.matches_query("зеленая"));
+        assert!(rec.matches_query("ЗЕЛЁНАЯ"));
+        assert!(!rec.matches_query("берёза"));
     }
 }

@@ -126,6 +126,17 @@ pub(crate) enum EngineOp {
         tab_id: TabId,
         explicit_percent: Option<u16>,
     },
+    FindInPage {
+        tab_id: TabId,
+        query: String,
+        forward: bool,
+        match_case: bool,
+        find_next: bool,
+    },
+    StopFinding {
+        tab_id: TabId,
+        clear_selection: bool,
+    },
     ReleaseDeferredMedia {
         tab_id: TabId,
     },
@@ -336,6 +347,8 @@ pub(crate) fn trigger_ui_work(sched: Option<UiWorkScheduler>) {
     }
 }
 
+pub(crate) type ScrolledFindMatchKey = (i32, usize);
+
 #[expect(
     clippy::struct_excessive_bools,
     reason = "central CEF runtime state holding independent lifecycle and preference flags"
@@ -364,6 +377,7 @@ pub(crate) struct SharedState {
     pub(crate) reported_media_audible: HashSet<TabId>,
     pub(crate) muted_tabs: HashSet<TabId>,
     pub(crate) defer_background_tab_media: bool,
+    pub(crate) animations_enabled: bool,
     pub(crate) media_deferred_tabs: HashSet<TabId>,
     pub(crate) intercepted_shortcuts: HashSet<String>,
     pub(crate) pending_hide_until: HashMap<TabId, std::time::Instant>,
@@ -384,6 +398,10 @@ pub(crate) struct SharedState {
     pub(crate) active_context_menus: HashMap<TabId, ActiveCefContextMenu>,
     pub(crate) last_context_link_text: HashMap<TabId, String>,
     pub(crate) recent_file_drag_enter: HashMap<TabId, std::time::Instant>,
+    pub(crate) last_find_query: HashMap<TabId, (String, bool)>,
+    pub(crate) last_scrolled_find_match: HashMap<TabId, ScrolledFindMatchKey>,
+    pub(crate) find_scroll_smooth: HashMap<TabId, bool>,
+    pub(crate) last_find_step_at: HashMap<TabId, std::time::Instant>,
     pub(crate) next_context_menu_id: u64,
     pub(crate) next_devtools_msg_id: i32,
     pub(crate) pending_devtools_registrations: HashMap<(TabId, i32), Registration>,
@@ -430,6 +448,7 @@ impl SharedState {
             reported_media_audible: HashSet::new(),
             muted_tabs: HashSet::new(),
             defer_background_tab_media: true,
+            animations_enabled: true,
             media_deferred_tabs: HashSet::new(),
             intercepted_shortcuts: HashSet::new(),
             pending_hide_until: HashMap::new(),
@@ -450,6 +469,10 @@ impl SharedState {
             active_context_menus: HashMap::new(),
             last_context_link_text: HashMap::new(),
             recent_file_drag_enter: HashMap::new(),
+            last_find_query: HashMap::new(),
+            last_scrolled_find_match: HashMap::new(),
+            find_scroll_smooth: HashMap::new(),
+            last_find_step_at: HashMap::new(),
             next_context_menu_id: 1,
             next_devtools_msg_id: 1,
             pending_devtools_registrations: HashMap::new(),
@@ -506,6 +529,7 @@ impl SharedState {
             self.suppressed_js_dialog_tabs.remove(&tab_id);
             self.last_context_link_text.remove(&tab_id);
             self.recent_file_drag_enter.remove(&tab_id);
+            self.clear_tab_find_state(tab_id);
             regs.extend(self.take_tab_devtools_registrations(tab_id));
             if let Some(menu) = self.active_context_menus.remove(&tab_id) {
                 self.pending_cancel_context_menus.push(menu);
@@ -646,6 +670,23 @@ impl SharedState {
                 .to_decision()
         };
         decision == PermissionDecision::Allow
+    }
+
+    pub(crate) fn clear_tab_find_state(&mut self, tab_id: TabId) {
+        self.last_find_query.remove(&tab_id);
+        self.last_scrolled_find_match.remove(&tab_id);
+        self.find_scroll_smooth.remove(&tab_id);
+        self.last_find_step_at.remove(&tab_id);
+    }
+
+    pub(crate) fn drop_queued_find_results_for_tab(&mut self, tab_id: TabId) {
+        let keep = |ev: &EngineEvent| !matches!(ev, EngineEvent::FindResult { tab_id: t, .. } if *t == tab_id);
+        self.events.retain(keep);
+        if let Some(&host_id) = self.tab_hosts.get(&tab_id)
+            && let Some(host) = self.hosts.get_mut(&host_id)
+        {
+            host.events.retain(keep);
+        }
     }
 
     pub(crate) fn push_event_for_tab(&mut self, tab_id: TabId, event: EngineEvent) {
@@ -897,6 +938,7 @@ pub(crate) fn record_frame_load_start(
     state.playing_media_frames.remove(&tab_id);
     state.js_dialog_counts.remove(&tab_id);
     state.suppressed_js_dialog_tabs.remove(&tab_id);
+    state.clear_tab_find_state(tab_id);
     let _ = state.sync_tab_media_playing(tab_id);
     emit_tab_load_if_changed(&mut state, tab_id)
 }

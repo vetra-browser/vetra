@@ -147,9 +147,17 @@ pub struct HistoryDayGroup {
     pub entries: Vec<HistoryEntry>,
 }
 
+fn fold_search_text(input: &str) -> String {
+    input
+        .chars()
+        .flat_map(char::to_lowercase)
+        .map(|ch| if ch == 'ё' { 'е' } else { ch })
+        .collect()
+}
+
 fn normalize_search_query(raw: &str) -> Vec<String> {
     raw.split_whitespace()
-        .map(str::to_lowercase)
+        .map(fold_search_text)
         .filter(|part| !part.is_empty())
         .collect()
 }
@@ -158,8 +166,8 @@ fn entry_matches_terms(entry: &HistoryEntry, terms: &[String]) -> bool {
     if terms.is_empty() {
         return true;
     }
-    let title_lower = entry.title.to_lowercase();
-    let url_lower = entry.url.to_lowercase();
+    let title_lower = fold_search_text(&entry.title);
+    let url_lower = fold_search_text(&entry.url);
     terms
         .iter()
         .all(|term| title_lower.contains(term) || url_lower.contains(term))
@@ -977,5 +985,32 @@ mod tests {
                 ("https://google.com/", 1_000),
             ]
         );
+    }
+
+    #[test]
+    fn history_search_matches_ye_and_yo_interchangeably() {
+        let mut h = BrowsingHistory::new();
+        h.record_visit(
+            "https://example.com/tree",
+            "Зелёная ёлка",
+            1_000,
+            HistoryRetention::Forever,
+        );
+        h.record_visit(
+            "https://example.com/spruce",
+            "Обычная елка",
+            2_000,
+            HistoryRetention::Forever,
+        );
+        let count = |query: &str| -> usize {
+            h.query_grouped(query, 0, 0, Language::Russian)
+                .iter()
+                .map(|g| g.entries.len())
+                .sum()
+        };
+        assert_eq!(count("елка"), 2);
+        assert_eq!(count("ёлка"), 2);
+        assert_eq!(count("зеленая"), 1);
+        assert_eq!(count("ЗЕЛЁНАЯ"), 1);
     }
 }

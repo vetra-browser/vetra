@@ -1041,6 +1041,7 @@ type PumpWindowTarget = (
     usize,
     f32,
     Arc<AtomicBool>,
+    (usize, Arc<AtomicBool>),
     Vec<usize>,
 );
 
@@ -1085,6 +1086,7 @@ fn collect_pump_window_targets(
                         view.close_confirm.closing_hwnd,
                         view.js_dialogs.hwnd,
                         view.js_dialogs.closing_hwnd,
+                        view.find_bar.closing_hwnd,
                         view.page_context_menu.closing_hwnd,
                         view.page_context_menu.closing_submenu_hwnd,
                     ] {
@@ -1104,6 +1106,10 @@ fn collect_pump_window_targets(
                         view.window_hwnd.load(Ordering::Relaxed),
                         f32::from_bits(view.window_scale_bits.load(Ordering::Relaxed)),
                         view.pending_paint_flush.clone(),
+                        (
+                            view.find_bar.hwnd,
+                            view.find_bar.pending_paint_flush.clone(),
+                        ),
                         popups,
                     )
                 })
@@ -1150,7 +1156,7 @@ fn spawn_shared_engine_pump(
             } else {
                 high_res_timer_guard = None;
             }
-            for &(handle, hwnd_raw, scale, _, _) in &targets {
+            for &(handle, hwnd_raw, scale, _, _, _) in &targets {
                 if quitting.load(Ordering::Acquire) {
                     break;
                 }
@@ -1177,12 +1183,21 @@ fn spawn_shared_engine_pump(
             }
             if !quitting.load(Ordering::Acquire) && !targets.is_empty() {
                 let mut windows_to_paint = Vec::with_capacity(targets.len() * 2);
-                for &(_, h, _, ref pending, ref popups) in &targets {
+                for &(_, h, _, ref pending, (find_bar_hwnd, ref find_bar_pending), ref popups) in
+                    &targets
+                {
                     push_unique_paint_target(
                         &mut windows_to_paint,
                         h,
                         pending.load(Ordering::Acquire),
                     );
+                    if find_bar_hwnd != 0 {
+                        push_unique_paint_target(
+                            &mut windows_to_paint,
+                            find_bar_hwnd,
+                            find_bar_pending.swap(false, Ordering::AcqRel),
+                        );
+                    }
                     for &popup_hwnd in popups {
                         push_unique_paint_target(&mut windows_to_paint, popup_hwnd, false);
                     }

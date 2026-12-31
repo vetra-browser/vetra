@@ -475,6 +475,60 @@ impl WebEngine for CefEngine {
         Ok(())
     }
 
+    fn find_in_page(
+        &self,
+        tab_id: TabId,
+        query: &str,
+        forward: bool,
+        match_case: bool,
+        find_next: bool,
+    ) -> Result<(), EngineError> {
+        let host_id = {
+            let mut state = self.runtime.shared.lock().expect("cef state lock");
+            if !find_next {
+                state.pending_ops.retain(
+                    |op| !matches!(op, EngineOp::FindInPage { tab_id: t, .. } if *t == tab_id),
+                );
+                state.drop_queued_find_results_for_tab(tab_id);
+            }
+            state.pending_ops.push(EngineOp::FindInPage {
+                tab_id,
+                query: query.to_string(),
+                forward,
+                match_case,
+                find_next,
+            });
+            state.tab_hosts.get(&tab_id).copied()
+        };
+        if let Some(hid) = host_id {
+            self.runtime.schedule_ui_pump_for(hid);
+        } else {
+            self.runtime.schedule_ui_pump();
+        }
+        Ok(())
+    }
+
+    fn stop_finding(&self, tab_id: TabId, clear_selection: bool) -> Result<(), EngineError> {
+        let host_id = {
+            let mut state = self.runtime.shared.lock().expect("cef state lock");
+            state
+                .pending_ops
+                .retain(|op| !matches!(op, EngineOp::FindInPage { tab_id: t, .. } if *t == tab_id));
+            state.drop_queued_find_results_for_tab(tab_id);
+            state.pending_ops.push(EngineOp::StopFinding {
+                tab_id,
+                clear_selection,
+            });
+            state.tab_hosts.get(&tab_id).copied()
+        };
+        if let Some(hid) = host_id {
+            self.runtime.schedule_ui_pump_for(hid);
+        } else {
+            self.runtime.schedule_ui_pump();
+        }
+        Ok(())
+    }
+
     fn set_defer_background_tab_media(&self, enabled: bool) {
         let released = self
             .runtime
@@ -485,6 +539,14 @@ impl WebEngine for CefEngine {
         if released > 0 {
             self.runtime.schedule_ui_pump();
         }
+    }
+
+    fn set_animations_enabled(&self, enabled: bool) {
+        self.runtime
+            .shared
+            .lock()
+            .expect("cef state lock")
+            .animations_enabled = enabled;
     }
 
     fn exit_fullscreen(&self, tab_id: TabId, will_cause_resize: bool) -> Result<(), EngineError> {

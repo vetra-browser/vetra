@@ -1,17 +1,27 @@
 use gpui::{IntoElement, ScrollHandle, SharedString, div, prelude::*, px};
-use vetra_core::{Language, SearchEngineCatalog, SearchEngineDraft, SearchEngineValidationError};
-
-use super::render_section_heading;
-use super::types::{
-    SearchEngineEditorField, SearchEngineEditorView, SearchEngineFieldClearHandler,
-    SearchEngineFieldMouseDownHandler, SearchEngineFieldView, SearchEngineIdHandler,
-    SearchEngineItemView,
+use vetra_core::{
+    FindBarPosition, Language, SearchEngineCatalog, SearchEngineDraft, SearchEngineValidationError,
 };
+
+use super::types::{
+    FindBarPositionSelectHandler, SearchEngineEditorField, SearchEngineEditorView,
+    SearchEngineFieldClearHandler, SearchEngineFieldMouseDownHandler, SearchEngineFieldView,
+    SearchEngineIdHandler, SearchEngineItemView, find_bar_position_label,
+};
+use super::{
+    GroupResetSpec, render_group_header_with_reset, render_section_heading, settings_row_collapse,
+};
+use crate::pages::SelectDismissHandler;
 use crate::widgets::{
     AnimatedCollapse, ClickHandler, SearchEngineEditorSpec, SearchEngineFieldBinding,
-    SearchEngineListCard, SearchEngineListRowSpec, SmoothScrollHandle, UiPalette,
+    SearchEngineListCard, SearchEngineListRowSpec, Select, SelectOption, SettingRow,
+    SettingToggleRow, SmoothScrollHandle, UiPalette,
 };
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "flat search section visibility and find-in-page toggle flags"
+)]
 pub(super) struct SearchSectionInput {
     pub palette: UiPalette,
     pub language: Language,
@@ -23,6 +33,11 @@ pub(super) struct SearchSectionInput {
     pub items: Vec<SearchEngineItemView>,
     pub editor: SearchEngineEditorView,
     pub matched_engine_ids: Vec<String>,
+    pub show_find_bar_position: bool,
+    pub show_find_toggle_on_shortcut: bool,
+    pub find_bar_position: FindBarPosition,
+    pub find_bar_position_select_open: bool,
+    pub find_in_page_toggle_on_shortcut: bool,
 }
 
 pub(super) struct SearchSectionActions {
@@ -35,6 +50,11 @@ pub(super) struct SearchSectionActions {
     pub delete_search_engine: ClickHandler,
     pub cancel_search_engine_edit: ClickHandler,
     pub save_search_engine_edit: ClickHandler,
+    pub toggle_find_bar_position_select: ClickHandler,
+    pub dismiss_find_bar_position_select: SelectDismissHandler,
+    pub select_find_bar_position: FindBarPositionSelectHandler,
+    pub toggle_find_in_page_toggle_on_shortcut: ClickHandler,
+    pub reset_find_in_page: ClickHandler,
 }
 
 #[expect(
@@ -315,6 +335,102 @@ fn build_search_engine_row_spec(
     }
 }
 
+fn build_find_bar_position_select(
+    language: Language,
+    position: FindBarPosition,
+    open: bool,
+    palette: &UiPalette,
+    on_toggle: ClickHandler,
+    on_dismiss: SelectDismissHandler,
+    on_select: &FindBarPositionSelectHandler,
+) -> Select {
+    let mut control = Select::new("setting-find-bar-position-select", open)
+        .palette(*palette)
+        .on_toggle(on_toggle)
+        .on_dismiss(on_dismiss);
+    for candidate in FindBarPosition::ALL {
+        let opt_id = SharedString::from(format!(
+            "setting-find-bar-position-{}",
+            candidate.config_key()
+        ));
+        let cb = on_select.clone();
+        control = control.option(
+            SelectOption::new(
+                opt_id,
+                find_bar_position_label(candidate, language),
+                candidate == position,
+            )
+            .on_click(move |_, window, cx| cb(&candidate, window, cx)),
+        );
+    }
+    control
+}
+
+struct FindInPageRowsSpec {
+    palette: UiPalette,
+    language: Language,
+    show_position: bool,
+    show_toggle_on_shortcut: bool,
+    position: FindBarPosition,
+    toggle_on_shortcut: bool,
+    position_control: Select,
+    on_toggle_shortcut: ClickHandler,
+    on_reset: ClickHandler,
+}
+
+fn render_find_in_page_rows(spec: FindInPageRowsSpec) -> impl IntoElement + use<> {
+    let palette = spec.palette;
+    let s = spec.language.strings();
+    let visible = spec.show_position || spec.show_toggle_on_shortcut;
+    let is_custom = spec.position != FindBarPosition::default() || spec.toggle_on_shortcut;
+    AnimatedCollapse::new("search-group-find-in-page", visible, move || {
+        div()
+            .w_full()
+            .pb(px(10.0))
+            .flex()
+            .flex_col()
+            .child(render_group_header_with_reset(
+                s.settings_find_in_page_group,
+                spec.language,
+                &palette,
+                GroupResetSpec {
+                    reveal_id: "setting-find-in-page-reset-reveal",
+                    button_id: "setting-find-in-page-reset",
+                    is_custom,
+                    on_reset: spec.on_reset,
+                },
+            ))
+            .child(settings_row_collapse(
+                "search-row-find-bar-position",
+                spec.show_position,
+                move || {
+                    SettingRow::new(
+                        "setting-find-bar-position",
+                        s.settings_find_bar_position_title,
+                        spec.position_control,
+                    )
+                    .description(s.settings_find_bar_position_description)
+                    .palette(palette)
+                },
+            ))
+            .child(settings_row_collapse(
+                "search-row-find-toggle-on-shortcut",
+                spec.show_toggle_on_shortcut,
+                move || {
+                    SettingToggleRow::new(
+                        "setting-find-in-page-toggle-on-shortcut",
+                        s.settings_find_toggle_on_shortcut_title,
+                        spec.toggle_on_shortcut,
+                    )
+                    .description(s.settings_find_toggle_on_shortcut_description)
+                    .palette(palette)
+                    .on_click(spec.on_toggle_shortcut)
+                },
+            ))
+    })
+    .fast(true)
+}
+
 pub(super) fn render_search_section(
     input: SearchSectionInput,
     actions: SearchSectionActions,
@@ -326,6 +442,7 @@ pub(super) fn render_search_section(
     let can_restore_engines = input.search_engines.has_modified_or_missing_builtins();
     let is_adding = input.editor.is_adding;
     let inspected_id = input.editor.inspected_id.clone();
+    let show_search_engines = !input.matched_engine_ids.is_empty();
 
     let editor_spec = build_editor_spec(
         input.editor,
@@ -371,6 +488,27 @@ pub(super) fn render_search_section(
         ));
     }
 
+    let position_control = build_find_bar_position_select(
+        language,
+        input.find_bar_position,
+        input.find_bar_position_select_open,
+        &palette,
+        actions.toggle_find_bar_position_select,
+        actions.dismiss_find_bar_position_select,
+        &actions.select_find_bar_position,
+    );
+    let find_in_page_rows = render_find_in_page_rows(FindInPageRowsSpec {
+        palette,
+        language,
+        show_position: input.show_find_bar_position,
+        show_toggle_on_shortcut: input.show_find_toggle_on_shortcut,
+        position: input.find_bar_position,
+        toggle_on_shortcut: input.find_in_page_toggle_on_shortcut,
+        position_control,
+        on_toggle_shortcut: actions.toggle_find_in_page_toggle_on_shortcut,
+        on_reset: actions.reset_find_in_page,
+    });
+
     AnimatedCollapse::new("search-section-search", input.visible, move || {
         div()
             .w_full()
@@ -378,7 +516,15 @@ pub(super) fn render_search_section(
             .flex()
             .flex_col()
             .child(render_section_heading(s.settings_section_search, &palette))
-            .child(div().w_full().pb(px(16.0)).child(search_engine_list))
+            .child(
+                AnimatedCollapse::new(
+                    "search-row-search-engines",
+                    show_search_engines,
+                    move || div().w_full().pb(px(22.0)).child(search_engine_list),
+                )
+                .fast(true),
+            )
+            .child(find_in_page_rows)
     })
     .fast(true)
 }

@@ -21,7 +21,7 @@ use crate::widgets::{
     sync_window_hover_state,
 };
 
-pub const MENU_POPUP_HEIGHT: f32 = menu_popup_height(12, 4);
+pub const MENU_POPUP_HEIGHT: f32 = menu_popup_height(13, 4);
 pub const MENU_POPUP_SLIDE_OFFSET_PX: f32 = 8.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,6 +29,7 @@ pub enum MainMenuActionRow {
     NewWindow,
     NewAnonymousWindow,
     OpenFile,
+    FindInPage,
     CustomizeToolbar,
     History,
     Downloads,
@@ -41,10 +42,11 @@ pub enum MainMenuActionRow {
 
 impl MainMenuActionRow {
     #[cfg(test)]
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::NewWindow,
         Self::NewAnonymousWindow,
         Self::OpenFile,
+        Self::FindInPage,
         Self::CustomizeToolbar,
         Self::History,
         Self::Downloads,
@@ -60,6 +62,7 @@ impl MainMenuActionRow {
             Self::NewWindow => IconGlyph::AppWindow,
             Self::NewAnonymousWindow => IconGlyph::HatGlasses,
             Self::OpenFile => IconGlyph::FolderOpen,
+            Self::FindInPage => IconGlyph::Search,
             Self::CustomizeToolbar => {
                 if customizing_toolbar {
                     IconGlyph::Check
@@ -81,7 +84,7 @@ impl MainMenuActionRow {
 pub(crate) const MAIN_MENU_HAS_LEADING_ICONS: bool = true;
 
 pub(crate) const fn main_menu_zoom_icon() -> IconGlyph {
-    IconGlyph::Search
+    IconGlyph::ZoomIn
 }
 
 pub(crate) fn build_main_menu_item(
@@ -143,6 +146,7 @@ pub fn measure_main_menu_width(
     new_window_hint: Option<&str>,
     new_anonymous_window_hint: Option<&str>,
     open_file_hint: Option<&str>,
+    find_in_page_hint: Option<&str>,
     close_window_hint: Option<&str>,
     history_hint: Option<&str>,
     downloads_hint: Option<&str>,
@@ -161,6 +165,7 @@ pub fn measure_main_menu_width(
         (strings.menu_new_window, new_window_hint),
         (strings.menu_new_anonymous_window, new_anonymous_window_hint),
         (strings.menu_open_file, open_file_hint),
+        (strings.menu_find_in_page, find_in_page_hint),
         (customize_label, None),
         (strings.menu_history, history_hint),
         (strings.menu_downloads, downloads_hint),
@@ -392,9 +397,11 @@ pub struct MenuPopupView {
     palette: UiPalette,
     language: Language,
     zoom: MenuZoomState,
+    can_find_in_page: bool,
     new_window_hint: Option<SharedString>,
     new_anonymous_window_hint: Option<SharedString>,
     open_file_hint: Option<SharedString>,
+    find_in_page_hint: Option<SharedString>,
     close_window_hint: Option<SharedString>,
     history_hint: Option<SharedString>,
     downloads_hint: Option<SharedString>,
@@ -406,6 +413,7 @@ pub struct MenuPopupView {
     on_new_window: MenuPopupCallback,
     on_new_anonymous_window: MenuPopupCallback,
     on_open_file: MenuPopupCallback,
+    on_find_in_page: MenuPopupCallback,
     on_zoom_out: MenuPopupCallback,
     on_zoom_in: MenuPopupCallback,
     on_zoom_reset: MenuPopupCallback,
@@ -424,6 +432,7 @@ pub struct MenuPopupHints {
     pub new_window: Option<SharedString>,
     pub new_anonymous_window: Option<SharedString>,
     pub open_file: Option<SharedString>,
+    pub find_in_page: Option<SharedString>,
     pub close_window: Option<SharedString>,
     pub history: Option<SharedString>,
     pub downloads: Option<SharedString>,
@@ -436,6 +445,7 @@ pub struct MenuPopupCallbacks {
     pub new_window: MenuPopupCallback,
     pub new_anonymous_window: MenuPopupCallback,
     pub open_file: MenuPopupCallback,
+    pub find_in_page: MenuPopupCallback,
     pub zoom_out: MenuPopupCallback,
     pub zoom_in: MenuPopupCallback,
     pub zoom_reset: MenuPopupCallback,
@@ -454,6 +464,7 @@ pub struct MenuPopupProps {
     pub palette: UiPalette,
     pub language: Language,
     pub zoom: MenuZoomState,
+    pub can_find_in_page: bool,
     pub hints: MenuPopupHints,
     pub customizing_toolbar: bool,
     pub animations_enabled: bool,
@@ -474,9 +485,11 @@ impl MenuPopupView {
             palette: props.palette,
             language: props.language,
             zoom: props.zoom,
+            can_find_in_page: props.can_find_in_page,
             new_window_hint: props.hints.new_window,
             new_anonymous_window_hint: props.hints.new_anonymous_window,
             open_file_hint: props.hints.open_file,
+            find_in_page_hint: props.hints.find_in_page,
             close_window_hint: props.hints.close_window,
             history_hint: props.hints.history,
             downloads_hint: props.hints.downloads,
@@ -493,6 +506,7 @@ impl MenuPopupView {
             on_new_window: callbacks.new_window,
             on_new_anonymous_window: callbacks.new_anonymous_window,
             on_open_file: callbacks.open_file,
+            on_find_in_page: callbacks.find_in_page,
             on_zoom_out: callbacks.zoom_out,
             on_zoom_in: callbacks.zoom_in,
             on_zoom_reset: callbacks.zoom_reset,
@@ -566,6 +580,11 @@ impl MenuPopupView {
 
     pub fn set_open_file_hint(&mut self, hint: Option<SharedString>, cx: &mut Context<Self>) {
         self.open_file_hint = hint;
+        cx.notify();
+    }
+
+    pub fn set_find_in_page_hint(&mut self, hint: Option<SharedString>, cx: &mut Context<Self>) {
+        self.find_in_page_hint = hint;
         cx.notify();
     }
 
@@ -866,6 +885,17 @@ impl Render for MenuPopupView {
             ))
             .divider()
             .child(self.render_zoom_row(cx))
+            .item(
+                self.build_action_item(
+                    MainMenuActionRow::FindInPage,
+                    "menu-find-in-page",
+                    strings.menu_find_in_page,
+                    self.find_in_page_hint.as_ref(),
+                    &self.on_find_in_page,
+                    cx,
+                )
+                .disabled(!self.can_find_in_page),
+            )
             .divider()
             .item(self.build_action_item(
                 MainMenuActionRow::CustomizeToolbar,

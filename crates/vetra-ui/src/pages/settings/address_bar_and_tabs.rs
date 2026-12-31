@@ -11,12 +11,15 @@ use super::types::{
     UrlPartToggleHandler, close_tab_activation_label, idle_unload_timeout_label, url_part_example,
     url_part_label, url_part_mode_label_for, url_part_select_id,
 };
-use super::{render_section_heading, settings_indented_row_collapse, settings_row_collapse};
+use super::{
+    GroupResetSpec, render_group_header_with_reset, render_section_heading,
+    settings_indented_row_collapse, settings_row_collapse,
+};
 use crate::motion::{InteractiveMotion, lerp_hsla};
 use crate::pages::{SelectDismissHandler, SettingsSearchMatches};
 use crate::widgets::{
-    AnimatedCollapse, AnimatedHorizontalReveal, ClickHandler, IconButton, IconGlyph, SectionHeader,
-    Select, SelectOption, SettingRow, SettingToggleRow, UiPalette,
+    AnimatedCollapse, AnimatedHorizontalReveal, ClickHandler, Select, SelectOption, SettingRow,
+    SettingToggleRow, UiPalette,
 };
 
 #[expect(
@@ -288,45 +291,6 @@ fn build_url_parts_preview(
             url_display.fragment,
             &palette,
         ))
-}
-
-struct GroupResetSpec {
-    reveal_id: &'static str,
-    button_id: &'static str,
-    is_custom: bool,
-    on_reset: ClickHandler,
-}
-
-fn render_group_header_with_reset(
-    title: &'static str,
-    language: Language,
-    palette: &UiPalette,
-    reset: GroupResetSpec,
-) -> impl IntoElement + use<> {
-    let palette = *palette;
-    let s = language.strings();
-    div().pb(px(8.0)).child(
-        div()
-            .min_h(px(24.0))
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .child(SectionHeader::new(title).palette(palette))
-            .child(
-                AnimatedHorizontalReveal::new(reset.reveal_id, reset.is_custom, move || {
-                    IconButton::new(reset.button_id, IconGlyph::RotateCw)
-                        .ghost()
-                        .danger_on_hover()
-                        .box_size(24.0)
-                        .icon_size(13.0)
-                        .palette(palette)
-                        .tooltip(s.settings_downloads_folder_reset)
-                        .on_click(reset.on_reset)
-                })
-                .leading_gap_px(6.0),
-            ),
-    )
 }
 
 fn render_url_parts_group(

@@ -221,6 +221,7 @@ impl VetraWindow {
                 || self.toolbar.closing_bar_window.is_some()
                 || self.close_confirm.closing_window.is_some()
                 || self.js_dialogs.closing_window.is_some()
+                || self.find_bar.closing_window.is_some()
                 || self.blocked_popups.closing_window.is_some()
                 || self.page_zoom.closing_window.is_some()
                 || self.page_context_menu.closing_window.is_some()
@@ -563,6 +564,9 @@ impl VetraWindow {
         if let Some(pz) = self.page_zoom.window {
             let _ = pz.update(cx, |view, _win, cx| view.set_language(language, cx));
         }
+        if let Some(fb) = self.find_bar.window {
+            let _ = fb.update(cx, |view, _win, cx| view.set_language(language, cx));
+        }
         if let Some(nav_menu) = self.nav_history.window {
             let _ = nav_menu.update(cx, |view, _win, cx| view.set_language(language, cx));
         }
@@ -655,6 +659,7 @@ impl VetraWindow {
             if !self.settings.animations {
                 self.clear_disabled_motion_animations();
             }
+            self.engine.set_animations_enabled(self.settings.animations);
             cx.set_reduce_motion(should_reduce_motion(&self.settings));
         }
         for st in self.internal_pages.settings_tabs.values_mut() {
@@ -701,6 +706,9 @@ impl VetraWindow {
         if let Some(pz) = self.page_zoom.window {
             let _ = pz.update(cx, |view, _win, cx| view.set_language(language, cx));
         }
+        if let Some(fb) = self.find_bar.window {
+            let _ = fb.update(cx, |view, _win, cx| view.set_language(language, cx));
+        }
         if let Some(nav_menu) = self.nav_history.window {
             let _ = nav_menu.update(cx, |view, _win, cx| view.set_language(language, cx));
         }
@@ -726,6 +734,46 @@ impl VetraWindow {
         }
         self.sync_window_title(window);
         self.sync_session_persistence(Instant::now(), false);
+        cx.notify();
+    }
+
+    pub(super) fn set_find_bar_position(
+        &mut self,
+        position: vetra_core::FindBarPosition,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings.find_bar_position == position {
+            return;
+        }
+        self.settings.find_bar_position = position;
+        self.persist_and_sync_settings(cx);
+        cx.notify();
+    }
+
+    pub(super) fn set_find_in_page_toggle_on_shortcut(
+        &mut self,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings.find_in_page_toggle_on_shortcut == enabled {
+            return;
+        }
+        self.settings.find_in_page_toggle_on_shortcut = enabled;
+        self.persist_and_sync_settings(cx);
+        cx.notify();
+    }
+
+    pub(super) fn reset_find_in_page_settings(&mut self, cx: &mut Context<Self>) {
+        let defaults = vetra_core::AppSettings::default();
+        if self.settings.find_bar_position == defaults.find_bar_position
+            && self.settings.find_in_page_toggle_on_shortcut
+                == defaults.find_in_page_toggle_on_shortcut
+        {
+            return;
+        }
+        self.settings.find_bar_position = defaults.find_bar_position;
+        self.settings.find_in_page_toggle_on_shortcut = defaults.find_in_page_toggle_on_shortcut;
+        self.persist_and_sync_settings(cx);
         cx.notify();
     }
 
@@ -868,6 +916,7 @@ impl VetraWindow {
             return;
         }
         self.settings.animations = enabled;
+        self.engine.set_animations_enabled(enabled);
         self.persist_and_sync_settings(cx);
         if !enabled {
             self.tab_strip.opening_tabs.clear();
@@ -936,6 +985,7 @@ impl VetraWindow {
         self.close_address_suggestions(true, cx);
         self.close_permission_prompt_popup(true, cx);
         self.close_js_dialog_immediately(cx);
+        self.close_find_bar_immediately(cx);
         self.close_blocked_popups_popup(true, cx);
         self.close_site_info_popup(true, cx);
         self.close_certificate_modal_immediately(cx);

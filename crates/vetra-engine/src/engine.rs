@@ -321,9 +321,44 @@ pub trait WebEngine {
         Ok(())
     }
 
+    /// Searches for `query` within the active document of `tab_id`.
+    /// Results arrive asynchronously via [`EngineEvent::FindResult`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] if the backend cannot dispatch the find request for `tab_id`.
+    fn find_in_page(
+        &self,
+        tab_id: TabId,
+        query: &str,
+        forward: bool,
+        match_case: bool,
+        find_next: bool,
+    ) -> Result<(), EngineError> {
+        let _ = (tab_id, query, forward, match_case, find_next);
+        Ok(())
+    }
+
+    /// Cancels any active find-in-page session for `tab_id`, clearing match highlights
+    /// (and optionally the active match selection when `clear_selection` is `true`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] if the backend cannot stop finding on `tab_id`.
+    fn stop_finding(&self, tab_id: TabId, clear_selection: bool) -> Result<(), EngineError> {
+        let _ = (tab_id, clear_selection);
+        Ok(())
+    }
+
     /// Controls whether newly loaded background tabs defer media autoplay until the tab
     /// becomes active for the first time (or this setting is turned off).
     fn set_defer_background_tab_media(&self, enabled: bool) {
+        let _ = enabled;
+    }
+
+    /// Updates whether UI/motion animations are enabled so engine-side motion (such as
+    /// short-distance smooth scroll on find-in-page stepping) respects the user's preference.
+    fn set_animations_enabled(&self, enabled: bool) {
         let _ = enabled;
     }
 

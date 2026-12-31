@@ -4,6 +4,7 @@ mod certificate_modal;
 mod customize;
 mod downloads_popup;
 mod edge_hints;
+mod find_bar;
 mod js_dialog;
 mod menus;
 mod modal;
@@ -44,6 +45,12 @@ pub use downloads_popup::{
     DownloadsPopupCallbacks, DownloadsPopupView, downloads_popup_height, format_download_subtitle,
 };
 pub use edge_hints::{EmptyEdgeHintSnapshot, EmptyEdgeHintsOverlayView};
+pub use find_bar::{
+    FIND_BAR_HEIGHT_PX, FIND_BAR_LEFT_MARGIN_PX, FIND_BAR_RIGHT_MARGIN_PX,
+    FIND_BAR_SLIDE_OFFSET_PX, FIND_BAR_TOP_MARGIN_PX, FIND_BAR_WIDTH_PX, FindBarCallbacks,
+    FindBarMatchState, FindBarOpenProps, FindBarPopupView, FindBarShortcutHints,
+    FindBarTabSnapshot, FindBarTooltipHover,
+};
 pub use js_dialog::{
     JsDialogActivatedHandler, JsDialogDraft, JsDialogHostCallbacks, JsDialogResponseHandler,
     JsDialogShortcutHandler, JsDialogView, JsDialogWindowCloseHandler,
@@ -110,8 +117,8 @@ mod tests {
     use crate::widgets::menu_popup_height;
 
     #[test]
-    fn main_menu_popup_height_accounts_for_twelve_items_and_four_dividers() {
-        assert_eq!(MENU_POPUP_HEIGHT, menu_popup_height(12, 4));
+    fn main_menu_popup_height_accounts_for_thirteen_items_and_four_dividers() {
+        assert_eq!(MENU_POPUP_HEIGHT, menu_popup_height(13, 4));
     }
 
     #[test]
@@ -135,8 +142,8 @@ mod tests {
         }
         assert_eq!(
             main_menu_zoom_icon(),
-            IconGlyph::Search,
-            "Zoom row must display a leading magnifying-glass icon aligned with sibling items"
+            IconGlyph::ZoomIn,
+            "Zoom row must display a leading zoom-in icon distinct from Find in page"
         );
 
         let palette = UiPalette::dark();
@@ -150,6 +157,7 @@ mod tests {
             IconGlyph::AppWindow,
             IconGlyph::HatGlasses,
             IconGlyph::FolderOpen,
+            IconGlyph::Search,
             IconGlyph::SlidersHorizontal,
             IconGlyph::History,
             IconGlyph::Download,
@@ -168,12 +176,12 @@ mod tests {
             .collect();
         assert_eq!(actual_default, expected_default);
 
-        let mut all_twelve_icons: HashSet<IconGlyph> = actual_default.into_iter().collect();
-        all_twelve_icons.insert(main_menu_zoom_icon());
+        let mut all_thirteen_icons: HashSet<IconGlyph> = actual_default.into_iter().collect();
+        all_thirteen_icons.insert(main_menu_zoom_icon());
         assert_eq!(
-            all_twelve_icons.len(),
-            12,
-            "all 12 rows of the main menu (11 items + Zoom) must have distinct leading icons"
+            all_thirteen_icons.len(),
+            13,
+            "all 13 rows of the main menu (12 items + Zoom) must have distinct leading icons"
         );
 
         let customizing_item = build_main_menu_item(
