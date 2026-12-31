@@ -180,6 +180,10 @@ impl VetraWindow {
                     debug!(target_page = ?page, "Blurred history search via internal page overlay click");
                     changed = true;
                 }
+                if this.internal_pages.bookmarks.blur_inputs() {
+                    debug!(target_page = ?page, "Blurred bookmarks inputs via internal page overlay click");
+                    changed = true;
+                }
                 if let Some(st) = this.active_settings_state_mut()
                     && matches!(st.shortcut_edit, ShortcutEditState::Recording { .. })
                 {
@@ -327,7 +331,7 @@ impl VetraWindow {
                         ResolvedLinkClick::Open(open_disp) => {
                             this.open_url_from_link(
                                 this.state.active_tab,
-                                InternalPage::Credits.url(),
+                                &InternalPage::Credits.url(),
                                 open_disp,
                                 Some(window),
                                 cx,
@@ -471,6 +475,9 @@ impl VetraWindow {
                     .into_any_element(),
                 ),
                 InternalPage::Downloads => Some(self.render_downloads_internal_page(cx)),
+                InternalPage::Bookmarks(folder_id) => {
+                    Some(self.render_bookmarks_internal_page(folder_id, cx))
+                }
                 InternalPage::History => Some(self.render_history_internal_page(cx)),
                 InternalPage::Settings(active_section) => {
                     self.render_settings_internal_page(active_section, cx)

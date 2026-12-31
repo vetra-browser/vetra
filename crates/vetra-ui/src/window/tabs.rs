@@ -773,7 +773,7 @@ impl VetraWindow {
             return;
         };
         if is_internal {
-            if self.has_unsaved_settings_changes(tab_id) {
+            if self.has_unsaved_internal_page_changes(tab_id) {
                 self.request_settings_before_unload(tab_id, PendingSettingsLeaveAction::Reload, cx);
             }
             return;
@@ -983,7 +983,7 @@ impl VetraWindow {
     }
 
     pub(super) fn has_close_guarded_tabs(&self) -> bool {
-        self.has_live_attached_web_tabs() || self.has_any_unsaved_settings_tabs()
+        self.has_live_attached_web_tabs() || self.has_any_unsaved_internal_page_tabs()
     }
 
     fn is_tab_guarded_for_batch(&self, id: TabId, kind: CloseBatchKind) -> bool {
@@ -993,7 +993,7 @@ impl VetraWindow {
         matches!(
             kind,
             CloseBatchKind::TabsOnly | CloseBatchKind::CloseWindow | CloseBatchKind::ExitApproval
-        ) && self.has_unsaved_settings_changes(id)
+        ) && self.has_unsaved_internal_page_changes(id)
     }
 
     pub(super) fn request_close_window(&mut self, cx: &mut Context<Self>) {
@@ -1630,7 +1630,15 @@ impl VetraWindow {
             .state
             .tabs
             .iter()
-            .find(|t| t.internal_page() == Some(page))
+            .find(|t| {
+                t.internal_page().is_some_and(|existing| {
+                    if page.is_bookmarks() {
+                        existing.is_bookmarks()
+                    } else {
+                        existing == page
+                    }
+                })
+            })
             .map(|t| t.id)
         {
             self.tab_strip.pending_reveal_tab.set(Some(existing_id));
@@ -1646,7 +1654,7 @@ impl VetraWindow {
             let _ = self.engine.request_close_tab(id);
             return;
         }
-        if self.has_unsaved_settings_changes(id) {
+        if self.has_unsaved_internal_page_changes(id) {
             self.request_settings_before_unload(id, PendingSettingsLeaveAction::CloseTab, cx);
             return;
         }
@@ -1655,6 +1663,9 @@ impl VetraWindow {
 
     pub(super) fn finalize_close_tab(&mut self, id: TabId, cx: &mut Context<Self>) {
         self.internal_pages.settings_tabs.remove(&id);
+        if self.internal_pages.bookmarks.editor_tab_id == Some(id) {
+            self.internal_pages.bookmarks.discard_inline_editor();
+        }
         self.startup_load_queue.borrow_mut().remove(id);
         self.record_closing_tab(id);
         self.internal_pages.tab_active_visit.remove(&id);
@@ -1873,7 +1884,7 @@ impl VetraWindow {
             .iter()
             .find(|t| t.id == tab_id)
             .is_some_and(|t| (delta < 0 && t.can_go_back) || (delta > 0 && t.can_go_forward));
-        if can_step && self.has_unsaved_settings_changes(tab_id) {
+        if can_step && self.has_unsaved_internal_page_changes(tab_id) {
             self.request_settings_before_unload(
                 tab_id,
                 PendingSettingsLeaveAction::StepHistory { delta },
@@ -1907,6 +1918,11 @@ impl VetraWindow {
             TabHistoryDeltaPlan::ShowInternal(page) => {
                 if !page.is_settings() {
                     self.internal_pages.settings_tabs.remove(&tab_id);
+                }
+                if let InternalPage::Bookmarks(folder_id) = page
+                    && is_selected
+                {
+                    self.sync_bookmarks_page_folder_from_url(folder_id);
                 }
                 if let Some(tab) = self.state.tab_mut(tab_id) {
                     tab.lifecycle = if is_selected {
@@ -1984,7 +2000,7 @@ impl VetraWindow {
         self.address.blur();
         self.close_address_suggestions(true, cx);
         if let Some(active_id) = self.state.active_tab {
-            if self.has_unsaved_settings_changes(active_id) {
+            if self.has_unsaved_internal_page_changes(active_id) {
                 self.request_settings_before_unload(
                     active_id,
                     PendingSettingsLeaveAction::NavigateUrl {

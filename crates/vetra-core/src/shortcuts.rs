@@ -285,6 +285,7 @@ pub enum ShortcutAction {
     FindInPage,
     FindNext,
     FindPrevious,
+    BookmarkPage,
     ZoomIn,
     ZoomOut,
     ResetZoom,
@@ -293,6 +294,7 @@ pub enum ShortcutAction {
     ToggleLeftSidePanel,
     ToggleRightSidePanel,
     OpenFile,
+    OpenBookmarks,
     OpenHistory,
     OpenDownloads,
     OpenSettings,
@@ -354,6 +356,7 @@ impl ShortcutAction {
         Self::FindInPage,
         Self::FindNext,
         Self::FindPrevious,
+        Self::BookmarkPage,
         Self::ZoomIn,
         Self::ZoomOut,
         Self::ResetZoom,
@@ -362,6 +365,7 @@ impl ShortcutAction {
         Self::FocusAddressBar,
         Self::DeleteAddressSuggestion,
         Self::OpenFile,
+        Self::OpenBookmarks,
         Self::OpenHistory,
         Self::OpenDownloads,
         Self::OpenSettings,
@@ -403,6 +407,7 @@ impl ShortcutAction {
             | Self::FindInPage
             | Self::FindNext
             | Self::FindPrevious
+            | Self::BookmarkPage
             | Self::ZoomIn
             | Self::ZoomOut
             | Self::ResetZoom => ShortcutGroup::Pages,
@@ -411,6 +416,7 @@ impl ShortcutAction {
             | Self::FocusAddressBar
             | Self::DeleteAddressSuggestion
             | Self::OpenFile
+            | Self::OpenBookmarks
             | Self::OpenHistory
             | Self::OpenDownloads
             | Self::OpenSettings => ShortcutGroup::Navigation,
@@ -459,6 +465,7 @@ impl ShortcutAction {
             Self::FindInPage => "find_in_page",
             Self::FindNext => "find_next",
             Self::FindPrevious => "find_previous",
+            Self::BookmarkPage => "bookmark_page",
             Self::ZoomIn => "zoom_in",
             Self::ZoomOut => "zoom_out",
             Self::ResetZoom => "reset_zoom",
@@ -467,6 +474,7 @@ impl ShortcutAction {
             Self::ToggleLeftSidePanel => "toggle_left_side_panel",
             Self::ToggleRightSidePanel => "toggle_right_side_panel",
             Self::OpenFile => "open_file",
+            Self::OpenBookmarks => "open_bookmarks",
             Self::OpenHistory => "open_history",
             Self::OpenDownloads => "open_downloads",
             Self::OpenSettings => "open_settings",
@@ -522,12 +530,14 @@ impl ShortcutAction {
             Self::FindInPage => &["ctrl+f"],
             Self::FindNext => &["f3", "ctrl+g"],
             Self::FindPrevious => &["shift+f3", "ctrl+shift+g"],
+            Self::BookmarkPage => &["ctrl+d"],
             Self::ZoomIn => &["ctrl++", "ctrl+="],
             Self::ZoomOut => &["ctrl+-"],
             Self::ResetZoom => &["ctrl+0"],
             Self::ToggleFullscreen => &["f11"],
             Self::ToggleSidePanels => &["ctrl+alt+z", "ctrl+shift+/"],
             Self::OpenFile => &["ctrl+o"],
+            Self::OpenBookmarks => &["ctrl+shift+o"],
             Self::OpenHistory => &["ctrl+h"],
             Self::OpenDownloads => &["ctrl+j"],
             Self::OpenSettings => &["ctrl+,"],
@@ -592,6 +602,7 @@ impl ShortcutAction {
             Self::FindInPage => s.shortcut_find_in_page,
             Self::FindNext => s.shortcut_find_next,
             Self::FindPrevious => s.shortcut_find_previous,
+            Self::BookmarkPage => s.shortcut_bookmark_page,
             Self::ZoomIn => s.shortcut_zoom_in,
             Self::ZoomOut => s.shortcut_zoom_out,
             Self::ResetZoom => s.shortcut_reset_zoom,
@@ -600,6 +611,7 @@ impl ShortcutAction {
             Self::ToggleLeftSidePanel => s.shortcut_toggle_left_side_panel,
             Self::ToggleRightSidePanel => s.shortcut_toggle_right_side_panel,
             Self::OpenFile => s.shortcut_open_file,
+            Self::OpenBookmarks => s.shortcut_open_bookmarks,
             Self::OpenHistory => s.shortcut_open_history,
             Self::OpenDownloads => s.shortcut_open_downloads,
             Self::OpenSettings => s.shortcut_open_settings,

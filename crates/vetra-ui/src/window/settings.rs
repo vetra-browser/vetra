@@ -162,11 +162,15 @@ impl VetraWindow {
                 .is_some_and(SettingsTabState::has_unsaved_changes)
     }
 
-    pub(super) fn has_any_unsaved_settings_tabs(&self) -> bool {
+    pub(super) fn has_unsaved_internal_page_changes(&self, tab_id: TabId) -> bool {
+        self.has_unsaved_settings_changes(tab_id) || self.has_unsaved_bookmarks_changes(tab_id)
+    }
+
+    pub(super) fn has_any_unsaved_internal_page_tabs(&self) -> bool {
         self.state
             .tabs
             .iter()
-            .any(|t| self.has_unsaved_settings_changes(t.id))
+            .any(|t| self.has_unsaved_internal_page_changes(t.id))
     }
 
     pub(super) fn cancel_active_shortcut_recording(&mut self) {
@@ -206,6 +210,7 @@ impl VetraWindow {
                 || !self.toolbar.item_fade_in.is_empty()
                 || self.toolbar.slide_last_step.is_some()
                 || self.tab_strip.slide_last_step.is_some()
+                || self.internal_pages.bookmarks.row_slide_last_step.is_some()
                 || self.fullscreen_ui.chrome_reveal_started_at.is_some()
                 || !self.tab_strip.slide.is_settled()
                 || !self.tab_strip.scroll_buttons.borrow().is_settled()
@@ -217,11 +222,24 @@ impl VetraWindow {
                 || self.internal_pages.history_smooth_scroll.borrow().active
                 || self.internal_pages.about_smooth_scroll.borrow().active
                 || self.internal_pages.credits_smooth_scroll.borrow().active
+                || self
+                    .internal_pages
+                    .bookmarks
+                    .sidebar_smooth_scroll
+                    .borrow()
+                    .active
+                || self
+                    .internal_pages
+                    .bookmarks
+                    .content_smooth_scroll
+                    .borrow()
+                    .active
                 || self.tab_context_menu.closing_submenu_window.is_some()
                 || self.toolbar.closing_bar_window.is_some()
                 || self.close_confirm.closing_window.is_some()
                 || self.js_dialogs.closing_window.is_some()
                 || self.find_bar.closing_window.is_some()
+                || self.bookmark_popup.closing_window.is_some()
                 || self.blocked_popups.closing_window.is_some()
                 || self.page_zoom.closing_window.is_some()
                 || self.page_context_menu.closing_window.is_some()
@@ -564,6 +582,9 @@ impl VetraWindow {
         if let Some(pz) = self.page_zoom.window {
             let _ = pz.update(cx, |view, _win, cx| view.set_language(language, cx));
         }
+        if let Some(bm) = self.bookmark_popup.window {
+            let _ = bm.update(cx, |view, _win, cx| view.set_language(language, cx));
+        }
         if let Some(fb) = self.find_bar.window {
             let _ = fb.update(cx, |view, _win, cx| view.set_language(language, cx));
         }
@@ -705,6 +726,9 @@ impl VetraWindow {
         }
         if let Some(pz) = self.page_zoom.window {
             let _ = pz.update(cx, |view, _win, cx| view.set_language(language, cx));
+        }
+        if let Some(bm) = self.bookmark_popup.window {
+            let _ = bm.update(cx, |view, _win, cx| view.set_language(language, cx));
         }
         if let Some(fb) = self.find_bar.window {
             let _ = fb.update(cx, |view, _win, cx| view.set_language(language, cx));

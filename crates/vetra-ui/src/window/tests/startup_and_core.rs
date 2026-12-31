@@ -184,6 +184,46 @@ fn revealed_tabs_stay_open_while_menu_popup_is_open_and_collapse_after_close() {
 }
 
 #[test]
+fn auto_hide_panel_stays_hidden_when_popup_opens_without_edge_hover() {
+    use super::super::render_viewport::{
+        AutoHidePanelTargetInput, resolve_auto_hide_panel_target_visible, side_hover_dwell_ready,
+    };
+
+    // Unhovered auto-hide panel stays hidden even while a bookmark or menu popup is open.
+    assert!(!resolve_auto_hide_panel_target_visible(
+        AutoHidePanelTargetInput {
+            auto_hide: true,
+            is_popup_window_tab_strip: false,
+            customize_active: false,
+            edge_hovered: false,
+            keep_side_open: false,
+            script_visible: false,
+        }
+    ));
+
+    // Already-hovered auto-hide panel (kept true by next_top_edge_state / side edge hover
+    // while its popup is open) remains visible.
+    assert!(resolve_auto_hide_panel_target_visible(
+        AutoHidePanelTargetInput {
+            auto_hide: true,
+            is_popup_window_tab_strip: false,
+            customize_active: false,
+            edge_hovered: true,
+            keep_side_open: false,
+            script_visible: false,
+        }
+    ));
+
+    // Side panel dwell must not start a brand-new expansion from collapsed while a popup is open,
+    // while preserving an already-expanded side panel during a popup opened from it.
+    let t0 = Instant::now();
+    let later = t0 + Duration::from_millis(250);
+    assert!(!side_hover_dwell_ready(true, 0.0, Some(t0), later, true,));
+    assert!(side_hover_dwell_ready(true, 0.0, Some(t0), later, false,));
+    assert!(side_hover_dwell_ready(true, 0.8, Some(t0), later, true,));
+}
+
+#[test]
 fn default_theme_omits_status_bar_rule() {
     let sheet = parse_stylesheet(include_str!("../../../../../assets/default_theme.css"))
         .expect("parse default_theme.css");

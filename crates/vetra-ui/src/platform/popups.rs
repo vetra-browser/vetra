@@ -1682,6 +1682,26 @@ pub(crate) fn is_app_foreground_on_current_thread() -> bool {
     }
 }
 
+pub(crate) fn is_hwnd_active_or_foreground(hwnd_raw: usize) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+        if hwnd_raw == 0 {
+            return false;
+        }
+        let target = hwnd_raw as HWND;
+        unsafe { GetForegroundWindow() == target || GetActiveWindow() == target }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = hwnd_raw;
+        false
+    }
+}
+
 pub(crate) fn show_owned_tab_modal_dialog_hwnd(
     hwnd_raw: usize,
     focus: bool,

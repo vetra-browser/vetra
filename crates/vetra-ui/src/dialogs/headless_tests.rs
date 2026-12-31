@@ -1097,6 +1097,7 @@ fn main_menu_open_file_item_fires_callback_once(cx: &mut TestAppContext) {
                     open_file: Some(SharedString::from("Ctrl+O")),
                     find_in_page: Some(SharedString::from("Ctrl+F")),
                     close_window: Some(SharedString::from("Ctrl+Shift+W")),
+                    bookmarks: Some(SharedString::from("Ctrl+Shift+O")),
                     history: Some(SharedString::from("Ctrl+H")),
                     downloads: Some(SharedString::from("Ctrl+J")),
                     settings: Some(SharedString::from("Ctrl+,")),
@@ -1117,6 +1118,7 @@ fn main_menu_open_file_item_fires_callback_once(cx: &mut TestAppContext) {
                 zoom_reset: noop.clone(),
                 close_window: noop.clone(),
                 toggle_customize_toolbar: noop.clone(),
+                open_bookmarks: noop.clone(),
                 open_history: noop.clone(),
                 open_downloads: noop.clone(),
                 open_settings: noop.clone(),
@@ -1354,6 +1356,7 @@ fn spawn_main_menu_for_find_test(
                     open_file: None,
                     find_in_page: Some(SharedString::from("Ctrl+F")),
                     close_window: None,
+                    bookmarks: None,
                     history: None,
                     downloads: None,
                     settings: None,
@@ -1374,6 +1377,7 @@ fn spawn_main_menu_for_find_test(
                 zoom_reset: noop.clone(),
                 close_window: noop.clone(),
                 toggle_customize_toolbar: noop.clone(),
+                open_bookmarks: noop.clone(),
                 open_history: noop.clone(),
                 open_downloads: noop.clone(),
                 open_settings: noop.clone(),
@@ -1663,4 +1667,209 @@ fn find_bar_action_buttons_emit_tooltip_shortcut_hints_and_sync_updates(cx: &mut
         .cloned()
         .expect("expected updated hover for find-bar-next");
     assert_eq!(updated.shortcut.as_deref(), Some("Ctrl+G"));
+}
+
+#[gpui::test]
+fn main_menu_bookmarks_row_fires_open_bookmarks_callback(cx: &mut TestAppContext) {
+    use super::{
+        MENU_POPUP_HEIGHT, MenuPopupCallbacks, MenuPopupHints, MenuPopupProps, MenuPopupView,
+        MenuZoomState,
+    };
+
+    let opened_bookmarks = Rc::new(Cell::new(0usize));
+    let opened_cb = opened_bookmarks.clone();
+    let noop = Rc::new(|_: &mut gpui::App| {});
+    let width = 260.0;
+    let height = MENU_POPUP_HEIGHT;
+
+    let (_view, vcx) = cx.add_window_view(move |_win, cx| {
+        MenuPopupView::new(
+            MenuPopupProps {
+                palette: UiPalette::dark(),
+                language: Language::Russian,
+                zoom: MenuZoomState::default(),
+                can_find_in_page: true,
+                hints: MenuPopupHints {
+                    new_window: None,
+                    new_anonymous_window: None,
+                    open_file: None,
+                    find_in_page: None,
+                    close_window: None,
+                    bookmarks: Some(SharedString::from("Ctrl+Shift+O")),
+                    history: None,
+                    downloads: None,
+                    settings: None,
+                    restart: None,
+                    exit: None,
+                },
+                customizing_toolbar: false,
+                animations_enabled: false,
+                size_logical: (width, height),
+            },
+            MenuPopupCallbacks {
+                new_window: noop.clone(),
+                new_anonymous_window: noop.clone(),
+                open_file: noop.clone(),
+                find_in_page: noop.clone(),
+                zoom_out: noop.clone(),
+                zoom_in: noop.clone(),
+                zoom_reset: noop.clone(),
+                close_window: noop.clone(),
+                toggle_customize_toolbar: noop.clone(),
+                open_bookmarks: Rc::new(move |_| opened_cb.set(opened_cb.get() + 1)),
+                open_history: noop.clone(),
+                open_downloads: noop.clone(),
+                open_settings: noop.clone(),
+                open_about: noop.clone(),
+                restart: noop.clone(),
+                exit: noop.clone(),
+                dismiss: noop,
+            },
+            cx,
+        )
+    });
+    vcx.simulate_resize(size(px(width), px(height)));
+    vcx.run_until_parked();
+
+    click_selector(vcx, "menu-bookmarks");
+    assert_eq!(opened_bookmarks.get(), 1);
+}
+
+#[gpui::test]
+fn bookmark_popup_create_mode_saves_only_on_explicit_add_and_supports_folder_selection(
+    cx: &mut TestAppContext,
+) {
+    use super::{
+        BOOKMARK_POPUP_WIDTH_PX, BookmarkPopupCallbacks, BookmarkPopupOpenProps,
+        BookmarkPopupSavePayload, BookmarkPopupView, bookmark_popup_base_height,
+    };
+    use vetra_core::{BookmarkFolderOption, BookmarkId};
+
+    let saved = Rc::new(RefCell::new(None::<BookmarkPopupSavePayload>));
+    let deleted = Rc::new(Cell::new(0usize));
+    let dismissed = Rc::new(Cell::new(0usize));
+
+    let saved_cb = saved.clone();
+    let deleted_cb = deleted.clone();
+    let dismissed_cb = dismissed.clone();
+    let work_id = BookmarkId(10);
+    let folders = vec![
+        BookmarkFolderOption {
+            id: BookmarkId::ROOT,
+            title: "Закладки".to_string(),
+            depth: 0,
+        },
+        BookmarkFolderOption {
+            id: work_id,
+            title: "Работа".to_string(),
+            depth: 1,
+        },
+    ];
+
+    let (_view, vcx) = cx.add_window_view(move |window, cx| {
+        BookmarkPopupView::new(
+            BookmarkPopupOpenProps {
+                palette: UiPalette::dark(),
+                language: Language::Russian,
+                existing_id: None,
+                initial_title: "Rust Lang".to_string(),
+                initial_url: "https://www.rust-lang.org".to_string(),
+                initial_folder_id: BookmarkId::ROOT,
+                folders,
+                animations_enabled: false,
+            },
+            BookmarkPopupCallbacks {
+                save: Rc::new(move |payload, _| *saved_cb.borrow_mut() = Some(payload)),
+                delete: Rc::new(move |_, _| deleted_cb.set(deleted_cb.get() + 1)),
+                create_folder: Rc::new(|_, _, _| None),
+                dismiss: Rc::new(move |_| dismissed_cb.set(dismissed_cb.get() + 1)),
+                dismiss_on_deactivate: Rc::new(|_| {}),
+                shortcut: Rc::new(|_, _| {}),
+            },
+            window,
+            cx,
+        )
+    });
+    vcx.simulate_resize(size(
+        px(BOOKMARK_POPUP_WIDTH_PX),
+        px(bookmark_popup_base_height() + 180.0),
+    ));
+    vcx.run_until_parked();
+
+    // Opening in create mode must NOT save automatically and must NOT show Delete button.
+    assert!(saved.borrow().is_none());
+    assert!(vcx.debug_bounds("bookmark-popup-delete-btn").is_none());
+
+    // Open folder picker, let the animated drawer settle, pick "Работа", and click "Добавить".
+    click_selector(vcx, "bookmark-popup-folder-trigger");
+    for _ in 0..25 {
+        std::thread::sleep(std::time::Duration::from_millis(16));
+        vcx.update(|window, _| window.refresh());
+        vcx.run_until_parked();
+    }
+    click_selector(vcx, "bookmark-popup-folder-opt:10");
+    vcx.run_until_parked();
+    click_selector(vcx, "bookmark-popup-save-btn");
+    vcx.run_until_parked();
+
+    let payload = saved
+        .borrow()
+        .clone()
+        .expect("clicking Add must emit save payload");
+    assert_eq!(payload.existing_id, None);
+    assert_eq!(payload.title, "Rust Lang");
+    assert_eq!(payload.url, "https://www.rust-lang.org");
+    assert_eq!(payload.folder_id, work_id);
+    assert_eq!(deleted.get(), 0);
+}
+
+#[gpui::test]
+fn bookmark_popup_edit_mode_supports_delete_and_cancel(cx: &mut TestAppContext) {
+    use super::{
+        BOOKMARK_POPUP_WIDTH_PX, BookmarkPopupCallbacks, BookmarkPopupOpenProps, BookmarkPopupView,
+        bookmark_popup_base_height,
+    };
+    use vetra_core::{BookmarkFolderOption, BookmarkId};
+
+    let deleted_id = Rc::new(Cell::new(None::<BookmarkId>));
+    let deleted_cb = deleted_id.clone();
+    let bm_id = BookmarkId(42);
+
+    let (_view, vcx) = cx.add_window_view(move |window, cx| {
+        BookmarkPopupView::new(
+            BookmarkPopupOpenProps {
+                palette: UiPalette::dark(),
+                language: Language::English,
+                existing_id: Some(bm_id),
+                initial_title: "Example".to_string(),
+                initial_url: "https://example.com".to_string(),
+                initial_folder_id: BookmarkId::ROOT,
+                folders: vec![BookmarkFolderOption {
+                    id: BookmarkId::ROOT,
+                    title: "Bookmarks".to_string(),
+                    depth: 0,
+                }],
+                animations_enabled: false,
+            },
+            BookmarkPopupCallbacks {
+                save: Rc::new(|_, _| {}),
+                delete: Rc::new(move |id, _| deleted_cb.set(Some(id))),
+                create_folder: Rc::new(|_, _, _| None),
+                dismiss: Rc::new(|_| {}),
+                dismiss_on_deactivate: Rc::new(|_| {}),
+                shortcut: Rc::new(|_, _| {}),
+            },
+            window,
+            cx,
+        )
+    });
+    vcx.simulate_resize(size(
+        px(BOOKMARK_POPUP_WIDTH_PX),
+        px(bookmark_popup_base_height()),
+    ));
+    vcx.run_until_parked();
+
+    click_selector(vcx, "bookmark-popup-delete-btn");
+    vcx.run_until_parked();
+    assert_eq!(deleted_id.get(), Some(bm_id));
 }

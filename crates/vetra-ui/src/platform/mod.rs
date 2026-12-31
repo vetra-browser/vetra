@@ -26,11 +26,11 @@ pub(crate) use popups::{
     configure_frameless_popup_menu_hwnd_hidden, configure_owned_floating_panel_hwnd,
     configure_owned_floating_panel_hwnd_hidden, configure_owned_modal_dialog_hwnd,
     focus_owned_modal_dialog_hwnd, hide_drag_ghost_hwnd, is_app_foreground_on_current_thread,
-    make_popup_hwnd_clickthrough, move_drag_ghost_hwnd, quiesce_removed_gpui_hwnd,
-    remove_gpui_window_cleanly, resize_popup_hwnd, restore_interactive_popup_hwnd_raw,
-    show_and_focus_owned_modal_dialog_hwnd, show_noactivate_popup_hwnd,
-    show_owned_tab_modal_dialog_hwnd, sync_fullscreen_toast_hwnd, sync_popup_hwnd_rect,
-    was_menu_recently_closed,
+    is_hwnd_active_or_foreground, make_popup_hwnd_clickthrough, move_drag_ghost_hwnd,
+    quiesce_removed_gpui_hwnd, remove_gpui_window_cleanly, resize_popup_hwnd,
+    restore_interactive_popup_hwnd_raw, show_and_focus_owned_modal_dialog_hwnd,
+    show_noactivate_popup_hwnd, show_owned_tab_modal_dialog_hwnd, sync_fullscreen_toast_hwnd,
+    sync_popup_hwnd_rect, was_menu_recently_closed,
 };
 pub(crate) use scrim::{
     CUSTOMIZE_SCRIM_ALPHA, DimmingScrimInput, MODAL_SCRIM_ALPHA, ModalScrimGeometry,

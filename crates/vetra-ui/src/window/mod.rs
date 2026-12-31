@@ -1,4 +1,5 @@
 mod address_suggestions;
+mod bookmarks;
 mod customize;
 mod downloads;
 mod drag;
@@ -27,6 +28,11 @@ mod tooltip;
 mod zoom;
 
 use address_suggestions::AddressSuggestionsState;
+use bookmarks::{
+    BookmarkDragState, BookmarkDropTarget, BookmarkEditorField, BookmarkInlineEditorKind,
+    BookmarkInlineEditorState, BookmarkPopupUiState, BookmarksPageUiState, SharedBookmarksStore,
+    bookmarks_file_path,
+};
 use downloads::{SharedDownloadsStore, downloads_file_path, flush_shared_downloads_slot};
 use drag::CustomizeParentGeometryKey;
 use find_bar::FindBarUiState;
@@ -277,6 +283,7 @@ impl SharedHistoryStore {
 const fn internal_page_icon(page: InternalPage) -> IconGlyph {
     match page {
         InternalPage::NewTab => IconGlyph::Plus,
+        InternalPage::Bookmarks(_) => IconGlyph::Bookmark,
         InternalPage::History => IconGlyph::History,
         InternalPage::Downloads => IconGlyph::Download,
         InternalPage::Settings(_) => IconGlyph::Settings,
@@ -517,6 +524,7 @@ fn resolve_tab_leading_visual(
 ) -> TabLeadingVisual {
     match tab.internal_page() {
         Some(InternalPage::NewTab) => TabLeadingVisual::Internal(IconGlyph::File),
+        Some(InternalPage::Bookmarks(_)) => TabLeadingVisual::Internal(IconGlyph::Bookmark),
         Some(InternalPage::History) => TabLeadingVisual::Internal(IconGlyph::History),
         Some(InternalPage::Downloads) => TabLeadingVisual::Internal(IconGlyph::Download),
         Some(InternalPage::Settings(_)) => TabLeadingVisual::Internal(IconGlyph::Settings),
@@ -1144,6 +1152,7 @@ struct VetraWindow {
     last_observed_bounds_state: ((i32, i32), (u32, u32), bool, bool),
     settings: AppSettings,
     shared_history: Arc<Mutex<SharedHistoryStore>>,
+    shared_bookmarks: Arc<Mutex<SharedBookmarksStore>>,
     history_path: PathBuf,
     observed_history_revision: u64,
     prefers_overlay_scrollbars: bool,
@@ -1161,6 +1170,7 @@ struct VetraWindow {
     find_bar: FindBarUiState,
     blocked_popups: BlockedPopupsUiState,
     page_zoom: PageZoomPopupUiState,
+    bookmark_popup: BookmarkPopupUiState,
     site_info: SiteInfoUiState,
     chrome_tooltip: ChromeTooltipState,
     pending_adopt_transfer_tab: Rc<Cell<Option<TabId>>>,
@@ -1271,6 +1281,7 @@ impl VetraWindow {
         restart_requested: Arc<AtomicBool>,
         unsaved_favicons: Arc<Mutex<Option<FaviconCache>>>,
         shared_history: Arc<Mutex<SharedHistoryStore>>,
+        shared_bookmarks: Arc<Mutex<SharedBookmarksStore>>,
         config: AppConfig,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1318,6 +1329,7 @@ impl VetraWindow {
             settings: init.settings,
             observed_history_revision: shared_history.lock().map_or(1, |g| g.revision),
             shared_history,
+            shared_bookmarks,
             history_path: history_file_path(&config.session_path),
             config,
             prefers_overlay_scrollbars: system_prefers_overlay_scrollbars(),
@@ -1335,6 +1347,7 @@ impl VetraWindow {
             find_bar: FindBarUiState::default(),
             blocked_popups: BlockedPopupsUiState::default(),
             page_zoom: PageZoomPopupUiState::default(),
+            bookmark_popup: BookmarkPopupUiState::default(),
             site_info: SiteInfoUiState::default(),
             chrome_tooltip: ChromeTooltipState::default(),
             pending_adopt_transfer_tab: Rc::new(Cell::new(init.pending_adopt_id)),
@@ -1776,8 +1789,7 @@ fn install_window_observers(window: &mut Window, cx: &mut Context<VetraWindow>) 
             this.stage_unsaved_session_snapshot(Instant::now());
         } else {
             let mut changed = this.select_state.dismiss();
-            if this.is_any_popup_menu_open(cx) {
-                this.dismiss_all_popup_menus(cx);
+            if this.dismiss_popup_menus_on_owner_deactivation(cx) {
                 changed = true;
             }
             if changed {
@@ -1806,23 +1818,24 @@ fn install_window_observers(window: &mut Window, cx: &mut Context<VetraWindow>) 
             is_hwnd_minimized(hwnd_raw),
             window.is_maximized(),
         );
-        if this.is_any_popup_menu_open(cx) {
-            this.close_all_popup_menus(cx);
-        }
-        if this.is_permission_prompt_open(cx) {
-            this.close_permission_prompt_popup(true, cx);
+        let bounds_changed = this.last_observed_bounds_state != next_bounds_state;
+        if bounds_changed {
+            this.last_observed_bounds_state = next_bounds_state;
+            if this.is_any_popup_menu_open(cx) {
+                this.close_all_popup_menus(cx);
+            }
+            if this.is_permission_prompt_open(cx) {
+                this.close_permission_prompt_popup(true, cx);
+            }
+            if !next_bounds_state.2 {
+                this.pending_paint_flush.store(true, Ordering::Release);
+            }
+            cx.notify();
         }
         this.sync_js_dialog_for_active_tab(window, cx);
         this.sync_find_bar_for_active_tab(window, cx);
         if !this.visual_fullscreen() {
             this.sync_customize_toolbar_bar_window(window, cx);
-        }
-        if this.last_observed_bounds_state != next_bounds_state {
-            this.last_observed_bounds_state = next_bounds_state;
-            if !next_bounds_state.2 {
-                this.pending_paint_flush.store(true, Ordering::Release);
-            }
-            cx.notify();
         }
         if *this.host_attached.borrow() && this.is_fullscreen() {
             let candidate = ViewportRect {

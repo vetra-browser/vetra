@@ -613,6 +613,42 @@ pub struct UiStrings {
     pub cert_modal_copied: &'static str,
     pub cert_modal_close: &'static str,
     pub cert_modal_not_specified: &'static str,
+    pub menu_bookmarks: &'static str,
+    pub shortcut_open_bookmarks: &'static str,
+    pub shortcut_bookmark_page: &'static str,
+    pub bookmarks_title: &'static str,
+    pub bookmarks_root_folder: &'static str,
+    pub bookmarks_search_placeholder: &'static str,
+    pub bookmarks_search_results: &'static str,
+    pub bookmarks_add_bookmark: &'static str,
+    pub bookmarks_new_folder: &'static str,
+    pub bookmarks_edit_bookmark: &'static str,
+    pub bookmarks_edit_folder: &'static str,
+    pub bookmarks_field_name: &'static str,
+    pub bookmarks_field_url: &'static str,
+    pub bookmarks_field_folder: &'static str,
+    pub bookmarks_field_name_placeholder: &'static str,
+    pub bookmarks_field_url_placeholder: &'static str,
+    pub bookmarks_field_folder_name_placeholder: &'static str,
+    pub bookmarks_add_button: &'static str,
+    pub bookmarks_save_button: &'static str,
+    pub bookmarks_create_button: &'static str,
+    pub bookmarks_cancel_button: &'static str,
+    pub bookmarks_delete_button: &'static str,
+    pub bookmarks_error_empty_url: &'static str,
+    pub bookmarks_error_empty_folder_name: &'static str,
+    pub bookmarks_tooltip_add: &'static str,
+    pub bookmarks_tooltip_edit: &'static str,
+    pub bookmarks_tooltip_edit_item: &'static str,
+    pub bookmarks_tooltip_copy_url: &'static str,
+    pub bookmarks_tooltip_copied: &'static str,
+    pub bookmarks_tooltip_delete_item: &'static str,
+    pub bookmarks_tooltip_new_subfolder: &'static str,
+    pub bookmarks_empty_folder: &'static str,
+    pub bookmarks_empty_folder_hint: &'static str,
+    pub bookmarks_empty_search: &'static str,
+    pub bookmarks_delete_folder_confirm_title: &'static str,
+    pub bookmarks_delete_folder_confirm_button: &'static str,
 }
 
 fn truncate_confirm_label(raw: &str, max_chars: usize) -> String {
@@ -888,6 +924,68 @@ impl Language {
             Self::Russian => {
                 let phrase = russian_will_be_deleted_phrase(count);
                 format!("Из истории посещений {phrase}.")
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn format_bookmark_folder_summary(
+        self,
+        bookmarks_count: usize,
+        folders_count: usize,
+    ) -> String {
+        match self {
+            Self::English => match (bookmarks_count, folders_count) {
+                (0, 0) => "Empty".to_string(),
+                (b, 0) => format!("{b} {}", if b == 1 { "bookmark" } else { "bookmarks" }),
+                (0, f) => format!("{f} {}", if f == 1 { "folder" } else { "folders" }),
+                (b, f) => format!(
+                    "{f} {}, {b} {}",
+                    if f == 1 { "folder" } else { "folders" },
+                    if b == 1 { "bookmark" } else { "bookmarks" }
+                ),
+            },
+            Self::Russian => {
+                let folder_noun = |n: usize| match (n % 10, n % 100) {
+                    (1, p) if p != 11 => "папка",
+                    (2..=4, p) if !(12..=14).contains(&p) => "папки",
+                    _ => "папок",
+                };
+                let bm_noun = |n: usize| match (n % 10, n % 100) {
+                    (1, p) if p != 11 => "закладка",
+                    (2..=4, p) if !(12..=14).contains(&p) => "закладки",
+                    _ => "закладок",
+                };
+                match (bookmarks_count, folders_count) {
+                    (0, 0) => "Пусто".to_string(),
+                    (b, 0) => format!("{b} {}", bm_noun(b)),
+                    (0, f) => format!("{f} {}", folder_noun(f)),
+                    (b, f) => format!("{f} {}, {b} {}", folder_noun(f), bm_noun(b)),
+                }
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn format_bookmark_folder_delete_confirm_message(
+        self,
+        folder_name: &str,
+        bookmarks_count: usize,
+        folders_count: usize,
+    ) -> String {
+        const MAX_NAME_CHARS: usize = 36;
+        let name = truncate_confirm_label(folder_name, MAX_NAME_CHARS);
+        let summary = self.format_bookmark_folder_summary(bookmarks_count, folders_count);
+        match self {
+            Self::English => {
+                format!(
+                    "Folder \"{name}\" and everything inside ({summary}) will be permanently removed."
+                )
+            }
+            Self::Russian => {
+                format!(
+                    "Папка «{name}» и всё её содержимое ({summary}) будут удалены безвозвратно."
+                )
             }
         }
     }

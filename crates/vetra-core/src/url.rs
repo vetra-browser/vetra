@@ -1,5 +1,7 @@
+use crate::bookmarks::BookmarkId;
 use crate::i18n::Language;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SettingsSection {
@@ -100,6 +102,7 @@ impl SettingsSection {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum InternalPage {
     NewTab,
+    Bookmarks(BookmarkId),
     History,
     Downloads,
     Settings(SettingsSection),
@@ -108,7 +111,21 @@ pub enum InternalPage {
 }
 
 impl InternalPage {
+    pub const BOOKMARKS_ROOT: Self = Self::Bookmarks(BookmarkId::ROOT);
     pub const SETTINGS_DEFAULT: Self = Self::Settings(SettingsSection::General);
+
+    #[must_use]
+    pub const fn is_bookmarks(self) -> bool {
+        matches!(self, Self::Bookmarks(_))
+    }
+
+    #[must_use]
+    pub const fn bookmarks_folder(self) -> Option<BookmarkId> {
+        match self {
+            Self::Bookmarks(id) => Some(id),
+            _ => None,
+        }
+    }
 
     #[must_use]
     pub const fn is_settings(self) -> bool {
@@ -128,6 +145,20 @@ impl InternalPage {
         let trimmed = url.trim().trim_end_matches('/');
         if trimmed.eq_ignore_ascii_case("vetra://newtab") {
             Some(Self::NewTab)
+        } else if trimmed.eq_ignore_ascii_case("vetra://bookmarks") {
+            Some(Self::BOOKMARKS_ROOT)
+        } else if trimmed
+            .get(.."vetra://bookmarks/".len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("vetra://bookmarks/"))
+        {
+            let rest = trimmed["vetra://bookmarks/".len()..]
+                .trim()
+                .trim_matches('/');
+            let folder_id = rest
+                .parse::<u64>()
+                .ok()
+                .map_or(BookmarkId::ROOT, BookmarkId);
+            Some(Self::Bookmarks(folder_id))
         } else if trimmed.eq_ignore_ascii_case("vetra://history") {
             Some(Self::History)
         } else if trimmed.eq_ignore_ascii_case("vetra://downloads") {
@@ -153,14 +184,16 @@ impl InternalPage {
     }
 
     #[must_use]
-    pub const fn url(self) -> &'static str {
+    pub fn url(self) -> Cow<'static, str> {
         match self {
-            Self::NewTab => "vetra://newtab",
-            Self::History => "vetra://history",
-            Self::Downloads => "vetra://downloads",
-            Self::Settings(section) => section.url(),
-            Self::About => "vetra://about",
-            Self::Credits => "vetra://credits",
+            Self::NewTab => Cow::Borrowed("vetra://newtab"),
+            Self::Bookmarks(folder_id) if folder_id.is_root() => Cow::Borrowed("vetra://bookmarks"),
+            Self::Bookmarks(folder_id) => Cow::Owned(format!("vetra://bookmarks/{}", folder_id.0)),
+            Self::History => Cow::Borrowed("vetra://history"),
+            Self::Downloads => Cow::Borrowed("vetra://downloads"),
+            Self::Settings(section) => Cow::Borrowed(section.url()),
+            Self::About => Cow::Borrowed("vetra://about"),
+            Self::Credits => Cow::Borrowed("vetra://credits"),
         }
     }
 
@@ -174,6 +207,7 @@ impl InternalPage {
         let s = language.strings();
         match self {
             Self::NewTab => s.new_tab.to_string(),
+            Self::Bookmarks(_) => s.bookmarks_title.to_string(),
             Self::History => s.history_title.to_string(),
             Self::Downloads => s.downloads_title.to_string(),
             Self::Settings(section) => {
@@ -1912,6 +1946,45 @@ mod tests {
         assert_eq!(
             tabs_page.title_in(Language::Russian),
             "Настройки \u{2014} Вкладки"
+        );
+    }
+
+    #[test]
+    fn bookmarks_folder_urls_parse_normalize_and_format() {
+        assert_eq!(
+            InternalPage::parse("vetra://bookmarks"),
+            Some(InternalPage::Bookmarks(BookmarkId::ROOT))
+        );
+        assert_eq!(
+            InternalPage::parse("VETRA://Bookmarks/"),
+            Some(InternalPage::Bookmarks(BookmarkId::ROOT))
+        );
+        assert_eq!(
+            InternalPage::parse("vetra://bookmarks/0"),
+            Some(InternalPage::Bookmarks(BookmarkId::ROOT))
+        );
+        assert_eq!(
+            InternalPage::parse("VETRA://Bookmarks/42/"),
+            Some(InternalPage::Bookmarks(BookmarkId(42)))
+        );
+        assert_eq!(
+            InternalPage::parse("vetra://bookmarks/not-a-number"),
+            Some(InternalPage::Bookmarks(BookmarkId::ROOT))
+        );
+        assert_eq!(normalize_url("vetra://bookmarks/0"), "vetra://bookmarks");
+        assert_eq!(
+            normalize_url("VETRA://Bookmarks/42/"),
+            "vetra://bookmarks/42"
+        );
+        assert_eq!(
+            normalize_url("vetra://bookmarks/invalid"),
+            "vetra://bookmarks"
+        );
+        assert!(!is_recordable_history_url("vetra://bookmarks/42"));
+        assert_eq!(InternalPage::BOOKMARKS_ROOT.url(), "vetra://bookmarks");
+        assert_eq!(
+            InternalPage::Bookmarks(BookmarkId(42)).url(),
+            "vetra://bookmarks/42"
         );
     }
 }

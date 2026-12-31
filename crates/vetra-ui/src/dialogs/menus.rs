@@ -21,7 +21,7 @@ use crate::widgets::{
     sync_window_hover_state,
 };
 
-pub const MENU_POPUP_HEIGHT: f32 = menu_popup_height(13, 4);
+pub const MENU_POPUP_HEIGHT: f32 = menu_popup_height(14, 4);
 pub const MENU_POPUP_SLIDE_OFFSET_PX: f32 = 8.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,6 +31,7 @@ pub enum MainMenuActionRow {
     OpenFile,
     FindInPage,
     CustomizeToolbar,
+    Bookmarks,
     History,
     Downloads,
     Settings,
@@ -42,12 +43,13 @@ pub enum MainMenuActionRow {
 
 impl MainMenuActionRow {
     #[cfg(test)]
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::NewWindow,
         Self::NewAnonymousWindow,
         Self::OpenFile,
         Self::FindInPage,
         Self::CustomizeToolbar,
+        Self::Bookmarks,
         Self::History,
         Self::Downloads,
         Self::Settings,
@@ -70,6 +72,7 @@ impl MainMenuActionRow {
                     IconGlyph::SlidersHorizontal
                 }
             }
+            Self::Bookmarks => IconGlyph::Bookmark,
             Self::History => IconGlyph::History,
             Self::Downloads => IconGlyph::Download,
             Self::Settings => IconGlyph::Settings,
@@ -148,6 +151,7 @@ pub fn measure_main_menu_width(
     open_file_hint: Option<&str>,
     find_in_page_hint: Option<&str>,
     close_window_hint: Option<&str>,
+    bookmarks_hint: Option<&str>,
     history_hint: Option<&str>,
     downloads_hint: Option<&str>,
     settings_hint: Option<&str>,
@@ -167,6 +171,7 @@ pub fn measure_main_menu_width(
         (strings.menu_open_file, open_file_hint),
         (strings.menu_find_in_page, find_in_page_hint),
         (customize_label, None),
+        (strings.menu_bookmarks, bookmarks_hint),
         (strings.menu_history, history_hint),
         (strings.menu_downloads, downloads_hint),
         (strings.menu_settings, settings_hint),
@@ -403,6 +408,7 @@ pub struct MenuPopupView {
     open_file_hint: Option<SharedString>,
     find_in_page_hint: Option<SharedString>,
     close_window_hint: Option<SharedString>,
+    bookmarks_hint: Option<SharedString>,
     history_hint: Option<SharedString>,
     downloads_hint: Option<SharedString>,
     settings_hint: Option<SharedString>,
@@ -419,6 +425,7 @@ pub struct MenuPopupView {
     on_zoom_reset: MenuPopupCallback,
     on_close_window: MenuPopupCallback,
     on_toggle_customize_toolbar: MenuPopupCallback,
+    on_open_bookmarks: MenuPopupCallback,
     on_open_history: MenuPopupCallback,
     on_open_downloads: MenuPopupCallback,
     on_open_settings: MenuPopupCallback,
@@ -434,6 +441,7 @@ pub struct MenuPopupHints {
     pub open_file: Option<SharedString>,
     pub find_in_page: Option<SharedString>,
     pub close_window: Option<SharedString>,
+    pub bookmarks: Option<SharedString>,
     pub history: Option<SharedString>,
     pub downloads: Option<SharedString>,
     pub settings: Option<SharedString>,
@@ -451,6 +459,7 @@ pub struct MenuPopupCallbacks {
     pub zoom_reset: MenuPopupCallback,
     pub close_window: MenuPopupCallback,
     pub toggle_customize_toolbar: MenuPopupCallback,
+    pub open_bookmarks: MenuPopupCallback,
     pub open_history: MenuPopupCallback,
     pub open_downloads: MenuPopupCallback,
     pub open_settings: MenuPopupCallback,
@@ -491,6 +500,7 @@ impl MenuPopupView {
             open_file_hint: props.hints.open_file,
             find_in_page_hint: props.hints.find_in_page,
             close_window_hint: props.hints.close_window,
+            bookmarks_hint: props.hints.bookmarks,
             history_hint: props.hints.history,
             downloads_hint: props.hints.downloads,
             settings_hint: props.hints.settings,
@@ -512,6 +522,7 @@ impl MenuPopupView {
             on_zoom_reset: callbacks.zoom_reset,
             on_close_window: callbacks.close_window,
             on_toggle_customize_toolbar: callbacks.toggle_customize_toolbar,
+            on_open_bookmarks: callbacks.open_bookmarks,
             on_open_history: callbacks.open_history,
             on_open_downloads: callbacks.open_downloads,
             on_open_settings: callbacks.open_settings,
@@ -590,6 +601,11 @@ impl MenuPopupView {
 
     pub fn set_close_window_hint(&mut self, hint: Option<SharedString>, cx: &mut Context<Self>) {
         self.close_window_hint = hint;
+        cx.notify();
+    }
+
+    pub fn set_bookmarks_hint(&mut self, hint: Option<SharedString>, cx: &mut Context<Self>) {
+        self.bookmarks_hint = hint;
         cx.notify();
     }
 
@@ -774,6 +790,14 @@ impl MenuPopupView {
     ) -> PopupShell {
         let strings = self.language.strings();
         shell
+            .item(self.build_action_item(
+                MainMenuActionRow::Bookmarks,
+                "menu-bookmarks",
+                strings.menu_bookmarks,
+                self.bookmarks_hint.as_ref(),
+                &self.on_open_bookmarks,
+                cx,
+            ))
             .item(self.build_action_item(
                 MainMenuActionRow::History,
                 "menu-history",

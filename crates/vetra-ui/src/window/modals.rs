@@ -586,7 +586,7 @@ impl VetraWindow {
         .detach();
     }
 
-    fn apply_settings_leave_proceed(
+    pub(super) fn apply_settings_leave_proceed(
         &mut self,
         tab_id: TabId,
         action: PendingSettingsLeaveAction,
@@ -608,17 +608,33 @@ impl VetraWindow {
                     }
                     st.reset_scroll();
                 }
+                if self.has_unsaved_bookmarks_changes(tab_id)
+                    || self.internal_pages.bookmarks.editor_tab_id == Some(tab_id)
+                {
+                    self.internal_pages.bookmarks.discard_inline_editor();
+                    if clear_search && !self.internal_pages.bookmarks.search.input.is_empty() {
+                        self.internal_pages.bookmarks.search.input.set_text("");
+                    }
+                    self.internal_pages.bookmarks.clear_row_slides();
+                }
                 self.navigate_tab_normalized(tab_id, &url, Some(cx));
-                if let Some(section) = self
+                if let Some(page) = self
                     .state
                     .tabs
                     .iter()
                     .find(|t| t.id == tab_id)
                     .and_then(vetra_core::Tab::internal_page)
-                    .and_then(vetra_core::InternalPage::settings_section)
                     && self.state.active_tab == Some(tab_id)
                 {
-                    self.sync_active_settings_view(section);
+                    match page {
+                        vetra_core::InternalPage::Settings(section) => {
+                            self.sync_active_settings_view(section);
+                        }
+                        vetra_core::InternalPage::Bookmarks(folder_id) => {
+                            self.sync_bookmarks_page_folder_from_url(folder_id);
+                        }
+                        _ => {}
+                    }
                 }
                 self.sync_session_persistence(Instant::now(), false);
             }
@@ -627,6 +643,11 @@ impl VetraWindow {
                 let language = self.settings.language;
                 if let Some(st) = self.internal_pages.settings_tabs.get_mut(&tab_id) {
                     st.discard_unsaved_changes(catalog, language);
+                }
+                if self.has_unsaved_bookmarks_changes(tab_id)
+                    || self.internal_pages.bookmarks.editor_tab_id == Some(tab_id)
+                {
+                    self.internal_pages.bookmarks.discard_inline_editor();
                 }
                 self.step_tab_history_unchecked(tab_id, delta, cx);
             }
@@ -639,6 +660,15 @@ impl VetraWindow {
                         st.settings_search.input.set_text("");
                     }
                     st.reset_scroll();
+                }
+                if self.has_unsaved_bookmarks_changes(tab_id)
+                    || self.internal_pages.bookmarks.editor_tab_id == Some(tab_id)
+                {
+                    self.internal_pages.bookmarks.discard_inline_editor();
+                    if !self.internal_pages.bookmarks.search.input.is_empty() {
+                        self.internal_pages.bookmarks.search.input.set_text("");
+                    }
+                    self.internal_pages.bookmarks.clear_row_slides();
                 }
                 self.select_state.dismiss();
             }
@@ -660,7 +690,7 @@ impl VetraWindow {
         cx.notify();
     }
 
-    fn apply_settings_leave_cancel(
+    pub(super) fn apply_settings_leave_cancel(
         &mut self,
         tab_id: TabId,
         action: &PendingSettingsLeaveAction,

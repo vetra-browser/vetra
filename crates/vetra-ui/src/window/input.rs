@@ -62,6 +62,9 @@ impl VetraWindow {
         if let Some(pz) = self.page_zoom.window {
             let _ = pz.update(cx, |view, _win, cx| view.set_palette(&palette, cx));
         }
+        if let Some(bm) = self.bookmark_popup.window {
+            let _ = bm.update(cx, |view, _win, cx| view.set_palette(&palette, cx));
+        }
         if let Some(js_dlg) = self.js_dialogs.window {
             let _ = js_dlg.update(cx, |view, _win, cx| view.set_palette(&palette, cx));
         }
@@ -85,6 +88,7 @@ impl VetraWindow {
         let new_anonymous_window_hint = hint(ShortcutAction::NewAnonymousWindow);
         let open_file_hint = hint(ShortcutAction::OpenFile);
         let find_in_page_hint = hint(ShortcutAction::FindInPage);
+        let bookmarks_hint = hint(ShortcutAction::OpenBookmarks);
         let history_hint = hint(ShortcutAction::OpenHistory);
         let settings_hint = hint(ShortcutAction::OpenSettings);
         let close_window_hint = hint(ShortcutAction::CloseWindow);
@@ -96,6 +100,7 @@ impl VetraWindow {
             view.set_open_file_hint(open_file_hint, cx);
             view.set_find_in_page_hint(find_in_page_hint, cx);
             view.set_close_window_hint(close_window_hint, cx);
+            view.set_bookmarks_hint(bookmarks_hint, cx);
             view.set_history_hint(history_hint, cx);
             view.set_settings_hint(settings_hint, cx);
             view.set_restart_hint(restart_hint, cx);
@@ -447,6 +452,7 @@ impl VetraWindow {
         self.address.focused
             || self.internal_pages.history_search.focused
             || self.internal_pages.downloads_search.focused
+            || self.internal_pages.bookmarks.any_input_focused()
             || self.active_settings_state().is_some_and(|st| {
                 st.settings_search.focused
                     || st.search_engine_editor.has_focus()
@@ -553,6 +559,7 @@ impl VetraWindow {
             ShortcutAction::FindInPage => self.trigger_find_in_page(true, window, cx),
             ShortcutAction::FindNext => self.step_find_in_page(true, window, cx),
             ShortcutAction::FindPrevious => self.step_find_in_page(false, window, cx),
+            ShortcutAction::BookmarkPage => self.open_bookmark_popup(window, cx),
             ShortcutAction::ZoomIn => {
                 self.step_active_tab_zoom(true, cx);
             }
@@ -582,6 +589,9 @@ impl VetraWindow {
                 self.toggle_side_panels_auto_hide(Some(PanelEdge::Right), cx);
             }
             ShortcutAction::OpenFile => self.prompt_and_open_files(cx),
+            ShortcutAction::OpenBookmarks => {
+                self.open_internal_tab(InternalPage::BOOKMARKS_ROOT, cx);
+            }
             ShortcutAction::OpenHistory => self.open_internal_tab(InternalPage::History, cx),
             ShortcutAction::OpenDownloads => self.open_internal_tab(InternalPage::Downloads, cx),
             ShortcutAction::OpenSettings => self.open_settings_tab(None, cx),
@@ -741,7 +751,10 @@ impl VetraWindow {
             .and_then(vetra_core::Tab::internal_page)
             && matches!(
                 page,
-                InternalPage::Settings(_) | InternalPage::History | InternalPage::Downloads
+                InternalPage::Settings(_)
+                    | InternalPage::Bookmarks(_)
+                    | InternalPage::History
+                    | InternalPage::Downloads
             )
         {
             self.address.blur();
@@ -751,16 +764,27 @@ impl VetraWindow {
             if page.is_settings() {
                 self.internal_pages.history_search.blur();
                 self.internal_pages.downloads_search.blur();
+                self.internal_pages.bookmarks.blur_inputs();
                 if let Some(st) = self.active_settings_state_mut() {
                     st.settings_search.focus_select_all(now);
                 }
             } else if page == InternalPage::Downloads {
                 self.blur_active_settings_inputs();
                 self.internal_pages.history_search.blur();
+                self.internal_pages.bookmarks.blur_inputs();
                 self.internal_pages.downloads_search.focus_select_all(now);
+            } else if page.is_bookmarks() {
+                self.blur_active_settings_inputs();
+                self.internal_pages.history_search.blur();
+                self.internal_pages.downloads_search.blur();
+                if let Some(ref mut ed) = self.internal_pages.bookmarks.editor {
+                    ed.blur();
+                }
+                self.internal_pages.bookmarks.search.focus_select_all(now);
             } else {
                 self.blur_active_settings_inputs();
                 self.internal_pages.downloads_search.blur();
+                self.internal_pages.bookmarks.blur_inputs();
                 self.internal_pages.history_search.focus_select_all(now);
             }
             self.focus_handle.focus(window, cx);
@@ -1189,12 +1213,111 @@ impl VetraWindow {
         }
     }
 
+    fn try_handle_bookmarks_page_key(
+        &mut self,
+        event: &KeyDownEvent,
+        key_canonical: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if key_canonical == "escape" && self.cancel_bookmark_drag(cx) {
+            return true;
+        }
+
+        if self.internal_pages.bookmarks.editor_open
+            && self
+                .internal_pages
+                .bookmarks
+                .editor
+                .as_ref()
+                .is_some_and(BookmarkInlineEditorState::any_focused)
+        {
+            let ks = &event.keystroke;
+            let ctrl = ks.modifiers.control || ks.modifiers.platform;
+            let alt = ks.modifiers.alt;
+            if !ctrl
+                && !alt
+                && key_canonical == "tab"
+                && let Some(ref mut ed) = self.internal_pages.bookmarks.editor
+                && ed.has_url_field()
+            {
+                let next = match ed.active_field {
+                    BookmarkEditorField::Title => BookmarkEditorField::Url,
+                    BookmarkEditorField::Url => BookmarkEditorField::Title,
+                };
+                ed.set_active_field(next, true);
+                cx.notify();
+                return true;
+            }
+            if !ctrl && !alt && !ks.modifiers.shift && key_canonical == "enter" {
+                self.submit_bookmarks_inline_editor(cx);
+                return true;
+            }
+            if !ctrl && !alt && !ks.modifiers.shift && key_canonical == "escape" {
+                self.cancel_bookmarks_inline_editor(cx);
+                return true;
+            }
+            if let Some(ref mut ed) = self.internal_pages.bookmarks.editor {
+                match ed
+                    .active_controller_mut()
+                    .handle_key_down(event, key_canonical, cx)
+                {
+                    TextInputKeyOutcome::TextChanged => {
+                        ed.error = None;
+                        cx.notify();
+                        return true;
+                    }
+                    TextInputKeyOutcome::Handled | TextInputKeyOutcome::Submitted => {
+                        cx.notify();
+                        return true;
+                    }
+                    TextInputKeyOutcome::Escaped => {
+                        self.cancel_bookmarks_inline_editor(cx);
+                        return true;
+                    }
+                    TextInputKeyOutcome::Ignored => {}
+                }
+            }
+        }
+
+        if self.internal_pages.bookmarks.search.focused {
+            match self
+                .internal_pages
+                .bookmarks
+                .search
+                .handle_key_down(event, key_canonical, cx)
+            {
+                TextInputKeyOutcome::Escaped => {
+                    if self.internal_pages.bookmarks.search.input.is_empty() {
+                        self.internal_pages.bookmarks.search.blur();
+                    } else {
+                        self.internal_pages.bookmarks.search.input.set_text("");
+                    }
+                    cx.notify();
+                    return true;
+                }
+                TextInputKeyOutcome::TextChanged
+                | TextInputKeyOutcome::Handled
+                | TextInputKeyOutcome::Submitted => {
+                    cx.notify();
+                    return true;
+                }
+                TextInputKeyOutcome::Ignored => {}
+            }
+        }
+
+        false
+    }
+
     fn try_handle_page_search_key(
         &mut self,
         event: &KeyDownEvent,
         key_canonical: &str,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.try_handle_bookmarks_page_key(event, key_canonical, cx) {
+            return true;
+        }
+
         if self.internal_pages.downloads_search.focused {
             match self
                 .internal_pages
@@ -1329,6 +1452,10 @@ impl VetraWindow {
         };
         let Some((scroll_handle, smooth_scroll)) = (match internal_page {
             InternalPage::NewTab => None,
+            InternalPage::Bookmarks(_) => Some((
+                &self.internal_pages.bookmarks.content_scroll,
+                &self.internal_pages.bookmarks.content_smooth_scroll,
+            )),
             InternalPage::History => Some((
                 &self.internal_pages.history_scroll,
                 &self.internal_pages.history_smooth_scroll,
@@ -1395,17 +1522,19 @@ impl VetraWindow {
             })
             || self.internal_pages.history_search.is_dragging()
             || self.internal_pages.downloads_search.is_dragging()
+            || self.internal_pages.bookmarks.any_text_dragging()
     }
 
     pub(super) fn stop_all_text_input_drags(&mut self) -> bool {
-        let changed = self.address.stop_dragging();
+        let mut changed = self.address.stop_dragging();
         if let Some(st) = self.active_settings_state_mut() {
             st.settings_search.stop_dragging();
             st.search_engine_editor.stop_dragging();
             st.sites_settings_ui.add_site_input.stop_dragging();
         }
-        self.internal_pages.history_search.stop_dragging();
-        self.internal_pages.downloads_search.stop_dragging();
+        changed |= self.internal_pages.history_search.stop_dragging();
+        changed |= self.internal_pages.downloads_search.stop_dragging();
+        changed |= self.internal_pages.bookmarks.stop_text_drags();
         changed
     }
 
@@ -1427,6 +1556,10 @@ impl VetraWindow {
                 .internal_pages
                 .downloads_search
                 .handle_drag_move(drag_x, drag_now)
+            || self
+                .internal_pages
+                .bookmarks
+                .handle_text_drag_move(drag_x, drag_now)
     }
 
     pub(super) fn handle_mouse_move(
@@ -1438,6 +1571,19 @@ impl VetraWindow {
         if self.toolbar.drag.is_some() {
             if let Some((sx, sy)) = capture_cursor_screen_pos() {
                 self.update_toolbar_drag_at_screen_pos(sx, sy, cx);
+            }
+            return;
+        }
+
+        if self.internal_pages.bookmarks.drag.is_some() {
+            let ex = f32::from(event.position.x);
+            let ey = f32::from(event.position.y);
+            if event.pressed_button == Some(gpui::MouseButton::Left) {
+                self.update_bookmark_drag_move(event.position, cx);
+            } else if ex != crate::widgets::OFF_WINDOW_CURSOR_COORD
+                || ey != crate::widgets::OFF_WINDOW_CURSOR_COORD
+            {
+                self.finish_bookmark_drag(cx);
             }
             return;
         }

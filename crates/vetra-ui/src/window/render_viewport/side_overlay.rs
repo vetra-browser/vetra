@@ -93,12 +93,16 @@ pub(in crate::window) fn side_hover_dwell_ready(
     current_phase: f32,
     entered_at: Option<Instant>,
     now: Instant,
+    any_popup_open: bool,
 ) -> bool {
     if !hovered {
         return false;
     }
     if current_phase > 0.005 {
         return true;
+    }
+    if any_popup_open {
+        return false;
     }
     entered_at.is_some_and(|t| now.saturating_duration_since(t) >= SIDE_PANEL_HOVER_EXPAND_DELAY)
 }
@@ -826,8 +830,15 @@ impl VetraWindow {
             } else {
                 this.chrome_metrics.pointer_near_right
             };
-            let inside =
-                side_overlay_pointer_inside(edge, mx, overlay_w, total_current_w, expanded_w, prev);
+            let inside = (prev && this.is_any_popup_menu_open(cx))
+                || side_overlay_pointer_inside(
+                    edge,
+                    mx,
+                    overlay_w,
+                    total_current_w,
+                    expanded_w,
+                    prev,
+                );
             let changed = prev != inside;
             if edge == PanelEdge::Left {
                 this.chrome_metrics.pointer_near_left = inside;
@@ -1278,28 +1289,31 @@ mod tests {
     fn side_hover_dwell_filters_brief_pass_through_and_keeps_mid_flight_reopen() {
         let t0 = Instant::now();
         // Brief pass over collapsed rail (< 100ms) must not start expanding.
-        assert!(!side_hover_dwell_ready(true, 0.0, Some(t0), t0));
+        assert!(!side_hover_dwell_ready(true, 0.0, Some(t0), t0, false));
         assert!(!side_hover_dwell_ready(
             true,
             0.0,
             Some(t0),
-            t0 + Duration::from_millis(60)
+            t0 + Duration::from_millis(60),
+            false
         ));
         // Once cursor rests for >= 100ms, panel opens.
         assert!(side_hover_dwell_ready(
             true,
             0.0,
             Some(t0),
-            t0 + SIDE_PANEL_HOVER_EXPAND_DELAY
+            t0 + SIDE_PANEL_HOVER_EXPAND_DELAY,
+            false
         ));
         // Mid-flight re-entry (panel still closing, phase > 0.005) reverses immediately.
-        assert!(side_hover_dwell_ready(true, 0.25, Some(t0), t0));
+        assert!(side_hover_dwell_ready(true, 0.25, Some(t0), t0, false));
         // Leaving clears hover immediately.
         assert!(!side_hover_dwell_ready(
             false,
             1.0,
             Some(t0),
-            t0 + Duration::from_millis(500)
+            t0 + Duration::from_millis(500),
+            false
         ));
     }
 }

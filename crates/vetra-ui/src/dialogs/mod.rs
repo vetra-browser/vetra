@@ -1,5 +1,6 @@
 mod address_suggestions;
 mod blocked_popups;
+mod bookmark_popup;
 mod certificate_modal;
 mod customize;
 mod downloads_popup;
@@ -28,6 +29,11 @@ pub use address_suggestions::{
 pub use blocked_popups::{
     BLOCKED_POPUPS_GAP_BELOW_BAR_PX, BLOCKED_POPUPS_SLIDE_OFFSET_PX, BLOCKED_POPUPS_WIDTH_PX,
     BlockedPopupsPopupView, blocked_popups_popup_height,
+};
+pub use bookmark_popup::{
+    BOOKMARK_POPUP_GAP_BELOW_BAR_PX, BOOKMARK_POPUP_SLIDE_OFFSET_PX, BOOKMARK_POPUP_WIDTH_PX,
+    BookmarkPopupCallbacks, BookmarkPopupCreateFolderHandler, BookmarkPopupOpenProps,
+    BookmarkPopupSavePayload, BookmarkPopupView, bookmark_popup_base_height,
 };
 pub use certificate_modal::{CERT_MODAL_HEIGHT_PX, CERT_MODAL_WIDTH_PX, CertificateModalView};
 
@@ -117,8 +123,8 @@ mod tests {
     use crate::widgets::menu_popup_height;
 
     #[test]
-    fn main_menu_popup_height_accounts_for_thirteen_items_and_four_dividers() {
-        assert_eq!(MENU_POPUP_HEIGHT, menu_popup_height(13, 4));
+    fn main_menu_popup_height_accounts_for_fourteen_items_and_four_dividers() {
+        assert_eq!(MENU_POPUP_HEIGHT, menu_popup_height(14, 4));
     }
 
     #[test]
@@ -159,6 +165,7 @@ mod tests {
             IconGlyph::FolderOpen,
             IconGlyph::Search,
             IconGlyph::SlidersHorizontal,
+            IconGlyph::Bookmark,
             IconGlyph::History,
             IconGlyph::Download,
             IconGlyph::Settings,
@@ -176,12 +183,12 @@ mod tests {
             .collect();
         assert_eq!(actual_default, expected_default);
 
-        let mut all_thirteen_icons: HashSet<IconGlyph> = actual_default.into_iter().collect();
-        all_thirteen_icons.insert(main_menu_zoom_icon());
+        let mut all_fourteen_icons: HashSet<IconGlyph> = actual_default.into_iter().collect();
+        all_fourteen_icons.insert(main_menu_zoom_icon());
         assert_eq!(
-            all_thirteen_icons.len(),
-            13,
-            "all 13 rows of the main menu (12 items + Zoom) must have distinct leading icons"
+            all_fourteen_icons.len(),
+            14,
+            "all 14 rows of the main menu (13 items + Zoom) must have distinct leading icons"
         );
 
         let customizing_item = build_main_menu_item(

@@ -9,6 +9,24 @@ use vetra_core::SiteSecurityState;
 const ADDRESS_SITE_INFO_ICON_ONLY_WIDTH_PX: f32 = 24.0;
 const ADDRESS_SITE_INFO_TRAILING_GAP_PX: f32 = 4.0;
 
+fn adjust_address_bar_inline_side_insets(padding: &mut Option<vetra_core::Edges>) -> (f32, f32) {
+    let css_left_pad = padding.map_or(10.0, |p| p.left);
+    let css_right_pad = padding.map_or(10.0, |p| p.right);
+    let pill_left_inset = padding.map_or(4.0, |p| p.top.min(p.bottom).clamp(0.0, css_left_pad));
+    let pill_right_inset = padding.map_or(4.0, |p| p.top.min(p.bottom).clamp(0.0, css_right_pad));
+    let extra_left_pad_px = (css_left_pad - pill_left_inset).max(0.0);
+    let extra_right_pad_px = (css_right_pad - pill_right_inset).max(0.0);
+    if let Some(pad) = padding.as_mut() {
+        if extra_left_pad_px > 0.0 {
+            pad.left = pill_left_inset;
+        }
+        if extra_right_pad_px > 0.0 {
+            pad.right = pill_right_inset;
+        }
+    }
+    (extra_left_pad_px, extra_right_pad_px)
+}
+
 fn resolve_site_info_indicator_visuals(
     state: SiteSecurityState,
     palette: &UiPalette,
@@ -69,6 +87,8 @@ fn resolve_site_info_indicator_visuals(
 }
 
 type SiteInfoIndicatorDownHandler = Rc<dyn Fn(&gpui::MouseDownEvent, &mut Window, &mut App)>;
+type AddressBookmarkMouseDownHandler = Rc<dyn Fn(&gpui::MouseDownEvent, &mut Window, &mut App)>;
+type AddressBookmarkHoverHandler = Rc<dyn Fn(&bool, &mut Window, &mut App)>;
 
 fn render_site_info_indicator_pill(
     badge_state: SiteSecurityState,
@@ -653,7 +673,7 @@ impl ChromePanelRenderCtx<'_> {
         palette: &UiPalette,
         window: &mut Window,
         cx: &mut Context<VetraWindow>,
-    ) -> AnyElement {
+    ) -> (bool, AnyElement) {
         let palette = *palette;
         let strings = self.window_ref.settings.language.strings();
         let blocked_popups_count = if self.customizing {
@@ -731,7 +751,7 @@ impl ChromePanelRenderCtx<'_> {
         if let Some(w) = blocked_badge_anim_w {
             blocked_reveal = blocked_reveal.known_width_px(ADDRESS_INLINE_PILL_LEADING_GAP_PX + w);
         }
-        blocked_reveal.into_any_element()
+        (show_blocked_popups_badge, blocked_reveal.into_any_element())
     }
 
     fn build_page_zoom_badge_reveal(
@@ -739,7 +759,7 @@ impl ChromePanelRenderCtx<'_> {
         palette: &UiPalette,
         window: &mut Window,
         cx: &mut Context<VetraWindow>,
-    ) -> AnyElement {
+    ) -> (bool, AnyElement) {
         let palette = *palette;
         let (zoom_origin, effective_zoom_pct, default_zoom_pct, has_custom_site_zoom) =
             self.window_ref.active_tab_zoom_snapshot();
@@ -803,7 +823,141 @@ impl ChromePanelRenderCtx<'_> {
         if let Some(w) = zoom_badge_anim_w {
             zoom_reveal = zoom_reveal.known_width_px(ADDRESS_INLINE_PILL_LEADING_GAP_PX + w);
         }
-        zoom_reveal.into_any_element()
+        (show_zoom_badge, zoom_reveal.into_any_element())
+    }
+
+    fn render_bookmark_button(
+        glyph: IconGlyph,
+        icon_color: Hsla,
+        bookmark_popup_open: bool,
+        palette: &UiPalette,
+        down: AddressBookmarkMouseDownHandler,
+        hover: AddressBookmarkHoverHandler,
+    ) -> impl IntoElement {
+        let palette = *palette;
+        InteractiveMotion::new("address-bookmark-btn", move |frame| {
+            let bg = lerp_optional_hsla(
+                None,
+                Some(palette.popup_item_hover_bg),
+                frame.hover.max(frame.active),
+            )
+            .map(|c| apply_press_tint(c, frame.press));
+            let down_cb = down.clone();
+            let hover_cb = hover.clone();
+            #[cfg_attr(
+                not(test),
+                expect(
+                    unused_mut,
+                    reason = "mutated only in #[cfg(test)] to attach debug selectors"
+                )
+            )]
+            let mut el = div()
+                .id("address-bookmark-btn")
+                .flex_shrink_0()
+                .w(px(ADDRESS_SITE_INFO_ICON_ONLY_WIDTH_PX))
+                .h(px(ADDRESS_INLINE_PILL_HEIGHT_PX))
+                .rounded(px(4.5))
+                .cursor_default()
+                .flex()
+                .items_center()
+                .justify_center()
+                .when_some(bg, gpui::Styled::bg)
+                .on_hover(move |hovered, win, cx| hover_cb(hovered, win, cx))
+                .on_mouse_down(gpui::MouseButton::Left, move |ev, win, cx| {
+                    down_cb(ev, win, cx);
+                })
+                .child(VectorIcon::new(glyph).size(14.5).color(icon_color));
+            #[cfg(test)]
+            {
+                el = el.debug_selector(|| "address-bookmark-btn".to_string());
+            }
+            el
+        })
+        .active(bookmark_popup_open)
+    }
+
+    fn build_bookmark_button_reveal(
+        &self,
+        palette: &UiPalette,
+        cx: &mut Context<VetraWindow>,
+    ) -> (bool, AnyElement) {
+        let palette = *palette;
+        let strings = self.window_ref.settings.language.strings();
+        let active_display_url = self
+            .window_ref
+            .state
+            .active_tab()
+            .map_or_default(|t| vetra_core::format_url_for_display(&t.url));
+        let bookmark_popup_open = !self.customizing && self.window_ref.is_bookmark_popup_open(cx);
+        let is_editing_different_text = self.window_ref.address.focused
+            && !bookmark_popup_open
+            && self.window_ref.address.input.text() != active_display_url;
+        let show_bookmark_btn = !self.customizing
+            && self.window_ref.active_tab_bookmark_target().is_some()
+            && !is_editing_different_text;
+        let is_bookmarked = show_bookmark_btn && self.window_ref.is_active_tab_bookmarked();
+        let glyph = if is_bookmarked {
+            IconGlyph::BookmarkFilled
+        } else {
+            IconGlyph::Bookmark
+        };
+        let icon_color = if is_bookmarked {
+            palette.accent_border
+        } else {
+            palette.text_secondary
+        };
+        let tooltip_label: SharedString = if is_bookmarked {
+            strings.bookmarks_tooltip_edit.into()
+        } else {
+            strings.bookmarks_tooltip_add.into()
+        };
+        let tooltip_shortcut = self
+            .window_ref
+            .chrome_tooltip_shortcut_hint(ShortcutAction::BookmarkPage);
+
+        let btn_bounds_slot = self.window_ref.bookmark_popup.btn_bounds.clone();
+        let btn_bounds_for_hover = self.window_ref.bookmark_popup.btn_bounds.clone();
+        let on_bookmark_down = Rc::new(cx.listener(
+            |this, _event: &gpui::MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                this.close_chrome_tooltip(true, cx);
+                this.toggle_bookmark_popup(window, cx);
+            },
+        ));
+        let on_bookmark_hover = Rc::new(cx.listener(move |this, hovered: &bool, window, cx| {
+            let anchor = *btn_bounds_for_hover.borrow();
+            this.set_chrome_tooltip_hover(
+                &SharedString::from("address-bookmark-btn"),
+                *hovered,
+                tooltip_label.clone(),
+                tooltip_shortcut.clone(),
+                anchor,
+                window,
+                cx,
+            );
+        }));
+
+        let reveal = AnimatedHorizontalReveal::new(
+            "address-bookmark-btn-reveal",
+            show_bookmark_btn,
+            move || {
+                let btn = Self::render_bookmark_button(
+                    glyph,
+                    icon_color,
+                    bookmark_popup_open,
+                    &palette,
+                    on_bookmark_down.clone(),
+                    on_bookmark_hover.clone(),
+                );
+                BoundsProbe::new(btn, move |b| {
+                    *btn_bounds_slot.borrow_mut() = Some(b);
+                })
+            },
+        )
+        .leading_gap_px(ADDRESS_INLINE_PILL_LEADING_GAP_PX)
+        .known_width_px(ADDRESS_INLINE_PILL_LEADING_GAP_PX + ADDRESS_SITE_INFO_ICON_ONLY_WIDTH_PX)
+        .into_any_element();
+        (show_bookmark_btn, reveal)
     }
 
     fn build_address_mouse_down_listener(
@@ -956,6 +1110,7 @@ impl ChromePanelRenderCtx<'_> {
         &self,
         palette: &UiPalette,
         extra_left_pad_px: f32,
+        extra_right_pad_px: f32,
         window: &mut Window,
         cx: &mut Context<VetraWindow>,
     ) -> gpui::Div {
@@ -963,11 +1118,17 @@ impl ChromePanelRenderCtx<'_> {
         let (show_site_info_indicator, site_info_reveal) =
             self.build_site_info_indicator_reveal(palette, window, cx);
         let text_canvas = self.render_address_text_canvas(palette.text_secondary);
-        let blocked_reveal = self.build_blocked_popups_badge_reveal(palette, window, cx);
-        let zoom_reveal = self.build_page_zoom_badge_reveal(palette, window, cx);
+        let (show_blocked_popups, blocked_reveal) =
+            self.build_blocked_popups_badge_reveal(palette, window, cx);
+        let (show_page_zoom, zoom_reveal) = self.build_page_zoom_badge_reveal(palette, window, cx);
+        let (show_bookmark_btn, bookmark_reveal) = self.build_bookmark_button_reveal(palette, cx);
         let anon_icon_color = palette.accent_border;
         let show_left_pad_spacer =
             extra_left_pad_px > 0.0 && !show_site_info_indicator && !is_anonymous_window;
+        let show_right_pad_spacer = extra_right_pad_px > 0.0
+            && !show_blocked_popups
+            && !show_page_zoom
+            && !show_bookmark_btn;
         div()
             .w_full()
             .h(px(NAV_CONTROL_INNER_HEIGHT_PX))
@@ -1006,6 +1167,17 @@ impl ChromePanelRenderCtx<'_> {
             )
             .child(blocked_reveal)
             .child(zoom_reveal)
+            .child(bookmark_reveal)
+            .when(extra_right_pad_px > 0.0, |row| {
+                row.child(
+                    AnimatedHorizontalReveal::new(
+                        "address-right-pad-spacer",
+                        show_right_pad_spacer,
+                        move || div().w(px(extra_right_pad_px)).h(px(1.0)),
+                    )
+                    .known_width_px(extra_right_pad_px),
+                )
+            })
     }
 
     pub(super) fn render_address_bar_item(
@@ -1021,21 +1193,18 @@ impl ChromePanelRenderCtx<'_> {
         let bounds_probe = self.make_bounds_probe(item_state.key, item_state.visual_dx, None);
         let handlers = self.make_toolbar_drag_handlers(item_state.item_idx, cx);
         let mut st = self.input_style.clone();
-        let css_left_pad = st.base.padding.map_or(10.0, |p| p.left);
-        let pill_left_inset = st
-            .base
-            .padding
-            .map_or(4.0, |p| p.top.min(p.bottom).clamp(0.0, css_left_pad));
-        let extra_left_pad_px = (css_left_pad - pill_left_inset).max(0.0);
-        if extra_left_pad_px > 0.0
-            && let Some(ref mut pad) = st.base.padding
-        {
-            pad.left = pill_left_inset;
-        }
+        let (extra_left_pad_px, extra_right_pad_px) =
+            adjust_address_bar_inline_side_insets(&mut st.base.padding);
         let focus_border_target: Hsla = rgba(0x60_a5_fa_ff).into();
         let on_addr_down = Self::build_address_mouse_down_listener(cx);
         let palette = self.window_ref.ui_palette();
-        let inner_row = self.build_address_inner_row(&palette, extra_left_pad_px, window, cx);
+        let inner_row = self.build_address_inner_row(
+            &palette,
+            extra_left_pad_px,
+            extra_right_pad_px,
+            window,
+            cx,
+        );
         let input_border_insets = style_border_widths(&st.base);
         let input_radius = st.base.border_radius.unwrap_or(7.0);
         let customizing = self.customizing;
@@ -1462,5 +1631,21 @@ mod tests {
         view.read_with(cx, |this, _| {
             assert_eq!(this.address.input.selected_text(), url);
         });
+    }
+
+    #[test]
+    fn address_bar_side_insets_shrink_symmetrically_for_left_and_right_inline_pills() {
+        let mut padding = Some(vetra_core::Edges {
+            top: 4.0,
+            right: 10.0,
+            bottom: 4.0,
+            left: 10.0,
+        });
+        let (extra_left, extra_right) = adjust_address_bar_inline_side_insets(&mut padding);
+        assert_eq!(extra_left, 6.0);
+        assert_eq!(extra_right, 6.0);
+        let pad = padding.expect("padding preserved");
+        assert_eq!(pad.left, 4.0);
+        assert_eq!(pad.right, 4.0);
     }
 }

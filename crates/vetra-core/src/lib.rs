@@ -1,3 +1,4 @@
+pub mod bookmarks;
 pub mod downloads;
 pub mod favicons;
 pub mod history;
@@ -23,6 +24,10 @@ pub mod text_input;
 pub mod url;
 pub mod zoom;
 
+pub use bookmarks::{
+    BookmarkError, BookmarkFolderOption, BookmarkId, BookmarkKind, BookmarkNode, BookmarkSearchHit,
+    BookmarkStore, is_bookmarkable_url, normalize_bookmark_url_input, normalize_bookmark_url_key,
+};
 pub use downloads::{
     DownloadFilter, DownloadHistory, DownloadId, DownloadRecord, DownloadState,
     MAX_DOWNLOAD_HISTORY_ENTRIES, default_downloads_dir, format_byte_size, format_download_eta,

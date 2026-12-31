@@ -1,6 +1,7 @@
 mod address_and_modals;
 mod background_media;
 mod binary_resources;
+mod bookmarks;
 mod common;
 mod downloads;
 mod find_in_page;

@@ -146,6 +146,7 @@ impl VetraWindow {
             || self.is_address_suggestions_open(cx)
             || self.is_blocked_popups_open(cx)
             || self.is_page_zoom_popup_open(cx)
+            || self.is_bookmark_popup_open(cx)
             || self.is_site_info_popup_open(cx)
     }
 
@@ -424,6 +425,20 @@ impl VetraWindow {
         self.close_all_popup_menus_inner(false, cx);
     }
 
+    pub(super) fn dismiss_popup_menus_on_owner_deactivation(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.is_bookmark_popup_holding_activation(cx) {
+            return false;
+        }
+        if self.is_any_popup_menu_open(cx) {
+            self.dismiss_all_popup_menus(cx);
+            return true;
+        }
+        false
+    }
+
     fn close_all_popup_menus_inner(&mut self, immediate: bool, cx: &mut Context<Self>) {
         self.close_confirm.popup_dismiss_watcher_gen =
             self.close_confirm.popup_dismiss_watcher_gen.wrapping_add(1);
@@ -438,6 +453,7 @@ impl VetraWindow {
         self.close_address_suggestions(immediate, cx);
         self.close_blocked_popups_popup(immediate, cx);
         self.close_page_zoom_popup(immediate, cx);
+        self.close_bookmark_popup(immediate, false, cx);
         self.close_site_info_popup(immediate, cx);
         self.close_chrome_tooltip(immediate, cx);
     }
@@ -460,6 +476,9 @@ impl VetraWindow {
         }
         if self.is_page_zoom_popup_open(cx) {
             self.page_zoom.closed_at = Some(now);
+        }
+        if self.is_bookmark_popup_open(cx) {
+            self.bookmark_popup.closed_at = Some(now);
         }
         if self.is_site_info_popup_open(cx) {
             self.site_info.closed_at = Some(now);
@@ -1717,6 +1736,7 @@ impl VetraWindow {
             hints.open_file.as_deref(),
             hints.find_in_page.as_deref(),
             hints.close_window.as_deref(),
+            hints.bookmarks.as_deref(),
             hints.history.as_deref(),
             hints.downloads.as_deref(),
             hints.settings.as_deref(),
@@ -1854,6 +1874,7 @@ impl VetraWindow {
             open_file: hint(ShortcutAction::OpenFile),
             find_in_page: hint(ShortcutAction::FindInPage),
             close_window: hint(ShortcutAction::CloseWindow),
+            bookmarks: hint(ShortcutAction::OpenBookmarks),
             history: hint(ShortcutAction::OpenHistory),
             downloads: hint(ShortcutAction::OpenDownloads),
             settings: hint(ShortcutAction::OpenSettings),
@@ -1939,6 +1960,10 @@ impl VetraWindow {
             toggle_customize_toolbar: entity_cb(|this, cx| {
                 this.close_menu_popup(false, cx);
                 this.set_customize_toolbar_active(!this.toolbar.customize_active, cx);
+            }),
+            open_bookmarks: entity_cb(|this, cx| {
+                this.close_menu_popup(false, cx);
+                this.open_internal_tab(InternalPage::BOOKMARKS_ROOT, cx);
             }),
             open_history: entity_cb(|this, cx| {
                 this.close_menu_popup(false, cx);

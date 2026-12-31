@@ -1,4 +1,5 @@
 mod about;
+mod bookmarks;
 mod credits;
 mod downloads;
 mod history;
@@ -23,6 +24,7 @@ use crate::widgets::{
 };
 
 pub use about::*;
+pub use bookmarks::*;
 pub use credits::*;
 pub use downloads::*;
 pub use history::*;

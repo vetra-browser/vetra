@@ -661,4 +661,62 @@ mod tests {
         assert_eq!(tab.title, "Twitch");
         assert!(tab.favicon_png.is_some());
     }
+
+    #[test]
+    fn bookmarks_folder_navigation_supports_back_and_forward_history() {
+        use crate::bookmarks::BookmarkId;
+
+        let mut tab = Tab::new_localized(TabId(1), "vetra://bookmarks", Language::English);
+        assert_eq!(
+            tab.internal_page(),
+            Some(InternalPage::Bookmarks(BookmarkId::ROOT))
+        );
+        assert!(!tab.can_go_back);
+        assert!(!tab.can_go_forward);
+
+        assert_eq!(
+            tab.plan_user_url_navigation("vetra://bookmarks/3", Language::English),
+            TabUrlNavPlan::ShowInternal(InternalPage::Bookmarks(BookmarkId(3)))
+        );
+        assert!(tab.can_go_back);
+        assert!(!tab.can_go_forward);
+
+        assert_eq!(
+            tab.plan_user_url_navigation("vetra://bookmarks/7", Language::English),
+            TabUrlNavPlan::ShowInternal(InternalPage::Bookmarks(BookmarkId(7)))
+        );
+        assert!(tab.can_go_back);
+
+        assert_eq!(
+            tab.plan_history_delta_navigation(-1),
+            Some(TabHistoryDeltaPlan::ShowInternal(InternalPage::Bookmarks(
+                BookmarkId(3)
+            )))
+        );
+        assert!(tab.can_go_back);
+        assert!(tab.can_go_forward);
+
+        assert_eq!(
+            tab.plan_history_delta_navigation(-1),
+            Some(TabHistoryDeltaPlan::ShowInternal(InternalPage::Bookmarks(
+                BookmarkId::ROOT
+            )))
+        );
+        assert!(!tab.can_go_back);
+        assert!(tab.can_go_forward);
+
+        assert_eq!(
+            tab.plan_history_delta_navigation(1),
+            Some(TabHistoryDeltaPlan::ShowInternal(InternalPage::Bookmarks(
+                BookmarkId(3)
+            )))
+        );
+        assert_eq!(
+            tab.plan_history_delta_navigation(1),
+            Some(TabHistoryDeltaPlan::ShowInternal(InternalPage::Bookmarks(
+                BookmarkId(7)
+            )))
+        );
+        assert!(!tab.can_go_forward);
+    }
 }

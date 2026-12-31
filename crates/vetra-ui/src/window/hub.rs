@@ -341,6 +341,7 @@ pub(super) struct WindowHub {
     pub(super) unsaved_session: Arc<Mutex<Option<SavedSession>>>,
     pub(super) unsaved_favicons: Arc<Mutex<Option<FaviconCache>>>,
     pub(super) shared_history: Arc<Mutex<SharedHistoryStore>>,
+    pub(super) shared_bookmarks: Arc<Mutex<SharedBookmarksStore>>,
     pub(super) shared_downloads: Arc<Mutex<SharedDownloadsStore>>,
     pub(super) anonymous_downloads: Arc<Mutex<SharedDownloadsStore>>,
     pub(super) settings_persistence: Arc<SettingsPersistence>,
@@ -348,6 +349,7 @@ pub(super) struct WindowHub {
     pub(super) session_writer: Arc<CoalescedBackgroundWriter<SavedSession>>,
     pub(super) favicons_writer: Arc<CoalescedBackgroundWriter<FaviconCache>>,
     pub(super) history_writer: Arc<CoalescedBackgroundWriter<BrowsingHistory>>,
+    pub(super) bookmarks_writer: Arc<CoalescedBackgroundWriter<vetra_core::BookmarkStore>>,
     pub(super) pump_wake: Arc<PumpWakeSignal>,
     pub(super) ui_animation_boost_until: Option<Instant>,
     pub(super) config: AppConfig,
@@ -729,6 +731,7 @@ struct PreparedBrowserWindowLaunch {
     restart_for_window: Arc<AtomicBool>,
     unsaved_fav_for_window: Arc<Mutex<Option<FaviconCache>>>,
     shared_history_for_window: Arc<Mutex<SharedHistoryStore>>,
+    shared_bookmarks_for_window: Arc<Mutex<SharedBookmarksStore>>,
     tab_id_allocator: Arc<AtomicU64>,
     cfg: AppConfig,
     system_window_frame: bool,
@@ -767,6 +770,7 @@ fn prepare_browser_window_launch(
         restart_for_window: inner.restart_requested.clone(),
         unsaved_fav_for_window: inner.unsaved_favicons.clone(),
         shared_history_for_window: inner.shared_history.clone(),
+        shared_bookmarks_for_window: inner.shared_bookmarks.clone(),
         tab_id_allocator: inner.tab_id_allocator.clone(),
         cfg,
         system_window_frame: initial_settings.system_window_frame,
@@ -860,6 +864,7 @@ pub(super) fn open_browser_window(
                     launch.restart_for_window,
                     launch.unsaved_fav_for_window,
                     launch.shared_history_for_window,
+                    launch.shared_bookmarks_for_window,
                     launch.cfg,
                     window,
                     cx,
@@ -894,8 +899,10 @@ fn handle_browser_window_closed(
         session_writer,
         favicons_writer,
         history_writer,
+        bookmarks_writer,
         unsaved_fav,
         shared_history,
+        shared_bookmarks,
         shared_downloads,
     ) = {
         let mut inner = hub.borrow_mut();
@@ -917,8 +924,10 @@ fn handle_browser_window_closed(
             inner.session_writer.clone(),
             inner.favicons_writer.clone(),
             inner.history_writer.clone(),
+            inner.bookmarks_writer.clone(),
             inner.unsaved_favicons.clone(),
             inner.shared_history.clone(),
+            inner.shared_bookmarks.clone(),
             inner.shared_downloads.clone(),
         )
     };
@@ -943,6 +952,11 @@ fn handle_browser_window_closed(
             .ok()
             .and_then(|mut g| g.take_due_snapshot(Instant::now(), true));
         history_writer.flush_now(pending_history);
+        let pending_bookmarks = shared_bookmarks
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take_due_snapshot(true));
+        bookmarks_writer.flush_now(pending_bookmarks);
         flush_shared_downloads_slot(&shared_downloads, downloads_path);
     }
     let quitting_flag = quitting.clone();
@@ -1087,6 +1101,7 @@ fn collect_pump_window_targets(
                         view.js_dialogs.hwnd,
                         view.js_dialogs.closing_hwnd,
                         view.find_bar.closing_hwnd,
+                        view.bookmark_popup.closing_hwnd,
                         view.page_context_menu.closing_hwnd,
                         view.page_context_menu.closing_submenu_hwnd,
                     ] {
@@ -1556,6 +1571,7 @@ struct AppPersistenceStores {
     unsaved_session: Arc<Mutex<Option<SavedSession>>>,
     unsaved_favicons: Arc<Mutex<Option<FaviconCache>>>,
     shared_history: Arc<Mutex<SharedHistoryStore>>,
+    shared_bookmarks: Arc<Mutex<SharedBookmarksStore>>,
     shared_downloads: Arc<Mutex<SharedDownloadsStore>>,
     anonymous_downloads: Arc<Mutex<SharedDownloadsStore>>,
     downloads_path: PathBuf,
@@ -1563,6 +1579,7 @@ struct AppPersistenceStores {
     session_writer: Arc<CoalescedBackgroundWriter<SavedSession>>,
     favicons_writer: Arc<CoalescedBackgroundWriter<FaviconCache>>,
     history_writer: Arc<CoalescedBackgroundWriter<BrowsingHistory>>,
+    bookmarks_writer: Arc<CoalescedBackgroundWriter<vetra_core::BookmarkStore>>,
 }
 
 fn init_app_persistence_stores(
@@ -1584,6 +1601,8 @@ fn init_app_persistence_stores(
     }
     let downloads_path = downloads_file_path(&session_path);
     let loaded_downloads = vetra_core::DownloadHistory::load_from_file(&downloads_path);
+    let bookmarks_path = bookmarks_file_path(&session_path);
+    let loaded_bookmarks = vetra_core::BookmarkStore::load_from_file(&bookmarks_path);
     engine_rc.set_download_preferences(
         initial_history_settings.downloads_dir.clone(),
         initial_history_settings.ask_where_to_save_downloads,
@@ -1595,6 +1614,7 @@ fn init_app_persistence_stores(
         unsaved_session: Arc::new(Mutex::new(None)),
         unsaved_favicons: Arc::new(Mutex::new(None)),
         shared_history: Arc::new(Mutex::new(SharedHistoryStore::new(loaded_history))),
+        shared_bookmarks: Arc::new(Mutex::new(SharedBookmarksStore::new(loaded_bookmarks))),
         shared_downloads: Arc::new(Mutex::new(SharedDownloadsStore::new(loaded_downloads))),
         anonymous_downloads: Arc::new(Mutex::new(SharedDownloadsStore::default())),
         downloads_path,
@@ -1613,6 +1633,11 @@ fn init_app_persistence_stores(
             history_path,
             "browsing history",
             BrowsingHistory::save_to_file,
+        ),
+        bookmarks_writer: CoalescedBackgroundWriter::new(
+            bookmarks_path,
+            "bookmarks",
+            vetra_core::BookmarkStore::save_to_file,
         ),
     }
 }
@@ -1641,6 +1666,12 @@ fn flush_app_persistence_and_shutdown(
         .ok()
         .and_then(|mut guard| guard.take_due_snapshot(Instant::now(), true));
     stores.history_writer.flush_now(pending_history);
+    let pending_bookmarks = stores
+        .shared_bookmarks
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.take_due_snapshot(true));
+    stores.bookmarks_writer.flush_now(pending_bookmarks);
     flush_shared_downloads_slot(&stores.shared_downloads, &stores.downloads_path);
     engine_rc.shutdown();
     if let Ok(mut guard) = stores.shutdown_guard.lock() {
@@ -1672,6 +1703,7 @@ fn build_startup_window_hub(
         unsaved_session: stores.unsaved_session.clone(),
         unsaved_favicons: stores.unsaved_favicons.clone(),
         shared_history: stores.shared_history.clone(),
+        shared_bookmarks: stores.shared_bookmarks.clone(),
         shared_downloads: stores.shared_downloads.clone(),
         anonymous_downloads: stores.anonymous_downloads.clone(),
         settings_persistence: stores.settings_persistence.clone(),
@@ -1679,6 +1711,7 @@ fn build_startup_window_hub(
         session_writer: stores.session_writer.clone(),
         favicons_writer: stores.favicons_writer.clone(),
         history_writer: stores.history_writer.clone(),
+        bookmarks_writer: stores.bookmarks_writer.clone(),
         pump_wake: pump_wake.clone(),
         ui_animation_boost_until: None,
         config: AppConfig {
@@ -1703,6 +1736,69 @@ fn build_startup_window_hub(
         anonymous_site_permissions: SitePermissions::default(),
         transferred_js_dialogs: HashMap::new(),
     }))
+}
+
+#[cfg(test)]
+pub(super) fn register_test_vetra_window(view: &VetraWindow, handle: WindowHandle<VetraWindow>) {
+    view.window_hub
+        .borrow_mut()
+        .windows
+        .push(BrowserWindowEntry {
+            window_id: handle.window_id(),
+            handle,
+            host_id: view.host_id,
+            hwnd_raw: 0,
+            snapshot: SavedWindowSession::default(),
+            closed_via_last_tab: false,
+            closed_via_tab_transfer: false,
+            is_popup: false,
+            is_anonymous: view.is_anonymous,
+        });
+}
+
+#[cfg(test)]
+pub(super) fn create_test_vetra_window(
+    config: AppConfig,
+    initial_bookmarks: Option<vetra_core::BookmarkStore>,
+    window: &mut Window,
+    cx: &mut Context<VetraWindow>,
+) -> VetraWindow {
+    let engine_rc: Rc<dyn WebEngine> = Rc::new(vetra_engine::StubEngine::default());
+    let stores = init_app_persistence_stores(&config, &engine_rc);
+    if let Some(store) = initial_bookmarks
+        && let Ok(mut guard) = stores.shared_bookmarks.lock()
+    {
+        guard.store = store;
+    }
+    let pump_wake = PumpWakeSignal::new();
+    let window_hub = build_startup_window_hub(
+        &engine_rc,
+        &stores,
+        &config,
+        &SavedSession::default(),
+        false,
+        &pump_wake,
+        cx,
+    );
+    let tab_id_allocator = window_hub.borrow().tab_id_allocator.clone();
+    let host_id = window_hub.borrow_mut().alloc_host_id();
+    VetraWindow::new(
+        window_hub,
+        host_id,
+        tab_id_allocator,
+        None,
+        None,
+        false,
+        false,
+        engine_rc,
+        stores.restart_requested.clone(),
+        stores.unsaved_favicons.clone(),
+        stores.shared_history.clone(),
+        stores.shared_bookmarks.clone(),
+        config,
+        window,
+        cx,
+    )
 }
 
 pub fn run_app(engine: Box<dyn WebEngine>, config: AppConfig) {

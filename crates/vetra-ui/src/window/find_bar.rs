@@ -144,7 +144,10 @@ impl VetraWindow {
             .is_some_and(|page| {
                 matches!(
                     page,
-                    InternalPage::Settings(_) | InternalPage::History | InternalPage::Downloads
+                    InternalPage::Settings(_)
+                        | InternalPage::Bookmarks(_)
+                        | InternalPage::History
+                        | InternalPage::Downloads
                 )
             })
     }
@@ -172,7 +175,10 @@ impl VetraWindow {
             .and_then(vetra_core::Tab::internal_page)
             && matches!(
                 page,
-                InternalPage::Settings(_) | InternalPage::History | InternalPage::Downloads
+                InternalPage::Settings(_)
+                    | InternalPage::Bookmarks(_)
+                    | InternalPage::History
+                    | InternalPage::Downloads
             )
         {
             self.focus_active_internal_page_search(window, cx);

@@ -1,9 +1,12 @@
+mod bookmarks_page;
 mod history_page;
 mod pages;
 mod settings_page;
 mod side_chrome;
 mod side_overlay;
 
+#[cfg(test)]
+pub(in crate::window) use side_overlay::side_hover_dwell_ready;
 pub(in crate::window) use side_overlay::{SidePanelOverlayFrameClip, SidePanelOverlayView};
 
 use super::render_chrome::{
@@ -26,6 +29,32 @@ struct ChromeFrameAnimState {
 }
 
 const EMPTY_EDGE_HINT_HEIGHT_PX: f32 = 28.0;
+
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "flat pure policy snapshot for panel auto-hide visibility"
+)]
+#[derive(Debug, Clone, Copy)]
+pub(in crate::window) struct AutoHidePanelTargetInput {
+    pub(in crate::window) auto_hide: bool,
+    pub(in crate::window) is_popup_window_tab_strip: bool,
+    pub(in crate::window) customize_active: bool,
+    pub(in crate::window) edge_hovered: bool,
+    pub(in crate::window) keep_side_open: bool,
+    pub(in crate::window) script_visible: bool,
+}
+
+pub(in crate::window) const fn resolve_auto_hide_panel_target_visible(
+    input: AutoHidePanelTargetInput,
+) -> bool {
+    if input.is_popup_window_tab_strip {
+        return false;
+    }
+    if !input.auto_hide {
+        return input.script_visible;
+    }
+    input.customize_active || input.edge_hovered || input.keep_side_open || input.script_visible
+}
 
 impl VetraWindow {
     pub(super) fn schedule_external_file_drag_hover_raise(&self, cx: &mut Context<Self>) {
@@ -116,6 +145,7 @@ impl VetraWindow {
         self.nav_history.press_state = None;
         *self.nav_history.hold_task.borrow_mut() = None;
         *self.tab_strip.scroll_hold_task.borrow_mut() = None;
+        self.finish_bookmark_drag(cx);
         self.finish_toolbar_drag(cx);
     }
 
@@ -137,6 +167,7 @@ impl VetraWindow {
                     if this.stop_all_text_input_drags() {
                         cx.notify();
                     }
+                    this.finish_bookmark_drag(cx);
                 }),
             )
             .on_mouse_up(
@@ -212,42 +243,44 @@ impl VetraWindow {
         any_popup_open: bool,
         now: Instant,
     ) -> bool {
-        if self.is_popup_window && panel.items.contains(&ToolbarItem::TabStrip) {
-            return false;
-        }
+        let is_popup_window_tab_strip =
+            self.is_popup_window && panel.items.contains(&ToolbarItem::TabStrip);
         let script_visible = self.state.is_panel_visible(&panel.id);
-        if !panel.auto_hide {
-            return script_visible;
-        }
-        let edge_hovered = match panel.edge {
-            PanelEdge::Top => self.chrome_metrics.pointer_near_top,
-            PanelEdge::Bottom => self.chrome_metrics.pointer_near_bottom,
-            PanelEdge::Left => {
-                let phase = self
-                    .chrome_metrics
-                    .panel_slides
-                    .get(&panel.id)
-                    .map_or(0.0, crate::motion::TabBarSlideState::phase);
-                side_overlay::side_hover_dwell_ready(
-                    self.chrome_metrics.pointer_near_left,
-                    phase,
-                    self.chrome_metrics.left_hover_entered_at,
-                    now,
-                )
+        let edge_hovered = if panel.auto_hide {
+            match panel.edge {
+                PanelEdge::Top => self.chrome_metrics.pointer_near_top,
+                PanelEdge::Bottom => self.chrome_metrics.pointer_near_bottom,
+                PanelEdge::Left => {
+                    let phase = self
+                        .chrome_metrics
+                        .panel_slides
+                        .get(&panel.id)
+                        .map_or(0.0, crate::motion::TabBarSlideState::phase);
+                    side_overlay::side_hover_dwell_ready(
+                        self.chrome_metrics.pointer_near_left,
+                        phase,
+                        self.chrome_metrics.left_hover_entered_at,
+                        now,
+                        any_popup_open,
+                    )
+                }
+                PanelEdge::Right => {
+                    let phase = self
+                        .chrome_metrics
+                        .panel_slides
+                        .get(&panel.id)
+                        .map_or(0.0, crate::motion::TabBarSlideState::phase);
+                    side_overlay::side_hover_dwell_ready(
+                        self.chrome_metrics.pointer_near_right,
+                        phase,
+                        self.chrome_metrics.right_hover_entered_at,
+                        now,
+                        any_popup_open,
+                    )
+                }
             }
-            PanelEdge::Right => {
-                let phase = self
-                    .chrome_metrics
-                    .panel_slides
-                    .get(&panel.id)
-                    .map_or(0.0, crate::motion::TabBarSlideState::phase);
-                side_overlay::side_hover_dwell_ready(
-                    self.chrome_metrics.pointer_near_right,
-                    phase,
-                    self.chrome_metrics.right_hover_entered_at,
-                    now,
-                )
-            }
+        } else {
+            false
         };
         let keep_side_open = panel.edge.is_vertical()
             && ((self.address.focused && panel.items.contains(&ToolbarItem::AddressBar))
@@ -256,11 +289,14 @@ impl VetraWindow {
                     .side_panel_resize
                     .as_ref()
                     .is_some_and(|r| r.panel_id == panel.id));
-        self.toolbar.customize_active
-            || any_popup_open
-            || edge_hovered
-            || keep_side_open
-            || script_visible
+        resolve_auto_hide_panel_target_visible(AutoHidePanelTargetInput {
+            auto_hide: panel.auto_hide,
+            is_popup_window_tab_strip,
+            customize_active: self.toolbar.customize_active,
+            edge_hovered,
+            keep_side_open,
+            script_visible,
+        })
     }
 
     fn collect_panel_auto_hide_targets(
@@ -288,7 +324,7 @@ impl VetraWindow {
             .iter()
             .map(|p| {
                 let target_visible = self.is_panel_target_visible(p, any_popup_open, now);
-                if p.auto_hide && p.edge.is_vertical() && !target_visible {
+                if p.auto_hide && p.edge.is_vertical() && !target_visible && !any_popup_open {
                     let hovered = if p.edge == PanelEdge::Left {
                         self.chrome_metrics.pointer_near_left
                     } else {
@@ -470,6 +506,25 @@ impl VetraWindow {
             tab_slides_settled = false;
         }
         self.tab_strip.slide_last_step = (!tab_slides_settled).then_some(now);
+        let bookmark_slide_dt = self
+            .internal_pages
+            .bookmarks
+            .row_slide_last_step
+            .map_or(1.0 / 60.0, |prev| {
+                now.saturating_duration_since(prev).as_secs_f32()
+            });
+        let mut bookmark_slides_settled = true;
+        for state in self.internal_pages.bookmarks.row_slide_offsets.values_mut() {
+            if !state.step(bookmark_slide_dt, reduce_motion) {
+                bookmark_slides_settled = false;
+            }
+        }
+        self.internal_pages
+            .bookmarks
+            .row_slide_offsets
+            .retain(|_, s| s.x.abs() >= 0.08 || s.vx.abs() >= 0.5);
+        self.internal_pages.bookmarks.row_slide_last_step =
+            (!bookmark_slides_settled).then_some(now);
         if !self.tab_strip.opening_tabs.is_empty()
             || !self.tab_strip.closing_tabs.is_empty()
             || !self.tab_strip.fade_ghosts.is_empty()
@@ -479,6 +534,7 @@ impl VetraWindow {
             || !chrome_reveal_settled
             || !toolbar_slides_settled
             || !tab_slides_settled
+            || !bookmark_slides_settled
             || !self.toolbar.fade_ghosts.is_empty()
             || !self.toolbar.item_fade_in.is_empty()
             || self.toolbar.bar_height_animating
@@ -1420,6 +1476,43 @@ impl VetraWindow {
             ))
             .into_any_element()
     }
+    fn render_bookmark_drag_capture_overlay(cx: &mut Context<Self>) -> AnyElement {
+        let weak_move = cx.entity().downgrade();
+        let weak_up = cx.entity().downgrade();
+        div()
+            .absolute()
+            .left_0()
+            .top_0()
+            .size(px(0.0))
+            .child(crate::text_input::text_drag_capture_canvas(
+                move |event, _window, cx| {
+                    let ex = f32::from(event.position.x);
+                    let ey = f32::from(event.position.y);
+                    if event.pressed_button.is_none()
+                        && ex == crate::widgets::OFF_WINDOW_CURSOR_COORD
+                        && ey == crate::widgets::OFF_WINDOW_CURSOR_COORD
+                    {
+                        return;
+                    }
+                    let _ = weak_move.update(cx, |this, cx| {
+                        if event.pressed_button == Some(gpui::MouseButton::Left) {
+                            this.update_bookmark_drag_move(event.position, cx);
+                        } else {
+                            this.finish_bookmark_drag(cx);
+                        }
+                    });
+                },
+                move |_event, _window, cx| {
+                    let finished_active = weak_up
+                        .update(cx, Self::finish_bookmark_drag)
+                        .unwrap_or(false);
+                    if finished_active {
+                        cx.stop_propagation();
+                    }
+                },
+            ))
+            .into_any_element()
+    }
 }
 
 impl Render for VetraWindow {
@@ -1495,6 +1588,9 @@ impl Render for VetraWindow {
         root = root.child(layout_shell);
         if self.is_any_text_input_dragging() {
             root = root.child(Self::render_text_drag_capture_overlay(cx));
+        }
+        if self.internal_pages.bookmarks.drag.is_some() {
+            root = root.child(Self::render_bookmark_drag_capture_overlay(cx));
         }
         if !visual_fullscreen {
             self.sync_customize_toolbar_bar_window(window, cx);
