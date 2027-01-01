@@ -278,7 +278,7 @@ impl VetraWindow {
         self.open_page_zoom_popup(window, cx);
     }
 
-    fn build_page_zoom_callbacks(window: &Window, cx: &Context<Self>) -> PageZoomCallbacks {
+    fn build_page_zoom_callbacks(&self, window: &Window, cx: &Context<Self>) -> PageZoomCallbacks {
         let weak_out = cx.entity().downgrade();
         let on_zoom_out = Rc::new(move |app: &mut App| {
             let weak = weak_out.clone();
@@ -314,7 +314,7 @@ impl VetraWindow {
             })
             .detach();
         });
-        let main_window_handle = Window::window_handle(window).downcast::<VetraWindow>();
+        let main_window_handle = self.resolve_main_window_handle(window);
         let on_shortcut = Rc::new(move |shortcut: String, app: &mut App| {
             let Some(main_handle) = main_window_handle else {
                 return;
@@ -382,7 +382,7 @@ impl VetraWindow {
             size(px(popup_w), px(popup_h)),
         );
 
-        let callbacks = Self::build_page_zoom_callbacks(window, cx);
+        let callbacks = self.build_page_zoom_callbacks(window, cx);
 
         self.page_zoom.open_gen = self.page_zoom.open_gen.wrapping_add(1);
         let open_gen = self.page_zoom.open_gen;

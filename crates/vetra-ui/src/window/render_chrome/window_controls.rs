@@ -108,6 +108,7 @@ struct WindowControlButtonSpec {
     allow_native_max_snap: bool,
     customizing: bool,
     colors: WindowControlPalette,
+    external_bounds_slot: Option<state::BoundsSlot>,
 }
 
 fn resolve_window_controls_vertical_padding(
@@ -142,9 +143,16 @@ impl VetraWindow {
         } else {
             true
         };
-        let handle_click_in_gpui = !spec.customizing && !use_native_control_area;
+        // Always wire client-side `stop_propagation` + `on_click` on Maximize/Restore too:
+        // when `WM_NCHITTEST` resolves `HTMAXBUTTON`, Windows handles the click natively via
+        // `WM_NCLBUTTONDOWN` without sending a client `WM_LBUTTONUP`; if a click ever lands on a
+        // client pixel (or in headless tests), the GPUI click handler toggles maximize/restore
+        // instead of bubbling into the titlebar drag handler.
+        let handle_click_in_gpui = !spec.customizing
+            && (!use_native_control_area || matches!(spec.area, WindowControlArea::Max));
         let bounds_slot = Rc::new(RefCell::new(None));
         let bounds_probe = bounds_slot.clone();
+        let external_bounds_slot = spec.external_bounds_slot.clone();
         let on_hover = spec
             .tooltip_label
             .filter(|_| !spec.customizing)
@@ -157,7 +165,9 @@ impl VetraWindow {
                 this.close_chrome_tooltip(true, cx);
                 match area {
                     WindowControlArea::Min => window.minimize_window(),
-                    WindowControlArea::Max => window.zoom_window(),
+                    WindowControlArea::Max => {
+                        toggle_window_maximized(this.window_hwnd.load(Ordering::Relaxed), window);
+                    }
                     WindowControlArea::Close => {
                         if this.handle_window_close_requested(window, cx) {
                             remove_gpui_window_cleanly(window);
@@ -214,11 +224,18 @@ impl VetraWindow {
                     })
                     .on_click(click_cb);
             }
+            #[cfg(test)]
+            {
+                btn = btn.debug_selector(move || id.to_string());
+            }
             btn
         })
         .hover_spring(Some(crate::motion::effects_fast_spring()))
         .on_bounds(move |bounds| {
             *bounds_probe.borrow_mut() = Some(bounds);
+            if let Some(ref ext) = external_bounds_slot {
+                *ext.borrow_mut() = Some(bounds);
+            }
         })
     }
 
@@ -267,6 +284,7 @@ impl VetraWindow {
                 allow_native_max_snap,
                 customizing,
                 colors,
+                external_bounds_slot: None,
             },
             cx,
         );
@@ -287,6 +305,7 @@ impl VetraWindow {
                 allow_native_max_snap,
                 customizing,
                 colors,
+                external_bounds_slot: Some(self.chrome_metrics.window_controls_max_bounds.clone()),
             },
             cx,
         );
@@ -303,6 +322,7 @@ impl VetraWindow {
                 allow_native_max_snap,
                 customizing,
                 colors,
+                external_bounds_slot: None,
             },
             cx,
         );

@@ -24,6 +24,15 @@ use crate::widgets::{
 pub const MENU_POPUP_HEIGHT: f32 = menu_popup_height(14, 4);
 pub const MENU_POPUP_SLIDE_OFFSET_PX: f32 = 8.0;
 
+#[must_use]
+pub const fn main_menu_popup_height(show_bookmarks_bar_toggle: bool) -> f32 {
+    if show_bookmarks_bar_toggle {
+        menu_popup_height(15, 4)
+    } else {
+        MENU_POPUP_HEIGHT
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MainMenuActionRow {
     NewWindow,
@@ -146,12 +155,14 @@ impl Default for MenuZoomState {
 pub fn measure_main_menu_width(
     language: Language,
     customizing_toolbar: bool,
+    show_bookmarks_bar_toggle: bool,
     new_window_hint: Option<&str>,
     new_anonymous_window_hint: Option<&str>,
     open_file_hint: Option<&str>,
     find_in_page_hint: Option<&str>,
     close_window_hint: Option<&str>,
     bookmarks_hint: Option<&str>,
+    bookmarks_bar_hint: Option<&str>,
     history_hint: Option<&str>,
     downloads_hint: Option<&str>,
     settings_hint: Option<&str>,
@@ -165,7 +176,7 @@ pub fn measure_main_menu_width(
     } else {
         strings.menu_customize_toolbar
     };
-    let rows = [
+    let mut rows = vec![
         (strings.menu_new_window, new_window_hint),
         (strings.menu_new_anonymous_window, new_anonymous_window_hint),
         (strings.menu_open_file, open_file_hint),
@@ -180,6 +191,9 @@ pub fn measure_main_menu_width(
         (strings.menu_restart, restart_hint),
         (strings.menu_exit, exit_hint),
     ];
+    if show_bookmarks_bar_toggle {
+        rows.push((strings.menu_bookmarks_bar, bookmarks_bar_hint));
+    }
     let base_w = measure_menu_popup_width(
         &rows,
         MAIN_MENU_HAS_LEADING_ICONS,
@@ -397,6 +411,10 @@ pub fn compute_nav_history_menu_height(entry_count: usize) -> f32 {
 
 type MenuPopupCallback = PopupAppCallback;
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "main menu view tracks independent feature, customize, and toggle flags"
+)]
 pub struct MenuPopupView {
     focus_handle: FocusHandle,
     palette: UiPalette,
@@ -409,12 +427,15 @@ pub struct MenuPopupView {
     find_in_page_hint: Option<SharedString>,
     close_window_hint: Option<SharedString>,
     bookmarks_hint: Option<SharedString>,
+    bookmarks_bar_hint: Option<SharedString>,
     history_hint: Option<SharedString>,
     downloads_hint: Option<SharedString>,
     settings_hint: Option<SharedString>,
     restart_hint: Option<SharedString>,
     exit_hint: Option<SharedString>,
     customizing_toolbar: bool,
+    show_bookmarks_bar_toggle: bool,
+    bookmarks_bar_visible: bool,
     motion: PopupWindowMotion,
     on_new_window: MenuPopupCallback,
     on_new_anonymous_window: MenuPopupCallback,
@@ -426,6 +447,7 @@ pub struct MenuPopupView {
     on_close_window: MenuPopupCallback,
     on_toggle_customize_toolbar: MenuPopupCallback,
     on_open_bookmarks: MenuPopupCallback,
+    on_toggle_bookmarks_bar: MenuPopupCallback,
     on_open_history: MenuPopupCallback,
     on_open_downloads: MenuPopupCallback,
     on_open_settings: MenuPopupCallback,
@@ -442,6 +464,7 @@ pub struct MenuPopupHints {
     pub find_in_page: Option<SharedString>,
     pub close_window: Option<SharedString>,
     pub bookmarks: Option<SharedString>,
+    pub bookmarks_bar: Option<SharedString>,
     pub history: Option<SharedString>,
     pub downloads: Option<SharedString>,
     pub settings: Option<SharedString>,
@@ -460,6 +483,7 @@ pub struct MenuPopupCallbacks {
     pub close_window: MenuPopupCallback,
     pub toggle_customize_toolbar: MenuPopupCallback,
     pub open_bookmarks: MenuPopupCallback,
+    pub toggle_bookmarks_bar: MenuPopupCallback,
     pub open_history: MenuPopupCallback,
     pub open_downloads: MenuPopupCallback,
     pub open_settings: MenuPopupCallback,
@@ -469,6 +493,10 @@ pub struct MenuPopupCallbacks {
     pub dismiss: MenuPopupCallback,
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "main menu open props bundle independent display and animation flags"
+)]
 pub struct MenuPopupProps {
     pub palette: UiPalette,
     pub language: Language,
@@ -476,6 +504,8 @@ pub struct MenuPopupProps {
     pub can_find_in_page: bool,
     pub hints: MenuPopupHints,
     pub customizing_toolbar: bool,
+    pub show_bookmarks_bar_toggle: bool,
+    pub bookmarks_bar_visible: bool,
     pub animations_enabled: bool,
     pub size_logical: (f32, f32),
 }
@@ -501,12 +531,15 @@ impl MenuPopupView {
             find_in_page_hint: props.hints.find_in_page,
             close_window_hint: props.hints.close_window,
             bookmarks_hint: props.hints.bookmarks,
+            bookmarks_bar_hint: props.hints.bookmarks_bar,
             history_hint: props.hints.history,
             downloads_hint: props.hints.downloads,
             settings_hint: props.hints.settings,
             restart_hint: props.hints.restart,
             exit_hint: props.hints.exit,
             customizing_toolbar: props.customizing_toolbar,
+            show_bookmarks_bar_toggle: props.show_bookmarks_bar_toggle,
+            bookmarks_bar_visible: props.bookmarks_bar_visible,
             motion: PopupWindowMotion::new(
                 props.animations_enabled,
                 width_logical,
@@ -523,6 +556,7 @@ impl MenuPopupView {
             on_close_window: callbacks.close_window,
             on_toggle_customize_toolbar: callbacks.toggle_customize_toolbar,
             on_open_bookmarks: callbacks.open_bookmarks,
+            on_toggle_bookmarks_bar: callbacks.toggle_bookmarks_bar,
             on_open_history: callbacks.open_history,
             on_open_downloads: callbacks.open_downloads,
             on_open_settings: callbacks.open_settings,
@@ -789,15 +823,28 @@ impl MenuPopupView {
         cx: &mut Context<Self>,
     ) -> PopupShell {
         let strings = self.language.strings();
+        let mut shell = shell.item(self.build_action_item(
+            MainMenuActionRow::Bookmarks,
+            "menu-bookmarks",
+            strings.menu_bookmarks,
+            self.bookmarks_hint.as_ref(),
+            &self.on_open_bookmarks,
+            cx,
+        ));
+        if self.show_bookmarks_bar_toggle {
+            let cb = self.on_toggle_bookmarks_bar.clone();
+            let mut bar_item = MenuItem::new("menu-bookmarks-bar", strings.menu_bookmarks_bar)
+                .palette(self.palette)
+                .checked(self.bookmarks_bar_visible)
+                .on_click(cx.listener(move |this, _, _window, cx| {
+                    this.dispatch_terminal(&cb, cx);
+                }));
+            if let Some(ref hint) = self.bookmarks_bar_hint {
+                bar_item = bar_item.hint(hint.clone());
+            }
+            shell = shell.item(bar_item);
+        }
         shell
-            .item(self.build_action_item(
-                MainMenuActionRow::Bookmarks,
-                "menu-bookmarks",
-                strings.menu_bookmarks,
-                self.bookmarks_hint.as_ref(),
-                &self.on_open_bookmarks,
-                cx,
-            ))
             .item(self.build_action_item(
                 MainMenuActionRow::History,
                 "menu-history",

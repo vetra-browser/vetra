@@ -8,6 +8,8 @@ use crate::platform::configure_owned_floating_panel_hwnd;
 
 pub(in crate::window) const SIDE_PANEL_OVERLAY_SHADOW_PAD_PX: f32 = 16.0;
 pub(in crate::window) const SIDE_PANEL_HOVER_EXPAND_DELAY: Duration = Duration::from_millis(100);
+pub(in crate::window) const SIDE_PANEL_HOVER_COLLAPSE_DELAY: Duration =
+    SIDE_PANEL_HOVER_EXPAND_DELAY;
 const WINDOW_CORNER_RADIUS_LOGICAL_PX: f32 = 8.0;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -92,19 +94,25 @@ pub(in crate::window) fn side_hover_dwell_ready(
     hovered: bool,
     current_phase: f32,
     entered_at: Option<Instant>,
+    left_at: Option<Instant>,
     now: Instant,
     any_popup_open: bool,
 ) -> bool {
-    if !hovered {
-        return false;
+    if hovered {
+        if current_phase > 0.005 {
+            return true;
+        }
+        if any_popup_open {
+            return false;
+        }
+        return entered_at
+            .is_some_and(|t| now.saturating_duration_since(t) >= SIDE_PANEL_HOVER_EXPAND_DELAY);
     }
     if current_phase > 0.005 {
-        return true;
+        return left_at
+            .is_some_and(|t| now.saturating_duration_since(t) < SIDE_PANEL_HOVER_COLLAPSE_DELAY);
     }
-    if any_popup_open {
-        return false;
-    }
-    entered_at.is_some_and(|t| now.saturating_duration_since(t) >= SIDE_PANEL_HOVER_EXPAND_DELAY)
+    false
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -125,6 +133,7 @@ pub(in crate::window) struct SidePanelOverlayLayoutInput {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(in crate::window) struct SidePanelOverlayGeometry {
     pub(in crate::window) rect: PhysicalRect,
+    pub(in crate::window) left_logical: f32,
     pub(in crate::window) top_logical: f32,
     pub(in crate::window) bottom_logical: f32,
     pub(in crate::window) width_logical: f32,
@@ -167,6 +176,7 @@ pub(in crate::window) fn compute_side_panel_overlay_geometry(
             width: width_px,
             height: height_px,
         },
+        left_logical,
         top_logical,
         bottom_logical,
         width_logical,
@@ -249,6 +259,17 @@ struct BuiltSidePanelOverlay {
     outer_resize_spec: Option<(String, f32, bool)>,
 }
 
+struct SideOverlaySyncHost {
+    any_popup_open: bool,
+    owner_hwnd: usize,
+    vp_w: f32,
+    vp_h: f32,
+    scale: f32,
+    client_origin_px: (i32, i32),
+    is_maximized: bool,
+    visual_fullscreen: bool,
+}
+
 impl VetraWindow {
     fn side_panel_overlay_slot(&self, edge: PanelEdge) -> &state::SidePanelOverlaySlot {
         if edge == PanelEdge::Left {
@@ -291,13 +312,11 @@ impl VetraWindow {
             };
 
         for &(idx, panel) in ordered {
-            if panel.auto_hide {
-                seen_auto_hide = true;
-                panel_indices.push(idx);
-                if panel.full_height {
-                    full_height = true;
-                }
-                expanded_width_px += f32::from(panel.resolved_width_px());
+            let collapsing_inline = self
+                .chrome_metrics
+                .side_panels_collapsing_from_customize
+                .contains(&panel.id);
+            if panel.auto_hide && !collapsing_inline {
                 let phase = self
                     .chrome_metrics
                     .panel_slides
@@ -305,11 +324,37 @@ impl VetraWindow {
                     .map_or(0.0, crate::motion::TabBarSlideState::phase);
                 let target_visible =
                     self.is_panel_target_visible(panel, any_popup_open, Instant::now());
+                let collapsed_by_bbar =
+                    super::super::bookmarks_bar::should_collapse_panel_for_hidden_bookmarks_bar(
+                        panel,
+                        self.toolbar.customize_active,
+                        self.is_bookmarks_bar_currently_visible(),
+                    );
+                if collapsed_by_bbar && phase <= 0.005 && !target_visible {
+                    continue;
+                }
+                seen_auto_hide = true;
+                panel_indices.push(idx);
+                if panel.full_height {
+                    full_height = true;
+                }
+                expanded_width_px += f32::from(panel.resolved_width_px());
                 if phase > 0.005 || target_visible {
                     should_show = true;
                 }
             } else if !seen_auto_hide {
-                base_offset_px += f32::from(panel.resolved_width_px());
+                let phase = self
+                    .chrome_metrics
+                    .panel_slides
+                    .get(&panel.id)
+                    .map_or(1.0, crate::motion::TabBarSlideState::phase);
+                let expanded_w = f32::from(panel.resolved_width_px());
+                if collapsing_inline {
+                    base_offset_px += SIDE_PANEL_COLLAPSED_WIDTH_PX
+                        + (expanded_w - SIDE_PANEL_COLLAPSED_WIDTH_PX) * phase;
+                } else {
+                    base_offset_px += expanded_w * phase;
+                }
             }
         }
         if edge == PanelEdge::Right {
@@ -340,12 +385,22 @@ impl VetraWindow {
         let mut active_overlay_w = 0.0_f32;
         let mut has_active_overlay = false;
         for (_, panel) in self.settings.panels_on_edge(edge) {
-            if panel.auto_hide {
+            if panel.auto_hide
+                && !self
+                    .chrome_metrics
+                    .side_panels_collapsing_from_customize
+                    .contains(&panel.id)
+            {
                 let phase = self
                     .chrome_metrics
                     .panel_slides
                     .get(&panel.id)
                     .map_or(0.0, crate::motion::TabBarSlideState::phase);
+                let rail_phase = self
+                    .chrome_metrics
+                    .panel_rail_slides
+                    .get(&panel.id)
+                    .map_or(1.0, crate::motion::TabBarSlideState::phase);
                 if phase > 0.005 {
                     has_active_overlay = true;
                     let expanded_w = f32::from(panel.resolved_width_px());
@@ -360,11 +415,16 @@ impl VetraWindow {
                         _ => false,
                     };
                     active_overlay_w += if is_hovered { expanded_w } else { cur_w };
-                } else {
-                    active_overlay_w += SIDE_PANEL_COLLAPSED_WIDTH_PX;
+                } else if rail_phase > 0.005 {
+                    active_overlay_w += SIDE_PANEL_COLLAPSED_WIDTH_PX * rail_phase;
                 }
             } else {
-                base_fixed_w += f32::from(panel.resolved_width_px());
+                let phase = self
+                    .chrome_metrics
+                    .panel_slides
+                    .get(&panel.id)
+                    .map_or(1.0, crate::motion::TabBarSlideState::phase);
+                base_fixed_w += f32::from(panel.resolved_width_px()) * phase;
             }
         }
         if !has_active_overlay {
@@ -422,13 +482,107 @@ impl VetraWindow {
         slot.visible = false;
         slot.last_rect = None;
         if let Some(handle) = slot.window.take() {
-            let _ = handle.update(cx, |_, win, _| remove_gpui_window_cleanly(win));
+            remove_gpui_window_handle_cleanly(handle, cx);
         }
     }
 
     pub(in crate::window) fn close_side_panel_overlays(&mut self, cx: &mut Context<Self>) {
         self.close_side_panel_overlay(PanelEdge::Left, cx);
         self.close_side_panel_overlay(PanelEdge::Right, cx);
+    }
+
+    fn sync_side_panel_overlay_edge(
+        &mut self,
+        edge: PanelEdge,
+        host: &SideOverlaySyncHost,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(plan) = self.compute_side_panel_overlay_plan(edge, host.any_popup_open) else {
+            self.close_side_panel_overlay(edge, cx);
+            return;
+        };
+        if !plan.should_show {
+            let slot = self.side_panel_overlay_slot_mut(edge);
+            if slot.visible {
+                slot.visible = false;
+                let hwnd = slot.hwnd;
+                cx.foreground_executor()
+                    .spawn(async move {
+                        hide_drag_ghost_hwnd(hwnd);
+                    })
+                    .detach();
+            }
+            return;
+        }
+
+        let measured_y_bounds = if edge == PanelEdge::Left {
+            *self.chrome_metrics.left_chrome_y_bounds.borrow()
+        } else {
+            *self.chrome_metrics.right_chrome_y_bounds.borrow()
+        };
+        let geom = compute_side_panel_overlay_geometry(SidePanelOverlayLayoutInput {
+            edge,
+            client_origin_px: host.client_origin_px,
+            viewport_w: host.vp_w,
+            viewport_h: host.vp_h,
+            scale: host.scale,
+            top_chrome_bottom_y: *self.chrome_metrics.expanded_chrome_bottom_y.borrow(),
+            real_bottom_chrome_top_y: *self.chrome_metrics.real_bottom_chrome_top_y.borrow(),
+            measured_y_bounds,
+            full_height: plan.full_height,
+            base_offset_px: plan.base_offset_px,
+            expanded_width_px: plan.expanded_width_px,
+        });
+        let frame_clip = compute_side_panel_overlay_frame_clip(SidePanelOverlayFrameClipInput {
+            edge,
+            top_logical: geom.top_logical,
+            bottom_logical: geom.bottom_logical,
+            viewport_h: host.vp_h,
+            base_offset_px: plan.base_offset_px,
+            scale: host.scale,
+            rounded_window_frame: cfg!(target_os = "windows"),
+            system_window_frame: self.startup_system_window_frame,
+            is_maximized: host.is_maximized,
+            is_fullscreen: host.visual_fullscreen,
+        });
+        let slot = self.side_panel_overlay_slot_mut(edge);
+        slot.frame_clip = frame_clip;
+        slot.last_origin_logical = (geom.left_logical, geom.top_logical);
+
+        if let Some(existing) = slot.window {
+            let _ = existing.update(cx, |_, win, _| win.refresh());
+            let slot = self.side_panel_overlay_slot_mut(edge);
+            let needs_reposition = !slot.visible || slot.last_rect != Some(geom.rect);
+            if needs_reposition {
+                slot.visible = true;
+                slot.last_rect = Some(geom.rect);
+                let hwnd = slot.hwnd;
+                let owner_hwnd = host.owner_hwnd;
+                let scale = host.scale;
+                let w_log = geom.width_logical;
+                let h_log = geom.height_logical;
+                cx.foreground_executor()
+                    .spawn(async move {
+                        configure_owned_floating_panel_hwnd(
+                            hwnd,
+                            owner_hwnd,
+                            geom.rect.left,
+                            geom.rect.top,
+                            w_log,
+                            h_log,
+                            scale,
+                            false,
+                        );
+                    })
+                    .detach();
+            }
+            return;
+        }
+
+        if self.side_panel_overlay_slot(edge).opening {
+            return;
+        }
+        self.spawn_side_panel_overlay(edge, host.owner_hwnd, host.scale, geom, cx);
     }
 
     pub(super) fn sync_side_panel_overlays(
@@ -441,11 +595,8 @@ impl VetraWindow {
             self.close_side_panel_overlays(cx);
             return;
         }
-        let any_popup_open = self.is_any_popup_menu_open(cx);
         let owner_hwnd = self.window_hwnd.load(Ordering::Relaxed);
         let vp_size = window.viewport_size();
-        let vp_w = f32::from(vp_size.width);
-        let vp_h = f32::from(vp_size.height);
         let scale = sanitize_scale_factor(window.scale_factor());
         let win_bounds = window.bounds();
         let client_origin_px = client_point_to_screen_px(owner_hwnd, 0.0, 0.0, scale)
@@ -455,91 +606,19 @@ impl VetraWindow {
                     vetra_core::num::f32_to_i32((f32::from(win_bounds.origin.y) * scale).round()),
                 )
             });
+        let host = SideOverlaySyncHost {
+            any_popup_open: self.is_any_popup_menu_open(cx),
+            owner_hwnd,
+            vp_w: f32::from(vp_size.width),
+            vp_h: f32::from(vp_size.height),
+            scale,
+            client_origin_px,
+            is_maximized: window.is_maximized(),
+            visual_fullscreen,
+        };
 
         for edge in [PanelEdge::Left, PanelEdge::Right] {
-            let Some(plan) = self.compute_side_panel_overlay_plan(edge, any_popup_open) else {
-                self.close_side_panel_overlay(edge, cx);
-                continue;
-            };
-            if !plan.should_show {
-                let slot = self.side_panel_overlay_slot_mut(edge);
-                if slot.visible {
-                    slot.visible = false;
-                    let hwnd = slot.hwnd;
-                    cx.foreground_executor()
-                        .spawn(async move {
-                            hide_drag_ghost_hwnd(hwnd);
-                        })
-                        .detach();
-                }
-                continue;
-            }
-
-            let measured_y_bounds = if edge == PanelEdge::Left {
-                *self.chrome_metrics.left_chrome_y_bounds.borrow()
-            } else {
-                *self.chrome_metrics.right_chrome_y_bounds.borrow()
-            };
-            let geom = compute_side_panel_overlay_geometry(SidePanelOverlayLayoutInput {
-                edge,
-                client_origin_px,
-                viewport_w: vp_w,
-                viewport_h: vp_h,
-                scale,
-                top_chrome_bottom_y: *self.chrome_metrics.expanded_chrome_bottom_y.borrow(),
-                real_bottom_chrome_top_y: *self.chrome_metrics.real_bottom_chrome_top_y.borrow(),
-                measured_y_bounds,
-                full_height: plan.full_height,
-                base_offset_px: plan.base_offset_px,
-                expanded_width_px: plan.expanded_width_px,
-            });
-            let frame_clip =
-                compute_side_panel_overlay_frame_clip(SidePanelOverlayFrameClipInput {
-                    edge,
-                    top_logical: geom.top_logical,
-                    bottom_logical: geom.bottom_logical,
-                    viewport_h: vp_h,
-                    base_offset_px: plan.base_offset_px,
-                    scale,
-                    rounded_window_frame: cfg!(target_os = "windows"),
-                    system_window_frame: self.startup_system_window_frame,
-                    is_maximized: window.is_maximized(),
-                    is_fullscreen: visual_fullscreen,
-                });
-            self.side_panel_overlay_slot_mut(edge).frame_clip = frame_clip;
-
-            if let Some(existing) = self.side_panel_overlay_slot(edge).window {
-                let _ = existing.update(cx, |_, win, _| win.refresh());
-                let slot = self.side_panel_overlay_slot_mut(edge);
-                let needs_reposition = !slot.visible || slot.last_rect != Some(geom.rect);
-                if needs_reposition {
-                    slot.visible = true;
-                    slot.last_rect = Some(geom.rect);
-                    let hwnd = slot.hwnd;
-                    let w_log = geom.width_logical;
-                    let h_log = geom.height_logical;
-                    cx.foreground_executor()
-                        .spawn(async move {
-                            configure_owned_floating_panel_hwnd(
-                                hwnd,
-                                owner_hwnd,
-                                geom.rect.left,
-                                geom.rect.top,
-                                w_log,
-                                h_log,
-                                scale,
-                                false,
-                            );
-                        })
-                        .detach();
-                }
-                continue;
-            }
-
-            if self.side_panel_overlay_slot(edge).opening {
-                continue;
-            }
-            self.spawn_side_panel_overlay(edge, owner_hwnd, scale, geom, cx);
+            self.sync_side_panel_overlay_edge(edge, &host, cx);
         }
     }
 
@@ -593,7 +672,7 @@ impl VetraWindow {
                         plan.is_none() || view.visual_fullscreen() || view.toolbar.customize_active;
                     view.side_panel_overlay_slot_mut(edge).opening = false;
                     if discard {
-                        let _ = handle.update(cx, |_, win, _| remove_gpui_window_cleanly(win));
+                        remove_gpui_window_handle_cleanly(handle, cx);
                         return None;
                     }
                     let slot = view.side_panel_overlay_slot_mut(edge);
@@ -602,6 +681,7 @@ impl VetraWindow {
                     let should_show = plan.is_some_and(|p| p.should_show);
                     slot.visible = should_show;
                     slot.last_rect = should_show.then_some(geom.rect);
+                    slot.last_origin_logical = (geom.left_logical, geom.top_logical);
                     Some(should_show)
                 })
                 .ok()
@@ -1289,11 +1369,19 @@ mod tests {
     fn side_hover_dwell_filters_brief_pass_through_and_keeps_mid_flight_reopen() {
         let t0 = Instant::now();
         // Brief pass over collapsed rail (< 100ms) must not start expanding.
-        assert!(!side_hover_dwell_ready(true, 0.0, Some(t0), t0, false));
         assert!(!side_hover_dwell_ready(
             true,
             0.0,
             Some(t0),
+            None,
+            t0,
+            false
+        ));
+        assert!(!side_hover_dwell_ready(
+            true,
+            0.0,
+            Some(t0),
+            None,
             t0 + Duration::from_millis(60),
             false
         ));
@@ -1302,17 +1390,44 @@ mod tests {
             true,
             0.0,
             Some(t0),
+            None,
             t0 + SIDE_PANEL_HOVER_EXPAND_DELAY,
             false
         ));
         // Mid-flight re-entry (panel still closing, phase > 0.005) reverses immediately.
-        assert!(side_hover_dwell_ready(true, 0.25, Some(t0), t0, false));
-        // Leaving clears hover immediately.
+        assert!(side_hover_dwell_ready(
+            true,
+            0.25,
+            Some(t0),
+            None,
+            t0,
+            false
+        ));
+        // Leaving keeps the open panel up for the symmetric collapse dwell pause (< 100ms).
+        assert!(side_hover_dwell_ready(
+            false,
+            1.0,
+            None,
+            Some(t0),
+            t0 + Duration::from_millis(60),
+            false
+        ));
+        // Once the collapse dwell pause elapses (>= 100ms), panel collapses.
         assert!(!side_hover_dwell_ready(
             false,
             1.0,
+            None,
             Some(t0),
-            t0 + Duration::from_millis(500),
+            t0 + SIDE_PANEL_HOVER_COLLAPSE_DELAY,
+            false
+        ));
+        // Leaving a collapsed panel stays closed immediately.
+        assert!(!side_hover_dwell_ready(
+            false,
+            0.0,
+            None,
+            Some(t0),
+            t0,
             false
         ));
     }

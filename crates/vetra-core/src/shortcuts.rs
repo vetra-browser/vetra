@@ -290,6 +290,7 @@ pub enum ShortcutAction {
     ZoomOut,
     ResetZoom,
     ToggleFullscreen,
+    ToggleBookmarksBar,
     ToggleSidePanels,
     ToggleLeftSidePanel,
     ToggleRightSidePanel,
@@ -370,6 +371,7 @@ impl ShortcutAction {
         Self::OpenDownloads,
         Self::OpenSettings,
         Self::ToggleFullscreen,
+        Self::ToggleBookmarksBar,
         Self::ToggleSidePanels,
         Self::ToggleLeftSidePanel,
         Self::ToggleRightSidePanel,
@@ -421,6 +423,7 @@ impl ShortcutAction {
             | Self::OpenDownloads
             | Self::OpenSettings => ShortcutGroup::Navigation,
             Self::ToggleFullscreen
+            | Self::ToggleBookmarksBar
             | Self::ToggleSidePanels
             | Self::ToggleLeftSidePanel
             | Self::ToggleRightSidePanel
@@ -470,6 +473,7 @@ impl ShortcutAction {
             Self::ZoomOut => "zoom_out",
             Self::ResetZoom => "reset_zoom",
             Self::ToggleFullscreen => "toggle_fullscreen",
+            Self::ToggleBookmarksBar => "toggle_bookmarks_bar",
             Self::ToggleSidePanels => "toggle_side_panels",
             Self::ToggleLeftSidePanel => "toggle_left_side_panel",
             Self::ToggleRightSidePanel => "toggle_right_side_panel",
@@ -535,6 +539,7 @@ impl ShortcutAction {
             Self::ZoomOut => &["ctrl+-"],
             Self::ResetZoom => &["ctrl+0"],
             Self::ToggleFullscreen => &["f11"],
+            Self::ToggleBookmarksBar => &["ctrl+shift+b"],
             Self::ToggleSidePanels => &["ctrl+alt+z", "ctrl+shift+/"],
             Self::OpenFile => &["ctrl+o"],
             Self::OpenBookmarks => &["ctrl+shift+o"],
@@ -607,6 +612,7 @@ impl ShortcutAction {
             Self::ZoomOut => s.shortcut_zoom_out,
             Self::ResetZoom => s.shortcut_reset_zoom,
             Self::ToggleFullscreen => s.shortcut_toggle_fullscreen,
+            Self::ToggleBookmarksBar => s.shortcut_toggle_bookmarks_bar,
             Self::ToggleSidePanels => s.shortcut_toggle_side_panels,
             Self::ToggleLeftSidePanel => s.shortcut_toggle_left_side_panel,
             Self::ToggleRightSidePanel => s.shortcut_toggle_right_side_panel,
@@ -1199,5 +1205,31 @@ mod tests {
                 "expected {sc} to be intercepted on web pages"
             );
         }
+    }
+
+    #[test]
+    fn bookmarks_bar_shortcut_defaults_and_normalization() {
+        let defaults = ShortcutBindings::default();
+        assert_eq!(
+            ShortcutAction::ToggleBookmarksBar.config_key(),
+            "toggle_bookmarks_bar"
+        );
+        assert_eq!(
+            ShortcutAction::ToggleBookmarksBar.default_shortcuts(),
+            &["ctrl+shift+b"]
+        );
+        assert_eq!(
+            ShortcutAction::ToggleBookmarksBar.group(),
+            ShortcutGroup::Window
+        );
+        assert!(ShortcutAction::ToggleBookmarksBar.intercept_in_web_pages());
+        assert_eq!(
+            defaults.action_for_shortcut("Ctrl+Shift+B"),
+            Some(ShortcutAction::ToggleBookmarksBar)
+        );
+        assert_eq!(
+            defaults.action_for_shortcut("Ctrl+Shift+И"),
+            Some(ShortcutAction::ToggleBookmarksBar)
+        );
     }
 }

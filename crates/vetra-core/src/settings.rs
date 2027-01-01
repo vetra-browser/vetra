@@ -1,3 +1,4 @@
+use crate::bookmarks::BookmarkId;
 use crate::history::HistoryRetention;
 use crate::i18n::Language;
 use crate::search_engines::{SearchEngineCatalog, SearchEngineEntry};
@@ -100,6 +101,7 @@ pub enum ToolbarItem {
     Forward,
     Reload,
     AddressBar,
+    BookmarksBar,
     History,
     Downloads,
     Menu,
@@ -110,12 +112,13 @@ pub enum ToolbarItem {
 }
 
 impl ToolbarItem {
-    pub const ALL_ITEMS: [Self; 12] = [
+    pub const ALL_ITEMS: [Self; 13] = [
         Self::TabStrip,
         Self::Back,
         Self::Forward,
         Self::Reload,
         Self::AddressBar,
+        Self::BookmarksBar,
         Self::History,
         Self::Downloads,
         Self::Menu,
@@ -150,6 +153,7 @@ impl ToolbarItem {
             Self::Forward => "forward",
             Self::Reload => "reload",
             Self::AddressBar => "address_bar",
+            Self::BookmarksBar => "bookmarks_bar",
             Self::History => "history",
             Self::Downloads => "downloads",
             Self::Menu => "menu",
@@ -168,6 +172,7 @@ impl ToolbarItem {
             "forward" => Some(Self::Forward),
             "reload" => Some(Self::Reload),
             "address_bar" | "address-bar" | "address" => Some(Self::AddressBar),
+            "bookmarks_bar" | "bookmarks-bar" | "bookmarks" => Some(Self::BookmarksBar),
             "history" => Some(Self::History),
             "downloads" | "download" => Some(Self::Downloads),
             "menu" => Some(Self::Menu),
@@ -263,6 +268,14 @@ impl ChromePanelConfig {
                 edge: PanelEdge::Top,
                 auto_hide: false,
                 items: ToolbarItem::default_order(),
+                width_px: None,
+                full_height: false,
+            },
+            Self {
+                id: "bookmarks-bar".to_string(),
+                edge: PanelEdge::Top,
+                auto_hide: false,
+                items: vec![ToolbarItem::BookmarksBar],
                 width_px: None,
                 full_height: false,
             },
@@ -538,6 +551,34 @@ impl FindBarPosition {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum BookmarksBarDisplayMode {
+    #[default]
+    IconAndTitle,
+    IconOnly,
+}
+
+impl BookmarksBarDisplayMode {
+    pub const ALL: [Self; 2] = [Self::IconAndTitle, Self::IconOnly];
+
+    #[must_use]
+    pub const fn config_key(self) -> &'static str {
+        match self {
+            Self::IconAndTitle => "icon_and_title",
+            Self::IconOnly => "icon_only",
+        }
+    }
+
+    #[must_use]
+    pub fn parse_config_key(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "icon_and_title" | "icon-and-title" | "full" | "text" => Some(Self::IconAndTitle),
+            "icon_only" | "icon-only" | "icons" | "compact" => Some(Self::IconOnly),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum MenuButtonIcon {
     #[default]
     Bars,
@@ -611,6 +652,10 @@ pub struct AppSettings {
     pub hide_back_when_empty: bool,
     pub hide_forward_when_empty: bool,
     pub hide_downloads_when_empty: bool,
+    pub bookmarks_bar_visible: bool,
+    pub hide_bookmarks_bar_when_empty: bool,
+    pub bookmarks_bar_folder_id: BookmarkId,
+    pub bookmarks_bar_display: BookmarksBarDisplayMode,
     pub downloads_dir: Option<std::path::PathBuf>,
     pub ask_where_to_save_downloads: bool,
     pub panels: Vec<ChromePanelConfig>,
@@ -654,6 +699,10 @@ impl Default for AppSettings {
             hide_back_when_empty: false,
             hide_forward_when_empty: false,
             hide_downloads_when_empty: true,
+            bookmarks_bar_visible: true,
+            hide_bookmarks_bar_when_empty: true,
+            bookmarks_bar_folder_id: BookmarkId::ROOT,
+            bookmarks_bar_display: BookmarksBarDisplayMode::default(),
             downloads_dir: None,
             ask_where_to_save_downloads: true,
             panels: ChromePanelConfig::default_panels(),
@@ -685,6 +734,7 @@ struct AppSettingsParser {
     legacy_window_controls_side: Option<WindowControlsSide>,
     legacy_auto_hide_tabs: Option<bool>,
     saw_hide_downloads_when_empty: bool,
+    saw_bookmarks_bar_setting: bool,
 }
 
 impl AppSettingsParser {
@@ -753,6 +803,14 @@ impl AppSettingsParser {
             "hide_downloads_when_empty" => {
                 self.saw_hide_downloads_when_empty = true;
                 &mut self.settings.hide_downloads_when_empty
+            }
+            "bookmarks_bar_visible" => {
+                self.saw_bookmarks_bar_setting = true;
+                &mut self.settings.bookmarks_bar_visible
+            }
+            "hide_bookmarks_bar_when_empty" => {
+                self.saw_bookmarks_bar_setting = true;
+                &mut self.settings.hide_bookmarks_bar_when_empty
             }
             "ask_where_to_save_downloads" => &mut self.settings.ask_where_to_save_downloads,
             "menu_button_logo_color" => &mut self.settings.menu_button_logo_color,
@@ -856,6 +914,18 @@ impl AppSettingsParser {
                     self.settings.find_bar_position = parsed;
                 }
             }
+            "bookmarks_bar_folder_id" => {
+                self.saw_bookmarks_bar_setting = true;
+                if let Ok(parsed) = value.parse::<u64>() {
+                    self.settings.bookmarks_bar_folder_id = BookmarkId(parsed);
+                }
+            }
+            "bookmarks_bar_display" => {
+                self.saw_bookmarks_bar_setting = true;
+                if let Some(parsed) = BookmarksBarDisplayMode::parse_config_key(value) {
+                    self.settings.bookmarks_bar_display = parsed;
+                }
+            }
             _ => return false,
         }
         true
@@ -924,78 +994,102 @@ impl AppSettingsParser {
         }
     }
 
-    fn finish(mut self) -> AppSettings {
+    fn resolve_panels(&mut self) {
+        const LEGACY_DEFAULT_URL_BAR: [ToolbarItem; 6] = [
+            ToolbarItem::Back,
+            ToolbarItem::Forward,
+            ToolbarItem::Reload,
+            ToolbarItem::AddressBar,
+            ToolbarItem::Menu,
+            ToolbarItem::Spacer,
+        ];
         if !self.explicit_panels.is_empty() {
-            self.explicit_panels.sort_by_key(|(idx, _)| *idx);
-            self.settings.panels = self
-                .explicit_panels
-                .into_iter()
-                .map(|(_, panel)| panel)
-                .collect();
+            let mut explicit = std::mem::take(&mut self.explicit_panels);
+            explicit.sort_by_key(|(idx, _)| *idx);
+            self.settings.panels = explicit.into_iter().map(|(_, panel)| panel).collect();
             ChromePanelConfig::reconcile_panel_list(&mut self.settings.panels);
-        } else if self.legacy_tab_bar_items.is_some()
-            || self.legacy_url_bar_items.is_some()
-            || self.legacy_tab_bar_above_url_bar.is_some()
-            || self.legacy_window_controls_side.is_some()
-            || self.legacy_auto_hide_tabs.is_some()
-        {
-            const LEGACY_DEFAULT_URL_BAR: [ToolbarItem; 6] = [
-                ToolbarItem::Back,
-                ToolbarItem::Forward,
-                ToolbarItem::Reload,
-                ToolbarItem::AddressBar,
-                ToolbarItem::Menu,
-                ToolbarItem::Spacer,
-            ];
-            let tab_items = self
-                .legacy_tab_bar_items
-                .unwrap_or_else(|| vec![ToolbarItem::TabStrip]);
-            let mut url_items = self
-                .legacy_url_bar_items
-                .unwrap_or_else(ToolbarItem::default_order);
-            if !self.saw_hide_downloads_when_empty
-                && url_items == LEGACY_DEFAULT_URL_BAR
-                && !tab_items.contains(&ToolbarItem::Downloads)
+            if !self.saw_bookmarks_bar_setting
+                && self.settings.panels.len() == 2
+                && self.settings.panels[0].id == "tab-bar"
+                && self.settings.panels[0].edge == PanelEdge::Top
+                && self.settings.panels[0].items == ToolbarItem::default_tab_bar_order()
+                && self.settings.panels[1].id == "url-bar"
+                && self.settings.panels[1].edge == PanelEdge::Top
+                && self.settings.panels[1].items == ToolbarItem::default_order()
             {
-                url_items = ToolbarItem::default_order();
+                self.settings.panels.push(ChromePanelConfig {
+                    id: "bookmarks-bar".to_string(),
+                    edge: PanelEdge::Top,
+                    auto_hide: false,
+                    items: vec![ToolbarItem::BookmarksBar],
+                    width_px: None,
+                    full_height: false,
+                });
             }
-            let tab_above = self.legacy_tab_bar_above_url_bar.unwrap_or(true);
-            let controls_side = self.legacy_window_controls_side.unwrap_or_default();
-            let auto_hide_tabs = self.legacy_auto_hide_tabs.unwrap_or(false);
-
-            let tab_panel = ChromePanelConfig {
-                id: "tab-bar".to_string(),
-                edge: PanelEdge::Top,
-                auto_hide: auto_hide_tabs,
-                items: tab_items,
-                width_px: None,
-                full_height: false,
-            };
-            let url_panel = ChromePanelConfig {
-                id: "url-bar".to_string(),
-                edge: PanelEdge::Top,
-                auto_hide: false,
-                items: url_items,
-                width_px: None,
-                full_height: false,
-            };
-            let mut panels = if tab_above {
-                vec![tab_panel, url_panel]
-            } else {
-                vec![url_panel, tab_panel]
-            };
-            let has_controls = panels
-                .iter()
-                .any(|p| p.items.contains(&ToolbarItem::WindowControls));
-            if !has_controls && let Some(target) = panels.iter_mut().find(|p| !p.items.is_empty()) {
-                match controls_side {
-                    WindowControlsSide::Left => target.items.insert(0, ToolbarItem::WindowControls),
-                    WindowControlsSide::Right => target.items.push(ToolbarItem::WindowControls),
-                }
-            }
-            ChromePanelConfig::reconcile_panel_list(&mut panels);
-            self.settings.panels = panels;
+            return;
         }
+        if self.legacy_tab_bar_items.is_none()
+            && self.legacy_url_bar_items.is_none()
+            && self.legacy_tab_bar_above_url_bar.is_none()
+            && self.legacy_window_controls_side.is_none()
+            && self.legacy_auto_hide_tabs.is_none()
+        {
+            return;
+        }
+        let tab_items = self
+            .legacy_tab_bar_items
+            .take()
+            .unwrap_or_else(|| vec![ToolbarItem::TabStrip]);
+        let mut url_items = self
+            .legacy_url_bar_items
+            .take()
+            .unwrap_or_else(ToolbarItem::default_order);
+        if !self.saw_hide_downloads_when_empty
+            && url_items == LEGACY_DEFAULT_URL_BAR
+            && !tab_items.contains(&ToolbarItem::Downloads)
+        {
+            url_items = ToolbarItem::default_order();
+        }
+        let tab_above = self.legacy_tab_bar_above_url_bar.unwrap_or(true);
+        let controls_side = self.legacy_window_controls_side.unwrap_or_default();
+        let auto_hide_tabs = self.legacy_auto_hide_tabs.unwrap_or(false);
+
+        let tab_panel = ChromePanelConfig {
+            id: "tab-bar".to_string(),
+            edge: PanelEdge::Top,
+            auto_hide: auto_hide_tabs,
+            items: tab_items,
+            width_px: None,
+            full_height: false,
+        };
+        let url_panel = ChromePanelConfig {
+            id: "url-bar".to_string(),
+            edge: PanelEdge::Top,
+            auto_hide: false,
+            items: url_items,
+            width_px: None,
+            full_height: false,
+        };
+        let mut panels = if tab_above {
+            vec![tab_panel, url_panel]
+        } else {
+            vec![url_panel, tab_panel]
+        };
+        let has_controls = panels
+            .iter()
+            .any(|p| p.items.contains(&ToolbarItem::WindowControls));
+        if !has_controls && let Some(target) = panels.iter_mut().find(|p| !p.items.is_empty()) {
+            match controls_side {
+                WindowControlsSide::Left => target.items.insert(0, ToolbarItem::WindowControls),
+                WindowControlsSide::Right => target.items.push(ToolbarItem::WindowControls),
+            }
+        }
+        ChromePanelConfig::reconcile_panel_list(&mut panels);
+        self.settings.panels = panels;
+    }
+
+    fn finish(mut self) -> AppSettings {
+        self.resolve_panels();
         if let TabMinWidth::Px(min_px) = self.settings.tab_min_width
             && self.settings.tab_max_width_px < min_px
         {
@@ -1134,7 +1228,7 @@ impl AppSettings {
             .as_ref()
             .map_or_default(|p| p.to_string_lossy().into_owned());
         let mut out = format!(
-            "language = {}\nsearch_engine = {}\nfind_bar_position = {}\nfind_in_page_toggle_on_shortcut = {}\naddress_bar_history_suggestions = {}\naddress_bar_inline_autocomplete = {}\naddress_bar_search_suggestions = {}\naddress_bar_search_suggestions_in_anonymous = {}\nurl_part_scheme = {}\nurl_part_www = {}\nurl_part_port = {}\nurl_part_path = {}\nurl_part_query = {}\nurl_part_fragment = {}\nanimations = {}\nsystem_window_frame = {}\nrestore_previous_tabs = {}\nunload_background_tabs_on_startup = {}\ndefer_background_tab_media = {}\nhistory_retention = {}\nauto_load_unloaded_tabs = {}\nidle_unload_timeout = {}\nprefer_related_tab_on_close = {}\nclose_tab_activation = {}\nalt_click_toggle_tab_load = {}\nmiddle_click_close_tab = {}\ntab_drag_reorder = {}\ntab_bar_wheel_scroll = {}\nhide_back_when_empty = {}\nhide_forward_when_empty = {}\nhide_downloads_when_empty = {}\ndownloads_dir = {}\nask_where_to_save_downloads = {}\ntab_min_width = {}\ntab_max_width = {}\ntab_audio_icon_position = {}\nvertical_new_tab_show_label = {}\nmenu_button_icon = {}\nmenu_button_logo_color = {}\nmenu_button_logo_chevron = {}\n",
+            "language = {}\nsearch_engine = {}\nfind_bar_position = {}\nfind_in_page_toggle_on_shortcut = {}\naddress_bar_history_suggestions = {}\naddress_bar_inline_autocomplete = {}\naddress_bar_search_suggestions = {}\naddress_bar_search_suggestions_in_anonymous = {}\nurl_part_scheme = {}\nurl_part_www = {}\nurl_part_port = {}\nurl_part_path = {}\nurl_part_query = {}\nurl_part_fragment = {}\nanimations = {}\nsystem_window_frame = {}\nrestore_previous_tabs = {}\nunload_background_tabs_on_startup = {}\ndefer_background_tab_media = {}\nhistory_retention = {}\nauto_load_unloaded_tabs = {}\nidle_unload_timeout = {}\nprefer_related_tab_on_close = {}\nclose_tab_activation = {}\nalt_click_toggle_tab_load = {}\nmiddle_click_close_tab = {}\ntab_drag_reorder = {}\ntab_bar_wheel_scroll = {}\nhide_back_when_empty = {}\nhide_forward_when_empty = {}\nhide_downloads_when_empty = {}\nbookmarks_bar_visible = {}\nhide_bookmarks_bar_when_empty = {}\nbookmarks_bar_folder_id = {}\nbookmarks_bar_display = {}\ndownloads_dir = {}\nask_where_to_save_downloads = {}\ntab_min_width = {}\ntab_max_width = {}\ntab_audio_icon_position = {}\nvertical_new_tab_show_label = {}\nmenu_button_icon = {}\nmenu_button_logo_color = {}\nmenu_button_logo_chevron = {}\n",
             self.language.code(),
             self.search_engines.default_id(),
             self.find_bar_position.config_key(),
@@ -1166,6 +1260,10 @@ impl AppSettings {
             self.hide_back_when_empty,
             self.hide_forward_when_empty,
             self.hide_downloads_when_empty,
+            self.bookmarks_bar_visible,
+            self.hide_bookmarks_bar_when_empty,
+            self.bookmarks_bar_folder_id.0,
+            self.bookmarks_bar_display.config_key(),
             downloads_dir_str,
             self.ask_where_to_save_downloads,
             min_str,
@@ -1294,10 +1392,12 @@ fn parse_bool(value: &str) -> Result<bool, ()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        AppSettings, ChromePanelConfig, FindBarPosition, HistoryRetention, MAX_PANELS_PER_EDGE,
-        MenuButtonIcon, PanelEdge, ShortcutAction, TabAudioIconPosition, TabMinWidth, ToolbarItem,
+        AppSettings, BookmarksBarDisplayMode, ChromePanelConfig, FindBarPosition, HistoryRetention,
+        MAX_PANELS_PER_EDGE, MenuButtonIcon, PanelEdge, ShortcutAction, TabAudioIconPosition,
+        TabMinWidth, ToolbarItem,
     };
     use super::{UrlDisplaySettings, UrlPartDisplayMode};
+    use crate::bookmarks::BookmarkId;
     use crate::i18n::Language;
     use crate::paths::{ProfileHostOs, resolve_profile_dir_from_env};
     use std::ffi::OsStr;
@@ -1530,6 +1630,10 @@ mod tests {
             hide_back_when_empty: true,
             hide_forward_when_empty: false,
             hide_downloads_when_empty: true,
+            bookmarks_bar_visible: true,
+            hide_bookmarks_bar_when_empty: true,
+            bookmarks_bar_folder_id: BookmarkId::ROOT,
+            bookmarks_bar_display: BookmarksBarDisplayMode::IconAndTitle,
             downloads_dir: None,
             ask_where_to_save_downloads: true,
             panels: vec![
@@ -1615,6 +1719,10 @@ mod tests {
             hide_back_when_empty: false,
             hide_forward_when_empty: true,
             hide_downloads_when_empty: false,
+            bookmarks_bar_visible: false,
+            hide_bookmarks_bar_when_empty: false,
+            bookmarks_bar_folder_id: BookmarkId(7),
+            bookmarks_bar_display: BookmarksBarDisplayMode::IconOnly,
             downloads_dir: Some(std::path::PathBuf::from("D:\\Downloads")),
             ask_where_to_save_downloads: false,
             panels: vec![
@@ -2141,6 +2249,7 @@ mod tests {
             in_group(ShortcutGroup::Window),
             vec![
                 ShortcutAction::ToggleFullscreen,
+                ShortcutAction::ToggleBookmarksBar,
                 ShortcutAction::ToggleSidePanels,
                 ShortcutAction::ToggleLeftSidePanel,
                 ShortcutAction::ToggleRightSidePanel,
@@ -2206,7 +2315,7 @@ mod tests {
     #[test]
     fn round_trips_panels_and_migrates_legacy_toolbar_layout() {
         let mut settings = AppSettings::default();
-        assert_eq!(settings.panels.len(), 2);
+        assert_eq!(settings.panels.len(), 3);
         assert_eq!(settings.panels[0].id, "tab-bar");
         assert_eq!(settings.panels[0].edge, PanelEdge::Top);
         assert_eq!(
@@ -2215,6 +2324,8 @@ mod tests {
         );
         assert_eq!(settings.panels[1].id, "url-bar");
         assert_eq!(settings.panels[1].items, ToolbarItem::default_order());
+        assert_eq!(settings.panels[2].id, "bookmarks-bar");
+        assert_eq!(settings.panels[2].items, vec![ToolbarItem::BookmarksBar]);
 
         settings.panels.push(ChromePanelConfig {
             id: "panel-3".to_string(),
@@ -2238,8 +2349,8 @@ mod tests {
         });
         let parsed = AppSettings::parse(&settings.serialize());
         assert_eq!(parsed.panels, settings.panels);
-        assert_eq!(parsed.panels[3].resolved_width_px(), 280);
-        assert!(parsed.panels[3].full_height);
+        assert_eq!(parsed.panels[4].resolved_width_px(), 280);
+        assert!(parsed.panels[4].full_height);
         assert!(parsed.has_full_height_panel_on_edge(PanelEdge::Left));
         assert!(!parsed.has_full_height_panel_on_edge(PanelEdge::Right));
 
@@ -2650,5 +2761,82 @@ mod tests {
         let reparsed = AppSettings::parse(&serialized);
         assert_eq!(reparsed.find_bar_position, FindBarPosition::TopCenter);
         assert!(reparsed.find_in_page_toggle_on_shortcut);
+    }
+
+    #[test]
+    fn bookmarks_bar_settings_default_parse_migration_and_round_trip() {
+        let defaults = AppSettings::default();
+        assert!(defaults.bookmarks_bar_visible);
+        assert!(defaults.hide_bookmarks_bar_when_empty);
+        assert_eq!(defaults.bookmarks_bar_folder_id, BookmarkId::ROOT);
+        assert_eq!(
+            defaults.bookmarks_bar_display,
+            BookmarksBarDisplayMode::IconAndTitle
+        );
+        assert!(defaults.contains_toolbar_item(ToolbarItem::BookmarksBar));
+        assert_eq!(defaults.panels.len(), 3);
+        assert_eq!(defaults.panels[2].id, "bookmarks-bar");
+        assert_eq!(defaults.panels[2].edge, PanelEdge::Top);
+        assert_eq!(defaults.panels[2].items, vec![ToolbarItem::BookmarksBar]);
+
+        assert_eq!(
+            ToolbarItem::from_config_key("bookmarks_bar"),
+            Some(ToolbarItem::BookmarksBar)
+        );
+        assert_eq!(
+            ToolbarItem::from_config_key("bookmarks-bar"),
+            Some(ToolbarItem::BookmarksBar)
+        );
+        assert_eq!(
+            BookmarksBarDisplayMode::parse_config_key("icon_only"),
+            Some(BookmarksBarDisplayMode::IconOnly)
+        );
+        assert_eq!(
+            BookmarksBarDisplayMode::parse_config_key("icon-and-title"),
+            Some(BookmarksBarDisplayMode::IconAndTitle)
+        );
+
+        let custom = AppSettings {
+            bookmarks_bar_visible: false,
+            hide_bookmarks_bar_when_empty: false,
+            bookmarks_bar_folder_id: BookmarkId(42),
+            bookmarks_bar_display: BookmarksBarDisplayMode::IconOnly,
+            ..AppSettings::default()
+        };
+        let serialized = custom.serialize();
+        assert!(serialized.contains("bookmarks_bar_visible = false\n"));
+        assert!(serialized.contains("hide_bookmarks_bar_when_empty = false\n"));
+        assert!(serialized.contains("bookmarks_bar_folder_id = 42\n"));
+        assert!(serialized.contains("bookmarks_bar_display = icon_only\n"));
+        let reparsed = AppSettings::parse(&serialized);
+        assert!(!reparsed.bookmarks_bar_visible);
+        assert!(!reparsed.hide_bookmarks_bar_when_empty);
+        assert_eq!(reparsed.bookmarks_bar_folder_id, BookmarkId(42));
+        assert_eq!(
+            reparsed.bookmarks_bar_display,
+            BookmarksBarDisplayMode::IconOnly
+        );
+
+        // Existing untouched 2-panel default layout migrates to include bookmarks-bar.
+        let legacy_two_panel = AppSettings::parse(
+            "panel.0 = top | tab-bar | fixed | tab_strip, window_controls\n\
+             panel.1 = top | url-bar | fixed | back, forward, reload, address_bar, downloads, menu, spacer\n",
+        );
+        assert_eq!(legacy_two_panel.panels.len(), 3);
+        assert_eq!(legacy_two_panel.panels[2].id, "bookmarks-bar");
+        assert_eq!(
+            legacy_two_panel.panels[2].items,
+            vec![ToolbarItem::BookmarksBar]
+        );
+
+        // If the user explicitly saved bookmarks_bar_visible (i.e. already migrated and removed the
+        // widget to the palette), do NOT re-add bookmarks-bar.
+        let removed_by_user = AppSettings::parse(
+            "bookmarks_bar_visible = true\n\
+             panel.0 = top | tab-bar | fixed | tab_strip, window_controls\n\
+             panel.1 = top | url-bar | fixed | back, forward, reload, address_bar, downloads, menu, spacer\n",
+        );
+        assert_eq!(removed_by_user.panels.len(), 2);
+        assert!(!removed_by_user.contains_toolbar_item(ToolbarItem::BookmarksBar));
     }
 }

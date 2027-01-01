@@ -2,13 +2,12 @@ use crate::common::{SmokeWorkDir, VetraSession, assert_no_fatal_logs, lock_live_
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "windows")]
-use crate::common::find_live_gpui_window_hwnd;
+use crate::common::{find_live_gpui_window_hwnd, pump_window_paint};
 
 #[cfg(all(feature = "cef", target_os = "windows"))]
 use crate::common::{
     LocalHttpServer, client_dims, find_all_gpui_window_hwnds, find_cef_widget_child_hwnd,
-    find_secondary_gpui_window_hwnd, post_left_click, pump_window_paint, read_window_title,
-    window_rect,
+    find_secondary_gpui_window_hwnd, post_left_click, read_window_title, window_rect,
 };
 
 #[cfg(all(feature = "cef", target_os = "windows"))]
@@ -1544,6 +1543,189 @@ fn restores_multi_window_newtab_address_focus_while_sibling_web_tabs_load() {
     );
     assert_no_fatal_logs(
         "multi-window newtab address focus smoke test",
+        &stdout,
+        &stderr,
+    );
+}
+
+#[cfg(target_os = "windows")]
+fn find_htmaxbutton_screen_point_at_y(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    client_y: i32,
+) -> Option<(i32, i32)> {
+    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, SendMessageW, WM_NCHITTEST};
+
+    let mut rc = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    unsafe {
+        if GetClientRect(hwnd, &raw mut rc) == 0 {
+            return None;
+        }
+    }
+    let client_w = rc.right - rc.left;
+    if client_w < 160 {
+        return None;
+    }
+    let mut cx = client_w - 4;
+    let min_x = (client_w - 240).max(0);
+    while cx >= min_x {
+        let mut pt = POINT { x: cx, y: client_y };
+        unsafe {
+            if ClientToScreen(hwnd, &raw mut pt) != 0 {
+                let lo = u16::try_from(pt.x.cast_unsigned() & 0xFFFF).unwrap_or(0);
+                let hi = u16::try_from(pt.y.cast_unsigned() & 0xFFFF).unwrap_or(0);
+                let lparam = vetra_core::num::u32_to_isize((u32::from(hi) << 16) | u32::from(lo));
+                let ht = SendMessageW(hwnd, WM_NCHITTEST, 0, lparam);
+                if ht == 9 {
+                    return Some((pt.x, pt.y));
+                }
+            }
+        }
+        cx -= 4;
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn post_nc_left_click(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    ht_code: usize,
+    screen_x: i32,
+    screen_y: i32,
+) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        PostMessageW, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSEMOVE,
+    };
+    let lo = u16::try_from(screen_x.cast_unsigned() & 0xFFFF).unwrap_or(0);
+    let hi = u16::try_from(screen_y.cast_unsigned() & 0xFFFF).unwrap_or(0);
+    let lparam = vetra_core::num::u32_to_isize((u32::from(hi) << 16) | u32::from(lo));
+    unsafe {
+        let _ = PostMessageW(hwnd, WM_NCMOUSEMOVE, ht_code, lparam);
+        let _ = PostMessageW(hwnd, WM_NCLBUTTONDOWN, ht_code, lparam);
+        let _ = PostMessageW(hwnd, WM_NCLBUTTONUP, ht_code, lparam);
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn clicking_maximize_restore_window_control_toggles_maximized_state_in_stub() {
+    use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
+    use windows_sys::Win32::UI::WindowsAndMessaging::IsZoomed;
+
+    let _live_guard = lock_live_smoke();
+    let work_dir = SmokeWorkDir::new("window-controls-max-restore");
+    work_dir.seed_blank_session();
+
+    let mut session = VetraSession::spawn(&work_dir, "stub");
+    let hwnd = wait_for_opened_stub_hwnd(&mut session);
+
+    // Keep the test window invisible to the desktop while maximizing/restoring.
+    let cloak: u32 = 1;
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAK as u32,
+            (&raw const cloak).cast::<core::ffi::c_void>(),
+            vetra_core::num::usize_to_u32(std::mem::size_of::<u32>()),
+        );
+    }
+
+    // Wait for layout to publish window-control hit-test coordinates.
+    let mut normal_max_pt = None;
+    let find_dl = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < find_dl {
+        pump_window_paint(hwnd);
+        if let Some(pt) = find_htmaxbutton_screen_point_at_y(hwnd, 20) {
+            normal_max_pt = Some(pt);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let (mx1, my1) = normal_max_pt.expect("expected HTMAXBUTTON hit-test over maximize button");
+    assert_eq!(
+        unsafe { IsZoomed(hwnd) },
+        0,
+        "expected fresh stub window to start un-maximized"
+    );
+
+    // Step 1: click Maximize -> window becomes maximized.
+    post_nc_left_click(hwnd, 9, mx1, my1);
+    let max_dl = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < max_dl && unsafe { IsZoomed(hwnd) } == 0 {
+        pump_window_paint(hwnd);
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    assert_ne!(
+        unsafe { IsZoomed(hwnd) },
+        0,
+        "expected clicking HTMAXBUTTON on normal window to maximize it"
+    );
+
+    // Step 2: wait for maximized layout to refresh HTMAXBUTTON bounds, then click Restore.
+    std::thread::sleep(Duration::from_millis(120));
+    let mut zoomed_max_pt = None;
+    let find_zoomed_dl = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < find_zoomed_dl {
+        pump_window_paint(hwnd);
+        if let Some(pt) = find_htmaxbutton_screen_point_at_y(hwnd, 20) {
+            zoomed_max_pt = Some(pt);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let (mx2, my2) = zoomed_max_pt.expect("expected HTMAXBUTTON hit-test over restore button");
+
+    post_nc_left_click(hwnd, 9, mx2, my2);
+    let restore_dl = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < restore_dl && unsafe { IsZoomed(hwnd) } != 0 {
+        pump_window_paint(hwnd);
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    let zoomed_after_restore = unsafe { IsZoomed(hwnd) } != 0;
+
+    // Step 3: Fitts'-law top-edge click (`client_y = 0`) over HTMAXBUTTON also toggles maximize/restore.
+    let mut top_edge_restore_ok = false;
+    if !zoomed_after_restore {
+        std::thread::sleep(Duration::from_millis(120));
+        if let Some((tx1, ty1)) = find_htmaxbutton_screen_point_at_y(hwnd, 0) {
+            post_nc_left_click(hwnd, 9, tx1, ty1);
+            let dl = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < dl && unsafe { IsZoomed(hwnd) } == 0 {
+                pump_window_paint(hwnd);
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            if unsafe { IsZoomed(hwnd) } != 0 {
+                std::thread::sleep(Duration::from_millis(120));
+                if let Some((tx2, ty2)) = find_htmaxbutton_screen_point_at_y(hwnd, 0) {
+                    post_nc_left_click(hwnd, 9, tx2, ty2);
+                    let dl2 = Instant::now() + Duration::from_secs(3);
+                    while Instant::now() < dl2 && unsafe { IsZoomed(hwnd) } != 0 {
+                        pump_window_paint(hwnd);
+                        std::thread::sleep(Duration::from_millis(40));
+                    }
+                    top_edge_restore_ok = unsafe { IsZoomed(hwnd) } == 0;
+                }
+            }
+        }
+    }
+
+    let (stdout, stderr) = session.finish_and_read_logs();
+    assert!(
+        !zoomed_after_restore,
+        "expected clicking HTMAXBUTTON on maximized window to restore it\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert!(
+        top_edge_restore_ok,
+        "expected top-edge (y=0) HTMAXBUTTON click to maximize and restore cleanly\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    assert_no_fatal_logs(
+        "window controls maximize/restore smoke test",
         &stdout,
         &stderr,
     );

@@ -240,11 +240,12 @@ impl VetraWindow {
     }
 
     fn build_site_info_callbacks(
+        &self,
         target: SiteInfoCallbackTarget,
         window: &Window,
         cx: &Context<Self>,
     ) -> SiteInfoPopupCallbacks {
-        let main_handle = Window::window_handle(window).downcast::<VetraWindow>();
+        let main_handle = self.resolve_main_window_handle(window);
         let weak_self = cx.entity().downgrade();
         let tab_id = target.tab_id;
         let (toggle_permission, reset_permission, open_site_settings) =
@@ -559,7 +560,7 @@ impl VetraWindow {
             size(px(popup_w), px(popup_h)),
         );
 
-        let callbacks = Self::build_site_info_callbacks(
+        let callbacks = self.build_site_info_callbacks(
             SiteInfoCallbackTarget {
                 tab_id,
                 origin: origin.clone(),
@@ -742,6 +743,21 @@ impl VetraWindow {
                 (crate::motion::MODAL_SLIDE_OFFSET_PX * args.parent_scale).round(),
             )
         };
+        // Demote `popup_hwnd` from `WS_EX_TOPMOST` and attach `GWLP_HWNDPARENT` BEFORE presenting
+        // the dimming scrim beneath it so `SetWindowPos(scrim, popup)` never promotes the scrim
+        // into the topmost band.
+        if popup_hwnd != 0 {
+            configure_owned_modal_dialog_hwnd(
+                popup_hwnd,
+                args.parent_hwnd_raw,
+                tx,
+                initial_ty,
+                CERT_MODAL_WIDTH_PX,
+                CERT_MODAL_HEIGHT_PX,
+                args.parent_scale,
+                args.background_test,
+            );
+        }
         let scrim_hwnd = if !args.background_test && args.parent_hwnd_raw != 0 {
             let geom = query_modal_scrim_geometry(
                 args.parent_hwnd_raw,
@@ -767,18 +783,6 @@ impl VetraWindow {
         } else {
             0
         };
-        if popup_hwnd != 0 {
-            configure_owned_modal_dialog_hwnd(
-                popup_hwnd,
-                args.parent_hwnd_raw,
-                tx,
-                initial_ty,
-                CERT_MODAL_WIDTH_PX,
-                CERT_MODAL_HEIGHT_PX,
-                args.parent_scale,
-                args.background_test,
-            );
-        }
         (scrim_hwnd, tx, ty)
     }
 

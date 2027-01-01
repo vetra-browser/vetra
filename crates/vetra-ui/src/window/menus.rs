@@ -71,6 +71,22 @@ pub(super) fn advance_popup_close_slots<W: Copy>(
 }
 
 impl VetraWindow {
+    /// Resolves the `WindowHandle<VetraWindow>` for this browser window even when an event or
+    /// popup trigger originates from an auxiliary `SidePanelOverlayView` window whose own
+    /// `WindowHandle` does not downcast to `VetraWindow`.
+    pub(super) fn resolve_main_window_handle(&self, window: &Window) -> Option<WindowHandle<Self>> {
+        Window::window_handle(window)
+            .downcast::<Self>()
+            .or_else(|| {
+                self.window_hub.try_borrow().ok().and_then(|hub| {
+                    hub.windows
+                        .iter()
+                        .find(|entry| entry.host_id == self.host_id)
+                        .map(|entry| entry.handle)
+                })
+            })
+    }
+
     pub(super) fn is_popup_window_open<V: 'static>(
         opening: bool,
         handle: Option<WindowHandle<V>>,
@@ -147,6 +163,8 @@ impl VetraWindow {
             || self.is_blocked_popups_open(cx)
             || self.is_page_zoom_popup_open(cx)
             || self.is_bookmark_popup_open(cx)
+            || self.is_bookmarks_bar_menu_open(cx)
+            || self.is_bookmarks_bar_context_menu_open(cx)
             || self.is_site_info_popup_open(cx)
     }
 
@@ -439,7 +457,7 @@ impl VetraWindow {
         false
     }
 
-    fn close_all_popup_menus_inner(&mut self, immediate: bool, cx: &mut Context<Self>) {
+    pub(super) fn close_all_popup_menus_inner(&mut self, immediate: bool, cx: &mut Context<Self>) {
         self.close_confirm.popup_dismiss_watcher_gen =
             self.close_confirm.popup_dismiss_watcher_gen.wrapping_add(1);
         self.close_confirm.active_popup_hwnds.clear();
@@ -454,6 +472,8 @@ impl VetraWindow {
         self.close_blocked_popups_popup(immediate, cx);
         self.close_page_zoom_popup(immediate, cx);
         self.close_bookmark_popup(immediate, false, cx);
+        self.close_all_bookmarks_bar_menus(immediate, cx);
+        self.close_bookmarks_bar_context_menu(immediate, cx);
         self.close_site_info_popup(immediate, cx);
         self.close_chrome_tooltip(immediate, cx);
     }
@@ -479,6 +499,11 @@ impl VetraWindow {
         }
         if self.is_bookmark_popup_open(cx) {
             self.bookmark_popup.closed_at = Some(now);
+        }
+        if let Some(anchor) = self.bookmarks_bar.active_root_anchor
+            && self.is_bookmarks_bar_menu_open(cx)
+        {
+            self.bookmarks_bar.root_menu_closed_at = Some((anchor, now));
         }
         if self.is_site_info_popup_open(cx) {
             self.site_info.closed_at = Some(now);
@@ -1474,7 +1499,7 @@ impl VetraWindow {
             size(px(popup_w), px(popup_h)),
         );
 
-        let callbacks = Self::build_tab_context_menu_callbacks(tab_id, window, cx);
+        let callbacks = self.build_tab_context_menu_callbacks(tab_id, window, cx);
         let parent_scale = window.scale_factor();
         let area_px = ScreenAreaPx::from_bounds(area_bounds, parent_scale);
         let init_left_px = vetra_core::num::f32_to_i32((clamped_x * parent_scale).round());
@@ -1541,11 +1566,12 @@ impl VetraWindow {
     }
 
     fn build_tab_context_menu_callbacks(
+        &self,
         tab_id: TabId,
         window: &Window,
         cx: &Context<Self>,
     ) -> TabContextMenuCallbacks {
-        let main_window_handle = Window::window_handle(window).downcast::<VetraWindow>();
+        let main_window_handle = self.resolve_main_window_handle(window);
         let weak_self = cx.entity().downgrade();
         let on_action = Rc::new(move |action: TabContextAction, app: &mut App| {
             if let Some(main_handle) = main_window_handle {
@@ -1728,15 +1754,20 @@ impl VetraWindow {
         let area_bounds = window.display(cx).map_or(parent_bounds, |d| d.bounds());
         let parent_hwnd_raw = raw_window_hwnd_usize(window);
         let parent_scale = window.scale_factor();
+        let show_bookmarks_bar_toggle = self
+            .settings
+            .contains_toolbar_item(ToolbarItem::BookmarksBar);
         let popup_w = measure_main_menu_width(
             self.settings.language,
             self.toolbar.customize_active,
+            show_bookmarks_bar_toggle,
             hints.new_window.as_deref(),
             hints.new_anonymous_window.as_deref(),
             hints.open_file.as_deref(),
             hints.find_in_page.as_deref(),
             hints.close_window.as_deref(),
             hints.bookmarks.as_deref(),
+            hints.bookmarks_bar.as_deref(),
             hints.history.as_deref(),
             hints.downloads.as_deref(),
             hints.settings.as_deref(),
@@ -1744,7 +1775,7 @@ impl VetraWindow {
             hints.exit.as_deref(),
             window,
         );
-        let popup_h = MENU_POPUP_HEIGHT;
+        let popup_h = crate::dialogs::main_menu_popup_height(show_bookmarks_bar_toggle);
         let (local_x, local_y) = if let Some(btn_bounds) = *self.main_menu.btn_bounds.borrow() {
             let right_edge = btn_bounds.origin.x + btn_bounds.size.width;
             let x = (right_edge - px(popup_w)).max(px(4.0));
@@ -1809,9 +1840,13 @@ impl VetraWindow {
 
         let language = self.settings.language;
         let customizing_toolbar = self.toolbar.customize_active;
+        let show_bookmarks_bar_toggle = self
+            .settings
+            .contains_toolbar_item(ToolbarItem::BookmarksBar);
+        let bookmarks_bar_visible = self.settings.bookmarks_bar_visible;
         let hints = self.build_main_menu_hints();
         let geom = self.compute_main_menu_popup_geometry(&hints, fallback_y, window, cx);
-        let callbacks = Self::build_main_menu_callbacks(window, cx);
+        let callbacks = self.build_main_menu_callbacks(window, cx);
         let menu_zoom = self.current_menu_zoom_state();
         let can_find_in_page = self.can_find_in_active_tab();
         let animations_enabled = self.settings.animations;
@@ -1833,6 +1868,8 @@ impl VetraWindow {
                             can_find_in_page,
                             hints,
                             customizing_toolbar,
+                            show_bookmarks_bar_toggle,
+                            bookmarks_bar_visible,
                             animations_enabled,
                             size_logical: (geom.popup_w, geom.popup_h),
                         },
@@ -1875,6 +1912,7 @@ impl VetraWindow {
             find_in_page: hint(ShortcutAction::FindInPage),
             close_window: hint(ShortcutAction::CloseWindow),
             bookmarks: hint(ShortcutAction::OpenBookmarks),
+            bookmarks_bar: hint(ShortcutAction::ToggleBookmarksBar),
             history: hint(ShortcutAction::OpenHistory),
             downloads: hint(ShortcutAction::OpenDownloads),
             settings: hint(ShortcutAction::OpenSettings),
@@ -1883,7 +1921,26 @@ impl VetraWindow {
         }
     }
 
+    fn build_main_menu_exit_callback(
+        main_handle: Option<WindowHandle<VetraWindow>>,
+    ) -> Rc<dyn Fn(&mut App)> {
+        Rc::new(move |app: &mut App| {
+            let Some(h) = main_handle else {
+                app.quit();
+                return;
+            };
+            app.spawn(async move |cx| {
+                let _ = h.update(cx, |this, win, cx| {
+                    this.close_menu_popup(true, cx);
+                    this.exit_app(win, cx);
+                });
+            })
+            .detach();
+        })
+    }
+
     fn build_main_menu_callbacks(
+        &self,
         window: &Window,
         cx: &Context<Self>,
     ) -> crate::dialogs::MenuPopupCallbacks {
@@ -1899,7 +1956,7 @@ impl VetraWindow {
                     .detach();
                 })
             };
-        let main_handle = Window::window_handle(window).downcast::<VetraWindow>();
+        let main_handle = self.resolve_main_window_handle(window);
         let window_cb =
             |f: fn(&mut VetraWindow, &mut Window, &mut Context<VetraWindow>)| -> Rc<dyn Fn(&mut App)> {
                 Rc::new(move |app: &mut App| {
@@ -1913,19 +1970,7 @@ impl VetraWindow {
                 })
             };
 
-        let on_exit: Rc<dyn Fn(&mut App)> = Rc::new(move |app: &mut App| {
-            let Some(h) = main_handle else {
-                app.quit();
-                return;
-            };
-            app.spawn(async move |cx| {
-                let _ = h.update(cx, |this, win, cx| {
-                    this.close_menu_popup(true, cx);
-                    this.exit_app(win, cx);
-                });
-            })
-            .detach();
-        });
+        let on_exit = Self::build_main_menu_exit_callback(main_handle);
 
         crate::dialogs::MenuPopupCallbacks {
             new_window: window_cb(|this, win, cx| {
@@ -1964,6 +2009,10 @@ impl VetraWindow {
             open_bookmarks: entity_cb(|this, cx| {
                 this.close_menu_popup(false, cx);
                 this.open_internal_tab(InternalPage::BOOKMARKS_ROOT, cx);
+            }),
+            toggle_bookmarks_bar: entity_cb(|this, cx| {
+                this.close_menu_popup(false, cx);
+                this.toggle_bookmarks_bar(cx);
             }),
             open_history: entity_cb(|this, cx| {
                 this.close_menu_popup(false, cx);
@@ -2073,15 +2122,15 @@ impl VetraWindow {
 }
 
 #[derive(Clone, Copy)]
-struct ScreenAreaPx {
-    left: i32,
-    top: i32,
-    right: i32,
-    bottom: i32,
+pub(super) struct ScreenAreaPx {
+    pub(super) left: i32,
+    pub(super) top: i32,
+    pub(super) right: i32,
+    pub(super) bottom: i32,
 }
 
 impl ScreenAreaPx {
-    fn from_bounds(bounds: Bounds<Pixels>, scale: f32) -> Self {
+    pub(super) fn from_bounds(bounds: Bounds<Pixels>, scale: f32) -> Self {
         Self {
             left: vetra_core::num::f32_to_i32((f32::from(bounds.origin.x) * scale).round()),
             top: vetra_core::num::f32_to_i32((f32::from(bounds.origin.y) * scale).round()),
@@ -2095,7 +2144,7 @@ impl ScreenAreaPx {
     }
 }
 
-fn initial_popup_slide_y(target_y_px: i32, sf: f32, animations_enabled: bool) -> i32 {
+pub(super) fn initial_popup_slide_y(target_y_px: i32, sf: f32, animations_enabled: bool) -> i32 {
     if animations_enabled {
         target_y_px
             - vetra_core::num::f32_to_i32((crate::dialogs::MENU_POPUP_SLIDE_OFFSET_PX * sf).round())

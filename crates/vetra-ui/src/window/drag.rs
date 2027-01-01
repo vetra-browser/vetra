@@ -13,6 +13,9 @@ pub(super) struct CustomizeToolbarSnapshot {
     pub(super) hide_back_when_empty: bool,
     pub(super) hide_forward_when_empty: bool,
     pub(super) hide_downloads_when_empty: bool,
+    pub(super) hide_bookmarks_bar_when_empty: bool,
+    pub(super) bookmarks_bar_folder_id: vetra_core::BookmarkId,
+    pub(super) bookmarks_bar_display: vetra_core::BookmarksBarDisplayMode,
     pub(super) tab_min_width: vetra_core::TabMinWidth,
     pub(super) tab_max_width_px: u16,
     pub(super) tab_audio_icon_position: vetra_core::TabAudioIconPosition,
@@ -29,6 +32,9 @@ impl CustomizeToolbarSnapshot {
             hide_back_when_empty: settings.hide_back_when_empty,
             hide_forward_when_empty: settings.hide_forward_when_empty,
             hide_downloads_when_empty: settings.hide_downloads_when_empty,
+            hide_bookmarks_bar_when_empty: settings.hide_bookmarks_bar_when_empty,
+            bookmarks_bar_folder_id: settings.bookmarks_bar_folder_id,
+            bookmarks_bar_display: settings.bookmarks_bar_display,
             tab_min_width: settings.tab_min_width,
             tab_max_width_px: settings.tab_max_width_px,
             tab_audio_icon_position: settings.tab_audio_icon_position,
@@ -44,6 +50,9 @@ impl CustomizeToolbarSnapshot {
             || settings.hide_back_when_empty != self.hide_back_when_empty
             || settings.hide_forward_when_empty != self.hide_forward_when_empty
             || settings.hide_downloads_when_empty != self.hide_downloads_when_empty
+            || settings.hide_bookmarks_bar_when_empty != self.hide_bookmarks_bar_when_empty
+            || settings.bookmarks_bar_folder_id != self.bookmarks_bar_folder_id
+            || settings.bookmarks_bar_display != self.bookmarks_bar_display
             || settings.tab_min_width != self.tab_min_width
             || settings.tab_max_width_px != self.tab_max_width_px
             || settings.tab_audio_icon_position != self.tab_audio_icon_position
@@ -58,6 +67,9 @@ impl CustomizeToolbarSnapshot {
         settings.hide_back_when_empty = self.hide_back_when_empty;
         settings.hide_forward_when_empty = self.hide_forward_when_empty;
         settings.hide_downloads_when_empty = self.hide_downloads_when_empty;
+        settings.hide_bookmarks_bar_when_empty = self.hide_bookmarks_bar_when_empty;
+        settings.bookmarks_bar_folder_id = self.bookmarks_bar_folder_id;
+        settings.bookmarks_bar_display = self.bookmarks_bar_display;
         settings.tab_min_width = self.tab_min_width;
         settings.tab_max_width_px = self.tab_max_width_px;
         settings.tab_audio_icon_position = self.tab_audio_icon_position;
@@ -146,6 +158,11 @@ impl VetraWindow {
         self.toolbar.drag_start_snapshot = None;
         self.hide_drag_ghost(cx);
         if active {
+            self.chrome_metrics
+                .side_panels_collapsing_from_customize
+                .clear();
+            self.chrome_metrics.left_hover_left_at = None;
+            self.chrome_metrics.right_hover_left_at = None;
             self.toolbar.customize_started_at = Some(Instant::now());
             self.toolbar.customize_snapshot =
                 Some(CustomizeToolbarSnapshot::from_settings(&self.settings));
@@ -166,6 +183,27 @@ impl VetraWindow {
             self.close_widget_popover(false, cx);
             self.dismiss_customize_toolbar_bar(cx);
             self.prune_empty_panels();
+            self.chrome_metrics.left_hover_entered_at = None;
+            self.chrome_metrics.right_hover_entered_at = None;
+            self.chrome_metrics.left_hover_left_at = None;
+            self.chrome_metrics.right_hover_left_at = None;
+            self.chrome_metrics
+                .side_panels_collapsing_from_customize
+                .clear();
+            for panel in &self.settings.panels {
+                if panel.edge.is_vertical()
+                    && panel.auto_hide
+                    && self
+                        .chrome_metrics
+                        .panel_slides
+                        .get(&panel.id)
+                        .is_some_and(|s| s.phase() > 0.005)
+                {
+                    self.chrome_metrics
+                        .side_panels_collapsing_from_customize
+                        .insert(panel.id.clone());
+                }
+            }
             if committing {
                 self.persist_and_sync_settings(cx);
             }
@@ -195,7 +233,12 @@ impl VetraWindow {
         self.set_customize_toolbar_active(true, cx);
         if matches!(
             item,
-            ToolbarItem::Menu | ToolbarItem::Back | ToolbarItem::Forward | ToolbarItem::TabStrip
+            ToolbarItem::Menu
+                | ToolbarItem::Back
+                | ToolbarItem::Forward
+                | ToolbarItem::Downloads
+                | ToolbarItem::BookmarksBar
+                | ToolbarItem::TabStrip
         ) && let Some((panel_idx, index)) = self.settings.find_toolbar_item(item)
         {
             self.widget_popover.pending_open_target = Some((panel_idx, index));
@@ -498,6 +541,27 @@ impl VetraWindow {
             ToolbarItem::Downloads => ToolbarWidgetSettingsState::DownloadsHideWhenEmpty(
                 self.settings.hide_downloads_when_empty,
             ),
+            ToolbarItem::BookmarksBar => {
+                let root_label = self.settings.language.strings().bookmarks_root_folder;
+                let (folder_id, folders) = {
+                    let guard = self
+                        .shared_bookmarks
+                        .lock()
+                        .expect("shared_bookmarks mutex poisoned");
+                    let resolved = if guard.store.is_folder(self.settings.bookmarks_bar_folder_id) {
+                        self.settings.bookmarks_bar_folder_id
+                    } else {
+                        vetra_core::BookmarkId::ROOT
+                    };
+                    (resolved, guard.store.folder_tree_options(None, root_label))
+                };
+                ToolbarWidgetSettingsState::BookmarksBar {
+                    folder_id,
+                    folders,
+                    display_mode: self.settings.bookmarks_bar_display,
+                    hide_when_empty: self.settings.hide_bookmarks_bar_when_empty,
+                }
+            }
             ToolbarItem::TabStrip => ToolbarWidgetSettingsState::TabStrip {
                 is_vertical: self.is_tab_strip_vertical(),
                 tab_min_width_lower_px: resolve_theme_min_tab_width_px(&self.stylesheet),

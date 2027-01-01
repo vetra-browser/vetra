@@ -466,7 +466,7 @@ impl VetraWindow {
         }
     }
 
-    fn request_delete_bookmark_item(
+    pub(in crate::window) fn request_delete_bookmark_item(
         &mut self,
         id: BookmarkId,
         window: &mut Window,

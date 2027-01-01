@@ -1700,13 +1700,34 @@ static WINDOW_CONTROLS_ORIG_WNDPROC_PROP: [u16; 27] = [
 #[cfg(target_os = "windows")]
 static LAST_NCHITTEST_RET: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 #[cfg(target_os = "windows")]
-static WIN_CTRL_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowControlsHitGeometry {
+    Exact {
+        left_px: i32,
+        right_px: i32,
+        max_left_px: i32,
+        max_right_px: i32,
+    },
+    Fallback {
+        btn_w: i32,
+        on_left: bool,
+    },
+}
 #[cfg(target_os = "windows")]
-static WIN_CTRL_HEIGHT_PX: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WindowControlsHitEntry {
+    height_px: i32,
+    geom: WindowControlsHitGeometry,
+}
 #[cfg(target_os = "windows")]
-static WIN_CTRL_BTN_WIDTH_PX: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+static WIN_CTRL_HIT_RECTS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<usize, WindowControlsHitEntry>>,
+> = std::sync::OnceLock::new();
 #[cfg(target_os = "windows")]
-static WIN_CTRL_ON_LEFT: AtomicBool = AtomicBool::new(false);
+fn win_ctrl_hit_rects()
+-> &'static std::sync::Mutex<std::collections::HashMap<usize, WindowControlsHitEntry>> {
+    WIN_CTRL_HIT_RECTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
 #[cfg(target_os = "windows")]
 const fn pack_lparam_i16(x: i16, y: i16) -> isize {
     let packed = (x.cast_unsigned() as u32) | ((y.cast_unsigned() as u32) << 16);
@@ -1852,6 +1873,48 @@ pub(crate) fn window_controls_rect_contains_point(
     x >= left && x < right
 }
 
+#[cfg(target_os = "windows")]
+pub(crate) fn toggle_window_maximized_hwnd(hwnd_raw: usize) -> bool {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        IsWindow, IsZoomed, SW_MAXIMIZE, SW_NORMAL, ShowWindowAsync,
+    };
+    if hwnd_raw == 0 {
+        return false;
+    }
+    let hwnd = hwnd_raw as HWND;
+    unsafe {
+        if IsWindow(hwnd) == 0 {
+            return false;
+        }
+        let cmd = if IsZoomed(hwnd) != 0 {
+            SW_NORMAL
+        } else {
+            SW_MAXIMIZE
+        };
+        let _ = ShowWindowAsync(hwnd, cmd);
+        true
+    }
+}
+
+/// Toggles a window between maximized and normal states.
+///
+/// `gpui_platform_windows 0.3.0`'s `WindowsWindow::zoom()` unconditionally calls
+/// `ShowWindowAsync(hwnd, SW_MAXIMIZE)` and never restores an already-maximized window.
+/// On Windows with a live `HWND`, check `IsZoomed` and post `ShowWindowAsync` with
+/// `SW_NORMAL` / `SW_MAXIMIZE` directly (async so it never re-enters `wndproc` while
+/// GPUI's `AppCell` is borrowed). Falls back to `window.zoom_window()` on other platforms
+/// and in headless GPUI tests (`hwnd_raw == 0`).
+pub(crate) fn toggle_window_maximized(hwnd_raw: usize, window: &Window) {
+    #[cfg(target_os = "windows")]
+    if toggle_window_maximized_hwnd(hwnd_raw) {
+        return;
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = hwnd_raw;
+    window.zoom_window();
+}
+
 pub(crate) fn request_system_window_move(hwnd_raw: usize, window: &Window) {
     #[cfg(target_os = "windows")]
     {
@@ -1876,69 +1939,127 @@ pub(crate) fn request_system_window_move(hwnd_raw: usize, window: &Window) {
 }
 
 pub(crate) fn update_window_controls_hit_rect(
+    hwnd_raw: usize,
     active: bool,
     height_px: f32,
     btn_width_px: f32,
     on_left: bool,
+    measured_bounds_px: Option<(i32, i32, i32, i32)>,
 ) {
     #[cfg(target_os = "windows")]
     {
-        WIN_CTRL_ACTIVE.store(active, Ordering::Relaxed);
-        WIN_CTRL_HEIGHT_PX.store(
-            vetra_core::num::f32_to_i32(height_px.round().max(0.0)),
-            Ordering::Relaxed,
+        if hwnd_raw == 0 {
+            return;
+        }
+        let Ok(mut map) = win_ctrl_hit_rects().lock() else {
+            return;
+        };
+        if !active {
+            map.remove(&hwnd_raw);
+            return;
+        }
+        let h_px = vetra_core::num::f32_to_i32(height_px.round().max(0.0));
+        let geom = if let Some((left_px, right_px, max_left_px, max_right_px)) = measured_bounds_px
+            && right_px > left_px
+            && max_right_px > max_left_px
+        {
+            WindowControlsHitGeometry::Exact {
+                left_px,
+                right_px,
+                max_left_px,
+                max_right_px,
+            }
+        } else {
+            WindowControlsHitGeometry::Fallback {
+                btn_w: vetra_core::num::f32_to_i32(btn_width_px.round().max(0.0)),
+                on_left,
+            }
+        };
+        map.insert(
+            hwnd_raw,
+            WindowControlsHitEntry {
+                height_px: h_px,
+                geom,
+            },
         );
-        WIN_CTRL_BTN_WIDTH_PX.store(
-            vetra_core::num::f32_to_i32(btn_width_px.round().max(0.0)),
-            Ordering::Relaxed,
-        );
-        WIN_CTRL_ON_LEFT.store(on_left, Ordering::Relaxed);
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (active, height_px, btn_width_px, on_left);
+        let _ = (
+            hwnd_raw,
+            active,
+            height_px,
+            btn_width_px,
+            on_left,
+            measured_bounds_px,
+        );
     }
 }
 
 #[cfg(target_os = "windows")]
 pub(crate) fn hit_test_window_controls_from_client_rect(
+    hwnd_raw: usize,
     client_x: i32,
     client_y: i32,
     client_w: i32,
 ) -> Option<isize> {
-    if !WIN_CTRL_ACTIVE.load(Ordering::Relaxed) {
+    if hwnd_raw == 0 || client_w <= 0 {
         return None;
     }
-    let height_px = WIN_CTRL_HEIGHT_PX.load(Ordering::Relaxed);
-    let btn_w = WIN_CTRL_BTN_WIDTH_PX.load(Ordering::Relaxed);
-    if height_px <= 0 || btn_w <= 0 || client_w <= 0 {
+    let entry = win_ctrl_hit_rects()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&hwnd_raw).copied())?;
+    if entry.height_px <= 0 || client_y < 0 || client_y >= entry.height_px {
         return None;
     }
-    let total_w = btn_w * 3;
-    let on_left = WIN_CTRL_ON_LEFT.load(Ordering::Relaxed);
-    let left = if on_left { 0 } else { client_w - total_w };
-    let right = left + total_w;
-    if client_y < 0 || client_y >= height_px || client_x < left || client_x >= right {
-        return None;
-    }
-    let rel_x = client_x - left;
     // Minimize and Close return `HTCLIENT` (1) instead of `HTMINBUTTON` (8) / `HTCLOSE` (20) so
     // Windows never renders its legacy yellow Win95 non-client tooltip or hijacks mouse-up in a
     // modal tracking loop (clicks and Fluent tooltips are handled directly by GPUI), while still
     // overriding `gpui_platform_windows`'s top resize border (`HTTOP`/`HTTOPRIGHT`) over them.
     // Maximize/Restore keeps `HTMAXBUTTON` (9) so Windows 11 Snap Layouts continues to work.
-    if on_left {
-        if rel_x < btn_w * 2 {
-            Some(1) // HTCLIENT (Close / Minimize)
-        } else {
-            Some(9) // HTMAXBUTTON
+    match entry.geom {
+        WindowControlsHitGeometry::Exact {
+            left_px,
+            right_px,
+            max_left_px,
+            max_right_px,
+        } => {
+            let eff_right = right_px.min(client_w);
+            if client_x < left_px || client_x >= eff_right {
+                return None;
+            }
+            if client_x >= max_left_px && client_x < max_right_px {
+                Some(9) // HTMAXBUTTON
+            } else {
+                Some(1) // HTCLIENT
+            }
         }
-    } else if rel_x < btn_w {
-        Some(1) // HTCLIENT (Minimize)
-    } else if rel_x < btn_w * 2 {
-        Some(9) // HTMAXBUTTON
-    } else {
-        Some(1) // HTCLIENT (Close)
+        WindowControlsHitGeometry::Fallback { btn_w, on_left } => {
+            if btn_w <= 0 {
+                return None;
+            }
+            let total_w = btn_w * 3;
+            let left = if on_left { 0 } else { client_w - total_w };
+            let right = left + total_w;
+            if client_x < left || client_x >= right {
+                return None;
+            }
+            let rel_x = client_x - left;
+            if on_left {
+                if rel_x < btn_w * 2 {
+                    Some(1) // HTCLIENT (Close / Minimize)
+                } else {
+                    Some(9) // HTMAXBUTTON
+                }
+            } else if rel_x < btn_w {
+                Some(1) // HTCLIENT (Minimize)
+            } else if rel_x < btn_w * 2 {
+                Some(9) // HTMAXBUTTON
+            } else {
+                Some(1) // HTCLIENT (Close)
+            }
+        }
     }
 }
 
@@ -2111,7 +2232,8 @@ unsafe fn override_window_controls_nchittest(
         bottom: 0,
     };
     if unsafe { ScreenToClient(hwnd, &raw mut pt) != 0 && GetClientRect(hwnd, &raw mut rc) != 0 }
-        && let Some(ht) = hit_test_window_controls_from_client_rect(pt.x, pt.y, rc.right - rc.left)
+        && let Some(ht) =
+            hit_test_window_controls_from_client_rect(hwnd as usize, pt.x, pt.y, rc.right - rc.left)
     {
         ret = ht;
     }
@@ -2387,6 +2509,9 @@ unsafe extern "system" fn window_controls_diag_wndproc(
 
     let orig = unsafe { GetPropW(hwnd, WINDOW_CONTROLS_ORIG_WNDPROC_PROP.as_ptr()) };
     if msg == WM_NCDESTROY {
+        if let Ok(mut map) = win_ctrl_hit_rects().lock() {
+            map.remove(&(hwnd as usize));
+        }
         unsafe {
             let _ = RemovePropW(hwnd, WINDOW_MOUSE_LEFT_PROP.as_ptr());
         }

@@ -127,7 +127,7 @@ impl VetraWindow {
         match disposition {
             PopupCloseDisposition::NothingToAnimate { flushed_closing } => {
                 if let Some(prev) = flushed_closing {
-                    let _ = prev.update(cx, |_, win, _| remove_gpui_window_cleanly(win));
+                    remove_gpui_window_handle_cleanly(prev, cx);
                 }
             }
             PopupCloseDisposition::CloseImmediate {
@@ -135,16 +135,16 @@ impl VetraWindow {
                 flushed_closing,
             } => {
                 if let Some(prev) = flushed_closing {
-                    let _ = prev.update(cx, |_, win, _| remove_gpui_window_cleanly(win));
+                    remove_gpui_window_handle_cleanly(prev, cx);
                 }
-                let _ = active.update(cx, |_, win, _| remove_gpui_window_cleanly(win));
+                remove_gpui_window_handle_cleanly(active, cx);
             }
             PopupCloseDisposition::AnimateExit {
                 closing,
                 replaced_closing,
             } => {
                 if let Some(prev) = replaced_closing {
-                    let _ = prev.update(cx, |_, win, _| remove_gpui_window_cleanly(win));
+                    remove_gpui_window_handle_cleanly(prev, cx);
                 }
                 if let Some(hwnd) = clickthrough_hwnd
                     && hwnd != 0
@@ -161,9 +161,7 @@ impl VetraWindow {
                     app.spawn(async move |cx| {
                         let _ = weak.update(cx, |view, cx| {
                             clear(view, closing);
-                            let _ = closing.update(cx, |_, win, _| {
-                                remove_gpui_window_cleanly(win);
-                            });
+                            remove_gpui_window_handle_cleanly(closing, cx);
                             if notify_on_done {
                                 cx.notify();
                             }
@@ -176,7 +174,7 @@ impl VetraWindow {
                     .unwrap_or(false);
                 if !started {
                     clear_closing(self, closing);
-                    let _ = closing.update(cx, |_, win, _| remove_gpui_window_cleanly(win));
+                    remove_gpui_window_handle_cleanly(closing, cx);
                 }
             }
         }

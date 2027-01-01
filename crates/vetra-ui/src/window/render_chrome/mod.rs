@@ -1,4 +1,5 @@
 mod address_bar;
+mod bookmarks_bar;
 mod side_panel;
 mod tab_strip;
 mod toolbar_items;
@@ -79,6 +80,29 @@ pub(super) struct ChromePanelRenderCtx<'a> {
     pub(super) scale_factor: f32,
     pub(super) now: Instant,
     pub(super) reduce_motion: bool,
+}
+
+pub(in crate::window) const fn panel_allows_window_drag_and_zoom(
+    edge: PanelEdge,
+    is_topmost_visible_panel: bool,
+    has_window_controls: bool,
+) -> bool {
+    !edge.is_vertical() && (is_topmost_visible_panel || has_window_controls)
+}
+
+fn point_in_window_controls_top_strip(
+    pos: Point<Pixels>,
+    controls_bounds: Option<Bounds<Pixels>>,
+) -> bool {
+    let Some(cb) = controls_bounds else {
+        return false;
+    };
+    let x = f32::from(pos.x);
+    let y = f32::from(pos.y);
+    let left = f32::from(cb.origin.x);
+    let right = f32::from(cb.origin.x + cb.size.width);
+    let bottom = f32::from(cb.origin.y + cb.size.height);
+    y >= 0.0 && y <= bottom && x >= left && x <= right
 }
 
 pub(in crate::window) const FLEXIBLE_SPACER_FLEX_WEIGHT: f32 = 1.0;
@@ -356,6 +380,7 @@ impl<'a> ChromePanelRenderCtx<'a> {
             ToolbarItem::Back => self.show_back,
             ToolbarItem::Forward => self.show_forward,
             ToolbarItem::Downloads => self.window_ref.should_show_downloads_button(cx),
+            ToolbarItem::BookmarksBar => self.window_ref.is_bookmarks_bar_currently_visible(),
             ToolbarItem::WindowControls => !self.window_ref.startup_system_window_frame,
             ToolbarItem::TabStrip
             | ToolbarItem::Reload
@@ -432,6 +457,7 @@ impl<'a> ChromePanelRenderCtx<'a> {
         &self,
         mut chrome_bar: gpui::Stateful<gpui::Div>,
         is_empty: bool,
+        allows_drag_and_zoom: bool,
         cx: &mut Context<VetraWindow>,
     ) -> (gpui::Stateful<gpui::Div>, Option<gpui::Div>) {
         let bar_border_insets = style_border_widths(&self.bar_style);
@@ -452,15 +478,26 @@ impl<'a> ChromePanelRenderCtx<'a> {
             }
             return (chrome_bar, None);
         }
-        if !self.window_ref.startup_system_window_frame {
+        if !self.window_ref.startup_system_window_frame && allows_drag_and_zoom {
             chrome_bar = chrome_bar.on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                    if this.is_any_popup_menu_open(cx) {
+                        this.dismiss_all_popup_menus(cx);
+                        cx.stop_propagation();
+                        return;
+                    }
                     if this.visual_fullscreen() {
                         return;
                     }
+                    if point_in_window_controls_top_strip(
+                        event.position,
+                        *this.chrome_metrics.window_controls_bounds.borrow(),
+                    ) {
+                        return;
+                    }
                     if event.click_count == 2 {
-                        window.zoom_window();
+                        toggle_window_maximized(this.window_hwnd.load(Ordering::Relaxed), window);
                     } else {
                         request_system_window_move(
                             this.window_hwnd.load(Ordering::Relaxed),
@@ -572,11 +609,19 @@ impl<'a> ChromePanelRenderCtx<'a> {
         panel_id: &str,
         bar_items: Vec<AnyElement>,
         panel_settled: bool,
+        is_topmost_visible_panel: bool,
         cx: &mut Context<VetraWindow>,
     ) -> gpui::Stateful<gpui::Div> {
         let current_panel = self.panel;
+        let panel_cfg = self.window_ref.settings.panels.get(self.panel);
+        let panel_edge = panel_cfg.map_or(PanelEdge::Top, |p| p.edge);
         let panel_items = self.window_ref.panel_items(self.panel);
         let is_empty = panel_items.is_empty();
+        let allows_drag_and_zoom = panel_allows_window_drag_and_zoom(
+            panel_edge,
+            is_topmost_visible_panel,
+            panel_items.contains(&ToolbarItem::WindowControls),
+        );
         let empty_min_h = self
             .window_ref
             .chrome_metrics
@@ -624,7 +669,7 @@ impl<'a> ChromePanelRenderCtx<'a> {
             .on_mouse_up(gpui::MouseButton::Right, bar_right_up)
             .child(self.build_bar_height_probe(panel_id, panel_settled, is_empty));
         let (mut chrome_bar, bar_customize_outline) =
-            self.apply_chrome_bar_interaction(chrome_bar, is_empty, cx);
+            self.apply_chrome_bar_interaction(chrome_bar, is_empty, allows_drag_and_zoom, cx);
         chrome_bar = chrome_bar.children(bar_items);
         if let Some(outline) = bar_customize_outline {
             chrome_bar = chrome_bar.child(outline);
@@ -677,6 +722,9 @@ impl ChromePanelRenderCtx<'_> {
             ToolbarItem::Downloads => Some(self.render_downloads_button(item_state, cx)),
             ToolbarItem::Menu => Some(self.render_menu_button(item_state, cx)),
             ToolbarItem::AddressBar => Some(self.render_address_bar_item(item_state, window, cx)),
+            ToolbarItem::BookmarksBar => {
+                Some(self.render_bookmarks_bar_item(item_state, window, cx))
+            }
             ToolbarItem::WindowControls => self.render_window_controls_item(
                 item_state,
                 frame.panel_len,
@@ -779,6 +827,30 @@ impl ChromePanelRenderCtx<'_> {
                         );
                     }
                 }
+                SidePanelRow::BookmarksBar(idx) => {
+                    if let Some(el) =
+                        self.render_single_panel_item(&states[idx], frame, tab_strip_el, window, cx)
+                    {
+                        let dedicated = !items.iter().any(|it| {
+                            !matches!(
+                                it,
+                                ToolbarItem::BookmarksBar
+                                    | ToolbarItem::Spacer
+                                    | ToolbarItem::FlexibleSpacer
+                                    | ToolbarItem::Separator
+                            )
+                        });
+                        out.push(
+                            div()
+                                .w_full()
+                                .when(dedicated, |d| d.flex_1().min_h_0())
+                                .flex()
+                                .flex_col()
+                                .child(el)
+                                .into_any_element(),
+                        );
+                    }
+                }
                 SidePanelRow::Separator(idx) => {
                     out.push(self.render_vertical_separator_item(&states[idx], cx));
                 }
@@ -864,6 +936,12 @@ impl VetraWindow {
             items
         };
 
-        render_ctx.assemble_chrome_bar(&panel_id, bar_items, options.panel_settled, cx)
+        render_ctx.assemble_chrome_bar(
+            &panel_id,
+            bar_items,
+            options.panel_settled,
+            options.is_topmost_visible_panel,
+            cx,
+        )
     }
 }

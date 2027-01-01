@@ -1,6 +1,7 @@
 mod address_suggestions;
 mod blocked_popups;
 mod bookmark_popup;
+mod bookmarks_bar_menu;
 mod certificate_modal;
 mod customize;
 mod downloads_popup;
@@ -30,10 +31,21 @@ pub use blocked_popups::{
     BLOCKED_POPUPS_GAP_BELOW_BAR_PX, BLOCKED_POPUPS_SLIDE_OFFSET_PX, BLOCKED_POPUPS_WIDTH_PX,
     BlockedPopupsPopupView, blocked_popups_popup_height,
 };
+#[cfg(test)]
+pub use bookmark_popup::bookmark_popup_base_height;
 pub use bookmark_popup::{
     BOOKMARK_POPUP_GAP_BELOW_BAR_PX, BOOKMARK_POPUP_SLIDE_OFFSET_PX, BOOKMARK_POPUP_WIDTH_PX,
     BookmarkPopupCallbacks, BookmarkPopupCreateFolderHandler, BookmarkPopupOpenProps,
-    BookmarkPopupSavePayload, BookmarkPopupView, bookmark_popup_base_height,
+    BookmarkPopupSavePayload, BookmarkPopupView, bookmark_popup_base_height_for,
+};
+pub use bookmarks_bar_menu::{
+    BOOKMARKS_BAR_MENU_GAP_PX, BOOKMARKS_BAR_MENU_LEADING_ICON_OFFSET_X_PX,
+    BOOKMARKS_BAR_MENU_MAX_HEIGHT_PX, BookmarksBarContextAction, BookmarksBarContextActionHandler,
+    BookmarksBarContextMenuProps, BookmarksBarContextMenuView, BookmarksBarContextTarget,
+    BookmarksBarMenuEntry, BookmarksBarMenuEvent, BookmarksBarMenuEventHandler,
+    BookmarksBarMenuProps, BookmarksBarMenuView, compute_bookmarks_bar_context_menu_height,
+    compute_bookmarks_bar_menu_height, measure_bookmarks_bar_context_menu_width,
+    measure_bookmarks_bar_menu_width,
 };
 pub use certificate_modal::{CERT_MODAL_HEIGHT_PX, CERT_MODAL_WIDTH_PX, CertificateModalView};
 
@@ -62,14 +74,16 @@ pub use js_dialog::{
     JsDialogShortcutHandler, JsDialogView, JsDialogWindowCloseHandler,
     resolve_js_dialog_metrics_for_window,
 };
+#[cfg(test)]
+pub use menus::MENU_POPUP_HEIGHT;
 pub use menus::{
-    MENU_POPUP_HEIGHT, MENU_POPUP_SLIDE_OFFSET_PX, MenuPopupCallbacks, MenuPopupHints,
-    MenuPopupProps, MenuPopupView, MenuZoomState, NavHistoryDirection, NavHistoryMenuAction,
-    NavHistoryMenuEntry, NavHistoryMenuView, SubmenuEntry, SubmenuItemSpec, SubmenuPopupView,
-    TabContextAction, TabContextMenuFlags, TabContextMenuView, TabMoveWindowTarget,
-    TabSubmenuEvent, ToolbarContextMenuKind, ToolbarContextMenuView, ToolbarPanelMenuSpec,
-    ToolbarReloadActionSpec, clamp_context_menu_origin, clamp_submenu_origin,
-    compute_nav_history_menu_height, measure_main_menu_width, measure_nav_history_menu_width,
+    MENU_POPUP_SLIDE_OFFSET_PX, MenuPopupCallbacks, MenuPopupHints, MenuPopupProps, MenuPopupView,
+    MenuZoomState, NavHistoryDirection, NavHistoryMenuAction, NavHistoryMenuEntry,
+    NavHistoryMenuView, SubmenuEntry, SubmenuItemSpec, SubmenuPopupView, TabContextAction,
+    TabContextMenuFlags, TabContextMenuView, TabMoveWindowTarget, TabSubmenuEvent,
+    ToolbarContextMenuKind, ToolbarContextMenuView, ToolbarPanelMenuSpec, ToolbarReloadActionSpec,
+    clamp_context_menu_origin, clamp_submenu_origin, compute_nav_history_menu_height,
+    main_menu_popup_height, measure_main_menu_width, measure_nav_history_menu_width,
     measure_submenu_popup_width, measure_tab_context_menu_width,
     measure_toolbar_context_menu_width, resolve_tab_context_menu_flags,
     resolve_tab_context_menu_hints, resolve_tab_move_submenu_hints, submenu_popup_height,

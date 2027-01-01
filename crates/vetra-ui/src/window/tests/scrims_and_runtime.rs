@@ -2345,3 +2345,456 @@ fn owned_floating_panel_for_background_window_does_not_raise_owner_above_foregro
         let _ = DestroyWindow(bg_owner);
     }
 }
+
+#[cfg(target_os = "windows")]
+#[test]
+fn topmost_gpui_popup_configured_for_background_window_does_not_raise_owner() {
+    use crate::platform::{
+        configure_owned_floating_panel_hwnd_hidden, hide_drag_ghost_hwnd,
+        show_noactivate_popup_hwnd,
+    };
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, GW_HWNDNEXT, GetWindow, HWND_TOP, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    };
+
+    let is_above = |upper: HWND, lower: HWND| -> bool {
+        let mut cur = unsafe { GetWindow(upper, GW_HWNDNEXT) };
+        while !cur.is_null() {
+            if cur == lower {
+                return true;
+            }
+            cur = unsafe { GetWindow(cur, GW_HWNDNEXT) };
+        }
+        false
+    };
+
+    unsafe {
+        let bg_owner = create_offscreen_test_popup(-30_600, -30_600, 240, 200, true);
+        let fg_window = create_offscreen_test_popup(-30_550, -30_550, 240, 200, true);
+        // Mirror `gpui_platform_windows::WindowKind::PopUp`, which starts with `WS_EX_TOPMOST`.
+        let class_static: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        let overlay = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            class_static.as_ptr(),
+            std::ptr::null(),
+            WS_POPUP,
+            -30_600,
+            -30_600,
+            120,
+            200,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
+        assert!(!bg_owner.is_null() && !fg_window.is_null() && !overlay.is_null());
+
+        let _ = SetWindowPos(
+            fg_window,
+            HWND_TOP,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+        );
+        assert!(is_above(fg_window, bg_owner));
+
+        configure_owned_floating_panel_hwnd_hidden(
+            overlay as usize,
+            bg_owner as usize,
+            -30_600,
+            -30_600,
+            120.0,
+            200.0,
+            1.0,
+            false,
+        );
+        assert!(
+            is_above(fg_window, bg_owner),
+            "demoting WS_EX_TOPMOST owned popup for background window must not raise bg_owner above fg_window"
+        );
+        show_noactivate_popup_hwnd(overlay as usize, false, false);
+        assert!(
+            is_above(fg_window, bg_owner),
+            "showing owned popup for background window must not raise bg_owner above fg_window"
+        );
+        assert!(
+            is_above(fg_window, overlay),
+            "background window overlay must remain below fg_window"
+        );
+        hide_drag_ghost_hwnd(overlay as usize);
+        assert!(
+            is_above(fg_window, bg_owner),
+            "hiding background window overlay must not raise bg_owner above fg_window"
+        );
+
+        let _ = DestroyWindow(overlay);
+        let _ = DestroyWindow(fg_window);
+        let _ = DestroyWindow(bg_owner);
+    }
+}
+
+fn build_auto_hide_side_panels_test_settings(base: &AppSettings) -> AppSettings {
+    let mut next = base.clone();
+    next.animations = true;
+    next.panels = vec![
+        vetra_core::ChromePanelConfig {
+            id: "url-bar".to_string(),
+            edge: PanelEdge::Top,
+            auto_hide: false,
+            items: vec![
+                ToolbarItem::Back,
+                ToolbarItem::Forward,
+                ToolbarItem::Reload,
+                ToolbarItem::AddressBar,
+                ToolbarItem::WindowControls,
+            ],
+            width_px: None,
+            full_height: false,
+        },
+        vetra_core::ChromePanelConfig {
+            id: "side-tabs".to_string(),
+            edge: PanelEdge::Left,
+            auto_hide: true,
+            items: vec![ToolbarItem::TabStrip],
+            width_px: Some(220),
+            full_height: false,
+        },
+        vetra_core::ChromePanelConfig {
+            id: "side-bookmarks".to_string(),
+            edge: PanelEdge::Right,
+            auto_hide: true,
+            items: vec![ToolbarItem::BookmarksBar],
+            width_px: Some(200),
+            full_height: false,
+        },
+    ];
+    next
+}
+
+fn open_auto_hide_side_panels_customize_test_window(
+    cx: &mut gpui::TestAppContext,
+) -> (
+    gpui::Entity<VetraWindow>,
+    &mut gpui::VisualTestContext,
+    std::path::PathBuf,
+) {
+    use std::sync::atomic::AtomicU64;
+
+    static DIR_COUNTER: AtomicU64 = AtomicU64::new(1);
+    let dir = std::env::temp_dir().join(format!(
+        "vetra-customize-side-exit-{}-{}",
+        std::process::id(),
+        DIR_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+    let config = AppConfig {
+        theme_path: dir.join("theme.css"),
+        script_path: dir.join("init.js"),
+        settings_path: dir.join("settings.cfg"),
+        session_path: dir.join("session.cfg"),
+        app_version: "test".to_string(),
+        initial_urls: vec![InternalPage::NewTab.url().to_string()],
+    };
+    let mut store = vetra_core::BookmarkStore::new();
+    let _ = store.add_bookmark(
+        vetra_core::BookmarkId::ROOT,
+        "Rust",
+        "https://www.rust-lang.org",
+        1,
+    );
+    let (view, vcx) = cx.add_window_view(move |window, cx| {
+        hub::create_test_vetra_window(config, Some(store), window, cx)
+    });
+    vcx.simulate_resize(size(px(1200.0), px(720.0)));
+    vcx.run_until_parked();
+    view.update(vcx, |w, cx| {
+        let next = build_auto_hide_side_panels_test_settings(&w.settings);
+        w.apply_loaded_settings(next, cx);
+        cx.notify();
+    });
+    let _ = vcx.refresh();
+    (view, vcx, dir)
+}
+
+fn set_side_panel_slides_phase(w: &mut VetraWindow, visible: bool) {
+    let now = Instant::now();
+    for id in ["side-tabs", "side-bookmarks"] {
+        w.chrome_metrics.panel_slides.insert(
+            id.to_string(),
+            crate::motion::TabBarSlideState::new_with_dynamics(
+                visible,
+                crate::motion::PanelSlideDynamics::SideOverlay,
+                now,
+            ),
+        );
+    }
+}
+
+#[gpui::test]
+fn exiting_customize_collapses_auto_hide_side_panels_inline_without_overlay_or_dwell(
+    cx: &mut gpui::TestAppContext,
+) {
+    let (view, vcx, dir) = open_auto_hide_side_panels_customize_test_window(cx);
+
+    // Enter Customize mode and let both side panels reach fully expanded inline width.
+    view.update(vcx, |w, cx| {
+        w.set_customize_toolbar_active(true, cx);
+        set_side_panel_slides_phase(w, true);
+        cx.notify();
+    });
+    let _ = vcx.refresh();
+
+    let (expanded_left, expanded_right, expanded_vp_bounds) = view.read_with(vcx, |w, _| {
+        (
+            *w.chrome_metrics.real_left_chrome_right_x.borrow(),
+            *w.chrome_metrics.real_right_chrome_left_x.borrow(),
+            w.chrome_metrics.latest_viewport_bounds.get(),
+        )
+    });
+    assert!(expanded_left.is_some_and(|x| x >= 210.0));
+    assert!(expanded_right.is_some_and(|x| x <= 1010.0));
+    let expanded_vb = expanded_vp_bounds.expect("prepaint must capture live viewport bounds");
+    assert!(
+        f32::from(expanded_vb.origin.x) >= 210.0
+            && f32::from(expanded_vb.origin.x + expanded_vb.size.width) <= 1010.0
+    );
+
+    // Exit Customize mode and render the very next frame.
+    view.update(vcx, |w, cx| {
+        w.set_customize_toolbar_active(false, cx);
+    });
+    let _ = vcx.refresh();
+
+    let (exit_left_x, exit_right_x, left_target, right_target, hover_left_armed, collapsing_count) =
+        view.read_with(vcx, |w, _| {
+            (
+                *w.chrome_metrics.real_left_chrome_right_x.borrow(),
+                *w.chrome_metrics.real_right_chrome_left_x.borrow(),
+                w.chrome_metrics
+                    .panel_slides
+                    .get("side-tabs")
+                    .map(crate::motion::TabBarSlideState::target_visible),
+                w.chrome_metrics
+                    .panel_slides
+                    .get("side-bookmarks")
+                    .map(crate::motion::TabBarSlideState::target_visible),
+                w.chrome_metrics.left_hover_left_at.is_some()
+                    || w.chrome_metrics.right_hover_left_at.is_some(),
+                w.chrome_metrics.side_panels_collapsing_from_customize.len(),
+            )
+        });
+    assert_eq!(left_target, Some(false));
+    assert_eq!(right_target, Some(false));
+    assert!(!hover_left_armed);
+    assert_eq!(collapsing_count, 2);
+    assert!(exit_left_x.is_some_and(|x| x > 140.0));
+    assert!(exit_right_x.is_some_and(|x| x < 1080.0));
+
+    // Once both slides finish collapsing to 0.0, inline collapse state clears cleanly.
+    view.update(vcx, |w, cx| {
+        set_side_panel_slides_phase(w, false);
+        cx.notify();
+    });
+    let _ = vcx.refresh();
+    let (settled_collapsing, settled_left_x, settled_right_x) = view.read_with(vcx, |w, _| {
+        (
+            w.chrome_metrics.side_panels_collapsing_from_customize.len(),
+            *w.chrome_metrics.real_left_chrome_right_x.borrow(),
+            *w.chrome_metrics.real_right_chrome_left_x.borrow(),
+        )
+    });
+    assert_eq!(settled_collapsing, 0);
+    assert!(settled_left_x.is_some_and(|x| x <= 60.0));
+    assert!(settled_right_x.is_some_and(|x| x >= 1140.0));
+
+    view.update(vcx, |w, cx| {
+        w.close_customize_toolbar_bar(cx);
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn entering_customize_creates_and_presents_scrim_on_frame_zero_before_palette_spawns(
+    cx: &mut gpui::TestAppContext,
+) {
+    let (view, vcx, dir) = open_auto_hide_side_panels_customize_test_window(cx);
+
+    // Trigger Customize mode and render exactly Frame 0 (do not park async palette open).
+    view.update(vcx, |w, cx| {
+        w.set_customize_toolbar_active(true, cx);
+        cx.notify();
+    });
+    let _ = vcx.refresh();
+
+    let (bar_window_open, bar_opening, scrim_hwnd, scrim_rect) = view.read_with(vcx, |w, _| {
+        (
+            w.toolbar.bar_window.is_some(),
+            w.toolbar.bar_opening,
+            w.toolbar.scrim_hwnd,
+            w.toolbar.scrim_last_rect.get(),
+        )
+    });
+    assert!(
+        !bar_window_open && bar_opening,
+        "palette popup should still be opening asynchronously on Frame 0"
+    );
+    #[cfg(target_os = "windows")]
+    assert_ne!(
+        scrim_hwnd, 0,
+        "dimming scrim HWND must be created immediately on Frame 0 without waiting for palette open"
+    );
+    #[cfg(target_os = "windows")]
+    assert!(
+        scrim_rect.is_some(),
+        "Frame 0 prepaint must compute and stage dimming scrim geometry immediately"
+    );
+    #[cfg(not(target_os = "windows"))]
+    let _ = (scrim_hwnd, scrim_rect);
+
+    // Rapid exit before the palette popup finishes opening must cleanly release the scrim.
+    view.update(vcx, |w, cx| {
+        w.set_customize_toolbar_active(false, cx);
+        cx.notify();
+    });
+    let _ = vcx.refresh();
+    let active_scrim_after_exit = view.read_with(vcx, |w, _| w.toolbar.scrim_hwnd);
+    assert_eq!(active_scrim_after_exit, 0);
+
+    view.update(vcx, |w, cx| {
+        w.close_customize_toolbar_bar(cx);
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(target_os = "windows")]
+unsafe fn hwnd_sits_below_in_z_order(
+    upper: windows_sys::Win32::Foundation::HWND,
+    lower: windows_sys::Win32::Foundation::HWND,
+) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GW_HWNDNEXT, GetWindow};
+
+    let mut cur = unsafe { GetWindow(upper, GW_HWNDNEXT) };
+    let mut steps = 0usize;
+    while !cur.is_null() && steps < 512 {
+        if cur == lower {
+            return true;
+        }
+        cur = unsafe { GetWindow(cur, GW_HWNDNEXT) };
+        steps += 1;
+    }
+    false
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn modal_scrim_never_promotes_to_topmost_or_covers_modal_dialog() {
+    use crate::platform::{
+        DimmingScrimInput, MODAL_SCRIM_ALPHA, ModalScrimGeometry,
+        configure_owned_modal_dialog_hwnd, destroy_dimming_scrim_hwnd, ensure_dimming_scrim_hwnd,
+        present_dimming_scrim_hwnd_below, show_and_focus_owned_modal_dialog_hwnd,
+    };
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CW_USEDEFAULT, CreateWindowExW, DestroyWindow, GWL_EXSTYLE, GetWindowLongPtrW,
+        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP,
+    };
+
+    let class_wide: Vec<u16> = "STATIC\0".encode_utf16().collect();
+    let title_wide: Vec<u16> = "vetra-modal-scrim-zorder-test\0".encode_utf16().collect();
+    unsafe {
+        let hinst = GetModuleHandleW(std::ptr::null());
+        let create_win = |ex_style: u32, style: u32, x: i32, y: i32, w: i32, h: i32| {
+            CreateWindowExW(
+                ex_style,
+                class_wide.as_ptr(),
+                title_wide.as_ptr(),
+                style,
+                x,
+                y,
+                w,
+                h,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                hinst,
+                std::ptr::null(),
+            )
+        };
+        let owner = create_win(0, WS_OVERLAPPEDWINDOW, -28_000, -28_000, 600, 400);
+        // Simulate GPUI's freshly created `WindowKind::PopUp` which starts with `WS_EX_TOPMOST`
+        // before `configure_owned_modal_dialog_hwnd` strips it.
+        let modal = create_win(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            WS_POPUP,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            420,
+            172,
+        );
+        assert!(!owner.is_null() && !modal.is_null());
+
+        let scrim = ensure_dimming_scrim_hwnd(0, owner as usize, DimmingScrimInput::Block);
+        assert_ne!(scrim, 0);
+        let geom = ModalScrimGeometry {
+            rect: crate::fullscreen_anim::PhysicalRect {
+                left: -28_000,
+                top: -28_000,
+                width: 600,
+                height: 400,
+            },
+            top_radius_px: 0.0,
+            bottom_radius_px: 0.0,
+        };
+
+        // Even if `present_dimming_scrim_hwnd_below` is called while `modal` still has
+        // `WS_EX_TOPMOST`, Win32 must never promote `scrim` into the topmost band.
+        present_dimming_scrim_hwnd_below(
+            scrim,
+            modal as usize,
+            geom,
+            MODAL_SCRIM_ALPHA,
+            255,
+            false,
+        );
+        configure_owned_modal_dialog_hwnd(
+            modal as usize,
+            owner as usize,
+            -27_900,
+            -27_900,
+            420.0,
+            172.0,
+            1.0,
+            false,
+        );
+        show_and_focus_owned_modal_dialog_hwnd(modal as usize, false);
+
+        let scrim_ex =
+            vetra_core::num::isize_to_u32_low(GetWindowLongPtrW(scrim as HWND, GWL_EXSTYLE));
+        let modal_ex = vetra_core::num::isize_to_u32_low(GetWindowLongPtrW(modal, GWL_EXSTYLE));
+        assert_eq!(
+            scrim_ex & WS_EX_TOPMOST,
+            0,
+            "dimming scrim must never be promoted to WS_EX_TOPMOST"
+        );
+        assert_eq!(
+            modal_ex & WS_EX_TOPMOST,
+            0,
+            "owned modal dialog must not remain WS_EX_TOPMOST"
+        );
+
+        // Walking down the Z-order from `modal` must reach `scrim` (meaning `modal` sits above
+        // `scrim` so clicks on the dialog buttons are never blocked by the scrim).
+        assert!(
+            hwnd_sits_below_in_z_order(modal, scrim as HWND),
+            "dimming scrim must remain strictly below the owned modal dialog in Z-order"
+        );
+
+        destroy_dimming_scrim_hwnd(scrim);
+        let _ = DestroyWindow(modal);
+        let _ = DestroyWindow(owner);
+    }
+}

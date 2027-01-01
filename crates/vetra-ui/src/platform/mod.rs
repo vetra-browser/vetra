@@ -27,8 +27,8 @@ pub(crate) use popups::{
     configure_owned_floating_panel_hwnd_hidden, configure_owned_modal_dialog_hwnd,
     focus_owned_modal_dialog_hwnd, hide_drag_ghost_hwnd, is_app_foreground_on_current_thread,
     is_hwnd_active_or_foreground, make_popup_hwnd_clickthrough, move_drag_ghost_hwnd,
-    quiesce_removed_gpui_hwnd, remove_gpui_window_cleanly, resize_popup_hwnd,
-    restore_interactive_popup_hwnd_raw, show_and_focus_owned_modal_dialog_hwnd,
+    quiesce_removed_gpui_hwnd, remove_gpui_window_cleanly, remove_gpui_window_handle_cleanly,
+    resize_popup_hwnd, restore_interactive_popup_hwnd_raw, show_and_focus_owned_modal_dialog_hwnd,
     show_noactivate_popup_hwnd, show_owned_tab_modal_dialog_hwnd, sync_fullscreen_toast_hwnd,
     sync_popup_hwnd_rect, was_menu_recently_closed,
 };
@@ -48,6 +48,8 @@ pub(crate) use scrim::{
     present_dimming_scrim_hwnd, present_dimming_scrim_hwnd_with_factor,
 };
 pub(crate) use time::local_utc_offset_minutes_for_unix_ms;
+#[cfg(all(test, target_os = "windows"))]
+pub(crate) use window::hit_test_window_controls_from_client_rect;
 #[cfg(test)]
 pub(crate) use window::window_controls_rect_contains_point;
 pub(crate) use window::{
@@ -64,7 +66,7 @@ pub(crate) use window::{
     request_system_window_move, restore_maximized_window_for_drag, set_side_panel_resizing,
     set_window_cloaked, set_window_enabled, show_initial_window_at_z_order,
     show_window_in_background_test_mode, sort_hwnds_by_z_order, spawn_detached_restart,
-    update_non_minimized_windows, update_window_controls_hit_rect,
+    toggle_window_maximized, update_non_minimized_windows, update_window_controls_hit_rect,
 };
 
 pub(crate) fn is_background_test_mode() -> bool {

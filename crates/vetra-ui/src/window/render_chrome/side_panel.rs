@@ -11,6 +11,8 @@ pub(in crate::window) const SIDE_PANEL_RESIZE_HANDLE_WIDTH_PX: f32 = 6.0;
 pub(in crate::window) enum SidePanelRow {
     /// Full-width vertical tab strip (`flex_1` vertically).
     TabStrip(usize),
+    /// Full-width vertical bookmarks bar list.
+    BookmarksBar(usize),
     /// Full-width horizontal separator line.
     Separator(usize),
     /// Vertical fixed or flexible spacer.
@@ -27,6 +29,7 @@ const fn is_block_side_panel_item(item: ToolbarItem) -> bool {
     matches!(
         item,
         ToolbarItem::TabStrip
+            | ToolbarItem::BookmarksBar
             | ToolbarItem::Separator
             | ToolbarItem::Spacer
             | ToolbarItem::FlexibleSpacer
@@ -150,12 +153,13 @@ pub(in crate::window) fn pack_side_panel_rows(
     let mut inline_run: Vec<(usize, ToolbarItem)> = Vec::new();
 
     for (idx, &item) in items.iter().enumerate() {
-        if !visible.get(idx).copied().unwrap_or(true) {
+        if !visible.get(idx).copied().unwrap_or(true) && item != ToolbarItem::BookmarksBar {
             continue;
         }
         if collapsed {
             match item {
                 ToolbarItem::TabStrip => rows.push(SidePanelRow::TabStrip(idx)),
+                ToolbarItem::BookmarksBar => rows.push(SidePanelRow::BookmarksBar(idx)),
                 ToolbarItem::Separator => rows.push(SidePanelRow::Separator(idx)),
                 ToolbarItem::Spacer => rows.push(SidePanelRow::Spacer {
                     item_idx: idx,
@@ -176,6 +180,7 @@ pub(in crate::window) fn pack_side_panel_rows(
             inline_run.clear();
             match item {
                 ToolbarItem::TabStrip => rows.push(SidePanelRow::TabStrip(idx)),
+                ToolbarItem::BookmarksBar => rows.push(SidePanelRow::BookmarksBar(idx)),
                 ToolbarItem::Separator => rows.push(SidePanelRow::Separator(idx)),
                 ToolbarItem::Spacer => rows.push(SidePanelRow::Spacer {
                     item_idx: idx,

@@ -1569,6 +1569,24 @@ fn tabs_settings_group_reset_buttons_appear_when_custom_and_reset_groups(
     vcx.run_until_parked();
 
     click_selector(vcx, "setting-tabs-startup-reset");
+    // Resetting Startup turns `restore_previous_tabs` back on, which expands the nested
+    // startup sub-row above the lower groups; wait for that layout shift to settle so
+    // `MouseDown -> MouseUp` on lower reset buttons never straddles a mid-flight jump.
+    let settle_deadline = Instant::now() + std::time::Duration::from_secs(1);
+    let mut stable_ticks = 0u8;
+    let mut prev_closing_bounds = vcx.debug_bounds("setting-tabs-closing-reset");
+    while stable_ticks < 2 && Instant::now() < settle_deadline {
+        std::thread::sleep(std::time::Duration::from_millis(16));
+        vcx.update(|window, _| window.refresh());
+        vcx.run_until_parked();
+        let next_bounds = vcx.debug_bounds("setting-tabs-closing-reset");
+        if next_bounds == prev_closing_bounds {
+            stable_ticks += 1;
+        } else {
+            stable_ticks = 0;
+            prev_closing_bounds = next_bounds;
+        }
+    }
     click_selector(vcx, "setting-tabs-background-reset");
     click_selector(vcx, "setting-tabs-closing-reset");
     vcx.run_until_parked();

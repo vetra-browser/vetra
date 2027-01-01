@@ -65,6 +65,14 @@ impl VetraWindow {
         if let Some(bm) = self.bookmark_popup.window {
             let _ = bm.update(cx, |view, _win, cx| view.set_palette(&palette, cx));
         }
+        for slot in &self.bookmarks_bar.menu_stack {
+            if let Some(win) = slot.window {
+                let _ = win.update(cx, |view, _win, cx| view.set_palette(&palette, cx));
+            }
+        }
+        if let Some(ctx_menu) = self.bookmarks_bar.context_menu.window {
+            let _ = ctx_menu.update(cx, |view, _win, cx| view.set_palette(&palette, cx));
+        }
         if let Some(js_dlg) = self.js_dialogs.window {
             let _ = js_dlg.update(cx, |view, _win, cx| view.set_palette(&palette, cx));
         }
@@ -578,6 +586,9 @@ impl VetraWindow {
                 {
                     let _ = self.engine.exit_fullscreen(tab_id, will_resize);
                 }
+            }
+            ShortcutAction::ToggleBookmarksBar => {
+                self.toggle_bookmarks_bar(cx);
             }
             ShortcutAction::ToggleSidePanels => {
                 self.toggle_side_panels_auto_hide(None, cx);
@@ -1562,29 +1573,47 @@ impl VetraWindow {
                 .handle_text_drag_move(drag_x, drag_now)
     }
 
+    fn try_handle_active_drag_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.toolbar.drag.is_some() {
+            if let Some((sx, sy)) = capture_cursor_screen_pos() {
+                self.update_toolbar_drag_at_screen_pos(sx, sy, cx);
+            }
+            return true;
+        }
+        let ex = f32::from(event.position.x);
+        let ey = f32::from(event.position.y);
+        let is_real_release = ex != crate::widgets::OFF_WINDOW_CURSOR_COORD
+            || ey != crate::widgets::OFF_WINDOW_CURSOR_COORD;
+        if self.bookmarks_bar.drag.is_some() {
+            if event.pressed_button == Some(gpui::MouseButton::Left) {
+                self.update_bookmarks_bar_drag_at_local(event.position, cx);
+            } else if is_real_release {
+                self.finish_bookmarks_bar_drag(cx);
+            }
+            return true;
+        }
+        if self.internal_pages.bookmarks.drag.is_some() {
+            if event.pressed_button == Some(gpui::MouseButton::Left) {
+                self.update_bookmark_drag_move(event.position, cx);
+            } else if is_real_release {
+                self.finish_bookmark_drag(cx);
+            }
+            return true;
+        }
+        false
+    }
+
     pub(super) fn handle_mouse_move(
         &mut self,
         event: &MouseMoveEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.toolbar.drag.is_some() {
-            if let Some((sx, sy)) = capture_cursor_screen_pos() {
-                self.update_toolbar_drag_at_screen_pos(sx, sy, cx);
-            }
-            return;
-        }
-
-        if self.internal_pages.bookmarks.drag.is_some() {
-            let ex = f32::from(event.position.x);
-            let ey = f32::from(event.position.y);
-            if event.pressed_button == Some(gpui::MouseButton::Left) {
-                self.update_bookmark_drag_move(event.position, cx);
-            } else if ex != crate::widgets::OFF_WINDOW_CURSOR_COORD
-                || ey != crate::widgets::OFF_WINDOW_CURSOR_COORD
-            {
-                self.finish_bookmark_drag(cx);
-            }
+        if self.try_handle_active_drag_mouse_move(event, cx) {
             return;
         }
 

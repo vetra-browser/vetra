@@ -1,12 +1,13 @@
 use gpui::{
-    App, Context, ElementId, FocusHandle, IntoElement, KeyDownEvent, Render, SharedString, Window,
-    div, prelude::*, px,
+    App, Context, ElementId, FocusHandle, IntoElement, KeyDownEvent, Render, ScrollHandle,
+    SharedString, Window, div, prelude::*, px,
 };
 use std::rc::Rc;
 use std::time::Instant;
 use vetra_core::{
-    Language, MenuButtonIcon, TAB_MAX_WIDTH_LOWER_PX, TAB_MAX_WIDTH_UPPER_PX,
-    TAB_MIN_WIDTH_LOWER_PX, TAB_MIN_WIDTH_UPPER_PX, TabAudioIconPosition, TabMinWidth, ToolbarItem,
+    BookmarkFolderOption, BookmarkId, BookmarksBarDisplayMode, Language, MenuButtonIcon,
+    TAB_MAX_WIDTH_LOWER_PX, TAB_MAX_WIDTH_UPPER_PX, TAB_MIN_WIDTH_LOWER_PX, TAB_MIN_WIDTH_UPPER_PX,
+    TabAudioIconPosition, TabMinWidth, ToolbarItem,
 };
 
 use super::customize::{
@@ -17,8 +18,10 @@ use super::popup_motion::{PopupAppCallback, PopupWindowMotion};
 use crate::motion::{CollapseMotionState, InteractiveMotion, apply_press_tint, lerp_hsla};
 use crate::pages::tab_audio_icon_position_label;
 use crate::widgets::{
-    Checkbox, IconButton, IconGlyph, Slider, SliderChangeEvent, UiLabel, UiPalette, VectorIcon,
-    format_slider_readout_with_bounds, sync_window_hover_state,
+    Checkbox, FLUENT_SCROLLBAR_THICKNESS_PX, IconButton, IconGlyph, Slider, SliderChangeEvent,
+    SmoothScrollHandle, UiLabel, UiPalette, VectorIcon, VerticalScrollbar,
+    format_slider_readout_with_bounds, new_smooth_scroll_handle, sync_window_hover_state,
+    system_prefers_overlay_scrollbars,
 };
 
 pub const WIDGET_POPOVER_GAP_BELOW_ITEM_PX: f32 = 6.0;
@@ -28,14 +31,25 @@ const LOGO_OPTIONS_ROW_HEIGHT_PX: f32 = 32.0;
 const TAB_WIDTH_SLIDER_STEP_PX: u16 = 10;
 const TAB_STRIP_POPOVER_WIDTH_PX: f32 = 340.0;
 const TAB_STRIP_SLIDER_TRACK_WIDTH_PX: f32 = 310.0;
+const BOOKMARKS_BAR_POPOVER_WIDTH_PX: f32 = 288.0;
+const BOOKMARKS_BAR_POPOVER_BASE_HEIGHT_PX: f32 = 248.0;
+const BOOKMARKS_FOLDER_ROW_HEIGHT_PX: f32 = 26.0;
+const BOOKMARKS_FOLDER_MAX_VISIBLE_ROWS: usize = 5;
+const BOOKMARKS_FOLDER_LIST_CHROME_PX: f32 = 12.0;
 
 type SliderChangeHandler = Rc<dyn Fn(&SliderChangeEvent, &mut Window, &mut App)>;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToolbarWidgetSettingsState {
     Menu(MenuButtonIconConfig),
     NavHideWhenEmpty(bool),
     DownloadsHideWhenEmpty(bool),
+    BookmarksBar {
+        folder_id: BookmarkId,
+        folders: Vec<BookmarkFolderOption>,
+        display_mode: BookmarksBarDisplayMode,
+        hide_when_empty: bool,
+    },
     TabStrip {
         is_vertical: bool,
         tab_min_width_lower_px: u16,
@@ -51,12 +65,16 @@ type MenuIconCallback = Rc<dyn Fn(MenuButtonIcon, &mut App)>;
 type BoolCallback = Rc<dyn Fn(bool, &mut App)>;
 type SliderAppCallback = Rc<dyn Fn(u16, bool, &mut App)>;
 type AudioIconPosCallback = Rc<dyn Fn(TabAudioIconPosition, &mut App)>;
+type BookmarkFolderCallback = Rc<dyn Fn(BookmarkId, &mut App)>;
+type BookmarksBarDisplayCallback = Rc<dyn Fn(BookmarksBarDisplayMode, &mut App)>;
 
 pub struct ToolbarWidgetPopoverCallbacks {
     pub set_menu_icon: Option<MenuIconCallback>,
     pub set_menu_logo_color: Option<BoolCallback>,
     pub set_menu_logo_chevron: Option<BoolCallback>,
     pub toggle_hide_when_empty: Option<PopupAppCallback>,
+    pub set_bookmarks_bar_folder: Option<BookmarkFolderCallback>,
+    pub set_bookmarks_bar_display: Option<BookmarksBarDisplayCallback>,
     pub change_tab_min_width: Option<SliderAppCallback>,
     pub change_tab_max_width: Option<SliderAppCallback>,
     pub set_tab_audio_icon_position: Option<AudioIconPosCallback>,
@@ -69,6 +87,7 @@ pub fn toolbar_widget_popover_width(item: ToolbarItem) -> f32 {
     match item {
         ToolbarItem::Menu => 232.0,
         ToolbarItem::Back | ToolbarItem::Forward | ToolbarItem::Downloads => 256.0,
+        ToolbarItem::BookmarksBar => BOOKMARKS_BAR_POPOVER_WIDTH_PX,
         ToolbarItem::TabStrip => TAB_STRIP_POPOVER_WIDTH_PX,
         ToolbarItem::Reload
         | ToolbarItem::AddressBar
@@ -94,6 +113,7 @@ pub fn toolbar_widget_popover_height(
             }
         }
         (ToolbarItem::Back | ToolbarItem::Forward | ToolbarItem::Downloads, _) => 126.0,
+        (ToolbarItem::BookmarksBar, _) => BOOKMARKS_BAR_POPOVER_BASE_HEIGHT_PX,
         (
             ToolbarItem::TabStrip,
             ToolbarWidgetSettingsState::TabStrip {
@@ -112,6 +132,11 @@ pub struct ToolbarWidgetPopoverView {
     item: ToolbarItem,
     settings: ToolbarWidgetSettingsState,
     logo_options_collapse: CollapseMotionState,
+    bookmarks_folder_open: bool,
+    bookmarks_folder_collapse: CollapseMotionState,
+    bookmarks_folder_scroll: ScrollHandle,
+    bookmarks_folder_smooth_scroll: SmoothScrollHandle,
+    animations_enabled: bool,
     motion: PopupWindowMotion,
     callbacks: ToolbarWidgetPopoverCallbacks,
 }
@@ -137,13 +162,19 @@ impl ToolbarWidgetPopoverView {
             settings,
             ToolbarWidgetSettingsState::Menu(cfg) if cfg.icon == MenuButtonIcon::Logo
         );
+        let now = Instant::now();
         Self {
             focus_handle: cx.focus_handle(),
             palette: *palette,
             language,
             item,
             settings,
-            logo_options_collapse: CollapseMotionState::new_fast(logo_open, Instant::now()),
+            logo_options_collapse: CollapseMotionState::new_fast(logo_open, now),
+            bookmarks_folder_open: false,
+            bookmarks_folder_collapse: CollapseMotionState::new_fast(false, now),
+            bookmarks_folder_scroll: ScrollHandle::new(),
+            bookmarks_folder_smooth_scroll: new_smooth_scroll_handle(),
+            animations_enabled,
             motion: PopupWindowMotion::new(
                 animations_enabled,
                 width_logical,
@@ -760,6 +791,490 @@ impl ToolbarWidgetPopoverView {
             ))
     }
 
+    fn bookmarks_folder_picker_target_height(&self) -> f32 {
+        let ToolbarWidgetSettingsState::BookmarksBar { ref folders, .. } = self.settings else {
+            return 0.0;
+        };
+        let rows = folders.len().clamp(1, BOOKMARKS_FOLDER_MAX_VISIBLE_ROWS);
+        let rows_f = vetra_core::num::usize_to_f32(rows);
+        rows_f * BOOKMARKS_FOLDER_ROW_HEIGHT_PX + BOOKMARKS_FOLDER_LIST_CHROME_PX
+    }
+
+    fn render_bookmarks_bar_display_group(
+        &self,
+        selected_mode: BookmarksBarDisplayMode,
+        accent: gpui::Hsla,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let p = self.palette;
+        let strings = self.language.strings();
+        let mut group = div()
+            .w_full()
+            .p(px(2.0))
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(lerp_hsla(p.popup_border, p.text_strong, 0.10))
+            .bg(lerp_hsla(p.popup_bg, p.text_strong, 0.04))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(2.0));
+        for candidate in BookmarksBarDisplayMode::ALL {
+            let selected = candidate == selected_mode;
+            let on_select = self.callbacks.set_bookmarks_bar_display.clone();
+            let opt_id = ElementId::Name(SharedString::from(format!(
+                "widget-bookmarks-display-{}",
+                candidate.config_key()
+            )));
+            let label = match candidate {
+                BookmarksBarDisplayMode::IconAndTitle => {
+                    strings.bookmarks_bar_display_icon_and_title
+                }
+                BookmarksBarDisplayMode::IconOnly => strings.bookmarks_bar_display_icon_only,
+            };
+            let on_click_opt = (!selected).then(|| {
+                cx.listener(move |this, _, _window, cx| {
+                    if !this.motion.can_accept_input() {
+                        return;
+                    }
+                    if let ToolbarWidgetSettingsState::BookmarksBar {
+                        ref mut display_mode,
+                        ..
+                    } = this.settings
+                    {
+                        *display_mode = candidate;
+                    }
+                    cx.notify();
+                    if let Some(ref cb) = on_select {
+                        let cb = cb.clone();
+                        this.motion.dispatch_live(move |cx| cb(candidate, cx), cx);
+                    }
+                })
+            });
+            group = group.child(
+                InteractiveMotion::new(opt_id.clone(), move |frame| {
+                    let hover_bg = p.popup_item_hover_bg.opacity(0.65 * frame.hover);
+                    let active_bg = p.accent_bg.opacity(0.24);
+                    let bg = lerp_hsla(hover_bg, active_bg, frame.active);
+                    let border = accent.opacity(0.75 * frame.active);
+                    let fg = lerp_hsla(
+                        lerp_hsla(p.text_muted, p.text_strong, frame.hover),
+                        p.text_strong,
+                        frame.active,
+                    );
+                    let opt_sel = format!("widget-bookmarks-display-{}", candidate.config_key());
+                    let mut el = div()
+                        .id(opt_id)
+                        .flex_1()
+                        .min_w_0()
+                        .h(px(26.0))
+                        .px(px(6.0))
+                        .rounded(px(4.0))
+                        .border_1()
+                        .border_color(border)
+                        .bg(bg)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(12.0))
+                        .line_height(px(16.0))
+                        .text_color(fg)
+                        .cursor_default()
+                        .child(div().min_w_0().truncate().child(UiLabel::new(label)));
+                    #[cfg(test)]
+                    {
+                        el = el.debug_selector(move || opt_sel.clone());
+                    }
+                    #[cfg(not(test))]
+                    let _ = opt_sel;
+                    if let Some(on_click) = on_click_opt {
+                        el = el.on_click(on_click);
+                    }
+                    el
+                })
+                .active(selected)
+                .pressable(false),
+            );
+        }
+        group
+    }
+
+    fn select_bookmarks_folder_option(&mut self, opt_id: BookmarkId, cx: &mut Context<Self>) {
+        if !self.motion.can_accept_input() {
+            return;
+        }
+        if let ToolbarWidgetSettingsState::BookmarksBar {
+            ref mut folder_id, ..
+        } = self.settings
+        {
+            *folder_id = opt_id;
+        }
+        self.bookmarks_folder_open = false;
+        cx.notify();
+        if let Some(ref cb) = self.callbacks.set_bookmarks_bar_folder {
+            let cb = cb.clone();
+            self.motion.dispatch_live(move |cx| cb(opt_id, cx), cx);
+        }
+    }
+
+    fn render_bookmarks_folder_option_row(
+        &self,
+        opt: &BookmarkFolderOption,
+        selected: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let p = self.palette;
+        let opt_id = opt.id;
+        let indent = vetra_core::num::usize_to_f32(opt.depth.min(6)) * 12.0;
+        let title = opt.title.clone();
+        let row_id = ElementId::Name(SharedString::from(format!(
+            "widget-bookmarks-folder-opt-{}",
+            opt_id.0
+        )));
+        let on_click = cx.listener(move |this, _, _window, cx| {
+            this.select_bookmarks_folder_option(opt_id, cx);
+        });
+        let opt_sel = format!("widget-bookmarks-folder-opt-{}", opt_id.0);
+        InteractiveMotion::new(row_id.clone(), move |frame| {
+            let hover_bg = p.popup_item_hover_bg.opacity(0.8 * frame.hover);
+            let active_bg = p.accent_bg.opacity(0.22);
+            let bg = apply_press_tint(
+                lerp_hsla(hover_bg, active_bg, frame.active),
+                frame.press * 0.6,
+            );
+            let fg = lerp_hsla(
+                lerp_hsla(p.text_primary, p.text_strong, frame.hover),
+                p.text_strong,
+                frame.active,
+            );
+            #[cfg_attr(
+                not(test),
+                expect(
+                    unused_mut,
+                    reason = "mutated only in #[cfg(test)] to attach debug selectors"
+                )
+            )]
+            let mut row = div()
+                .id(row_id)
+                .w_full()
+                .h(px(BOOKMARKS_FOLDER_ROW_HEIGHT_PX))
+                .pl(px(6.0 + indent))
+                .pr(px(6.0))
+                .rounded(px(5.0))
+                .bg(bg)
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .text_color(fg)
+                .cursor_default()
+                .on_click(on_click)
+                .child(
+                    div()
+                        .w(px(14.0))
+                        .h(px(14.0))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(p.text_muted)
+                        .child(VectorIcon::new(IconGlyph::Folder).size(13.0)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(12.0))
+                        .line_height(px(16.0))
+                        .truncate()
+                        .child(UiLabel::new(title)),
+                )
+                .when(selected, |el| {
+                    el.child(
+                        div()
+                            .w(px(14.0))
+                            .h(px(14.0))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_color(p.accent_border)
+                            .child(VectorIcon::new(IconGlyph::Check).size(12.0)),
+                    )
+                });
+            #[cfg(test)]
+            {
+                row = row.debug_selector(move || opt_sel.clone());
+            }
+            #[cfg(not(test))]
+            let _ = opt_sel;
+            row
+        })
+        .active(selected)
+    }
+
+    fn render_bookmarks_bar_folder_picker(
+        &self,
+        folder_id: BookmarkId,
+        folders: &[BookmarkFolderOption],
+        phase: f32,
+        content_opacity: f32,
+        target_height: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let p = self.palette;
+        let overlay = system_prefers_overlay_scrollbars();
+        let needs_scroll = folders.len() > BOOKMARKS_FOLDER_MAX_VISIBLE_ROWS;
+        let inner_max_h = (target_height - 6.0).max(BOOKMARKS_FOLDER_ROW_HEIGHT_PX);
+        let mut list = div()
+            .id("widget-bookmarks-folder-list")
+            .w_full()
+            .max_h(px(inner_max_h))
+            .overflow_y_scroll()
+            .track_scroll(&self.bookmarks_folder_scroll)
+            .p(px(3.0))
+            .when(needs_scroll && !overlay, |el| {
+                el.pr(px(FLUENT_SCROLLBAR_THICKNESS_PX + 3.0))
+            })
+            .flex()
+            .flex_col()
+            .gap(px(1.0));
+        for opt in folders {
+            list =
+                list.child(self.render_bookmarks_folder_option_row(opt, opt.id == folder_id, cx));
+        }
+
+        let current_h = (target_height * phase).max(0.0);
+        div()
+            .w_full()
+            .h(px(current_h))
+            .overflow_hidden()
+            .opacity(content_opacity)
+            .child(
+                div().w_full().pt(px(4.0)).child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(lerp_hsla(p.popup_border, p.text_strong, 0.10))
+                        .bg(lerp_hsla(p.popup_bg, p.text_strong, 0.035))
+                        .overflow_hidden()
+                        .child(list)
+                        .when(needs_scroll, |el| {
+                            el.child(
+                                VerticalScrollbar::new(
+                                    "widget-bookmarks-folder-scrollbar",
+                                    self.bookmarks_folder_scroll.clone(),
+                                )
+                                .smooth_scroll(self.bookmarks_folder_smooth_scroll.clone())
+                                .palette(p)
+                                .overlay(overlay),
+                            )
+                        }),
+                ),
+            )
+    }
+
+    fn render_bookmarks_folder_trigger(
+        &self,
+        selected_label: String,
+        accent: gpui::Hsla,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let p = self.palette;
+        let folder_open = self.bookmarks_folder_open;
+        let on_toggle_picker = cx.listener(|this, _, _window, cx| {
+            if !this.motion.can_accept_input() {
+                return;
+            }
+            this.bookmarks_folder_open = !this.bookmarks_folder_open;
+            cx.notify();
+        });
+        InteractiveMotion::new("widget-bookmarks-folder-trigger", move |frame| {
+            let base_bg = lerp_hsla(p.popup_bg, p.text_strong, 0.045);
+            let hover_bg = lerp_hsla(base_bg, p.popup_item_hover_bg, 0.65 * frame.hover);
+            let bg = apply_press_tint(hover_bg, frame.press * 0.5);
+            let border = lerp_hsla(
+                lerp_hsla(p.popup_border, p.text_strong, 0.12),
+                accent,
+                0.65 * frame.active,
+            );
+            #[cfg_attr(
+                not(test),
+                expect(
+                    unused_mut,
+                    reason = "mutated only in #[cfg(test)] to attach debug selectors"
+                )
+            )]
+            let mut trigger = div()
+                .id("widget-bookmarks-folder-trigger")
+                .w_full()
+                .h(px(28.0))
+                .px(px(8.0))
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(border)
+                .bg(bg)
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .text_color(p.text_strong)
+                .cursor_default()
+                .on_click(on_toggle_picker)
+                .child(
+                    div()
+                        .w(px(14.0))
+                        .h(px(14.0))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(p.text_muted)
+                        .child(VectorIcon::new(IconGlyph::Folder).size(13.0)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(12.0))
+                        .line_height(px(16.0))
+                        .truncate()
+                        .child(UiLabel::new(selected_label)),
+                )
+                .child(
+                    div()
+                        .w(px(14.0))
+                        .h(px(14.0))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(p.text_muted)
+                        .child(
+                            VectorIcon::new(if folder_open {
+                                IconGlyph::ChevronUp
+                            } else {
+                                IconGlyph::ChevronDown
+                            })
+                            .size(13.0),
+                        ),
+                );
+            #[cfg(test)]
+            {
+                trigger = trigger.debug_selector(|| "widget-bookmarks-folder-trigger".to_string());
+            }
+            trigger
+        })
+        .active(folder_open)
+    }
+
+    fn render_bookmarks_bar_settings(
+        &self,
+        accent: gpui::Hsla,
+        folder_frame: Option<crate::motion::CollapseFrame>,
+        folder_target_h: f32,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement> {
+        let ToolbarWidgetSettingsState::BookmarksBar {
+            folder_id,
+            ref folders,
+            display_mode,
+            hide_when_empty,
+        } = self.settings
+        else {
+            return None;
+        };
+        let p = self.palette;
+        let strings = self.language.strings();
+        let selected_label = folders.iter().find(|f| f.id == folder_id).map_or_else(
+            || strings.bookmarks_root_folder.to_string(),
+            |f| f.title.clone(),
+        );
+        let on_toggle_empty = self.callbacks.toggle_hide_when_empty.clone();
+        let on_hide_empty_click = cx.listener(move |this, _, _window, cx| {
+            if !this.motion.can_accept_input() {
+                return;
+            }
+            if let ToolbarWidgetSettingsState::BookmarksBar {
+                ref mut hide_when_empty,
+                ..
+            } = this.settings
+            {
+                *hide_when_empty = !*hide_when_empty;
+            }
+            cx.notify();
+            if let Some(ref cb) = on_toggle_empty {
+                let cb = cb.clone();
+                this.motion.dispatch_live(move |cx| cb(cx), cx);
+            }
+        });
+
+        let mut section = div().w_full().flex().flex_col().child(
+            div()
+                .w_full()
+                .px(px(6.0))
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .line_height(px(16.0))
+                        .text_color(p.text_muted)
+                        .child(UiLabel::new(strings.bookmarks_bar_widget_folder)),
+                )
+                .child(self.render_bookmarks_folder_trigger(selected_label, accent, cx)),
+        );
+        if let Some(frame) = folder_frame
+            && frame.should_render
+        {
+            section = section.child(div().w_full().px(px(6.0)).child(
+                self.render_bookmarks_bar_folder_picker(
+                    folder_id,
+                    folders,
+                    frame.phase,
+                    frame.content_opacity,
+                    folder_target_h,
+                    cx,
+                ),
+            ));
+        }
+        section = section
+            .child(
+                div()
+                    .w_full()
+                    .pt(px(8.0))
+                    .px(px(6.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .line_height(px(16.0))
+                            .text_color(p.text_muted)
+                            .child(UiLabel::new(strings.bookmarks_bar_widget_display)),
+                    )
+                    .child(self.render_bookmarks_bar_display_group(display_mode, accent, cx)),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .pt(px(8.0))
+                    .child(render_checkbox_setting_row(
+                        "widget-bookmarks-hide-empty-row",
+                        "widget-bookmarks-hide-empty",
+                        hide_when_empty,
+                        strings.bookmarks_bar_hide_when_empty,
+                        &p,
+                        on_hide_empty_click,
+                    )),
+            );
+        Some(section)
+    }
+
     fn render_tab_strip_settings(
         &self,
         accent: gpui::Hsla,
@@ -883,14 +1398,16 @@ impl ToolbarWidgetPopoverView {
                 },
             ))
     }
-}
-
-impl Render for ToolbarWidgetPopoverView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        sync_window_hover_state(window, cx);
-        let now = Instant::now();
-        let reduce_motion = cx.reduce_motion();
-
+    fn step_popover_collapse_animations(
+        &mut self,
+        now: Instant,
+        reduce_motion: bool,
+        window: &mut Window,
+    ) -> (
+        Option<crate::motion::CollapseFrame>,
+        Option<crate::motion::CollapseFrame>,
+        f32,
+    ) {
         let logo_collapse_frame = if let ToolbarWidgetSettingsState::Menu(cfg) = self.settings {
             let open = cfg.icon == MenuButtonIcon::Logo;
             let frame = self.logo_options_collapse.step(
@@ -909,6 +1426,45 @@ impl Render for ToolbarWidgetPopoverView {
         } else {
             None
         };
+
+        let bookmarks_folder_target_h = self.bookmarks_folder_picker_target_height();
+        let bookmarks_folder_frame = if matches!(
+            self.settings,
+            ToolbarWidgetSettingsState::BookmarksBar { .. }
+        ) {
+            let frame = self.bookmarks_folder_collapse.step(
+                self.bookmarks_folder_open,
+                Some(bookmarks_folder_target_h),
+                now,
+                reduce_motion,
+            );
+            let width = toolbar_widget_popover_width(self.item);
+            let current_h = (BOOKMARKS_BAR_POPOVER_BASE_HEIGHT_PX
+                + bookmarks_folder_target_h * frame.phase)
+                .round();
+            self.motion.set_logical_size(width, current_h);
+            if !frame.settled {
+                window.request_animation_frame();
+            }
+            Some(frame)
+        } else {
+            None
+        };
+        (
+            logo_collapse_frame,
+            bookmarks_folder_frame,
+            bookmarks_folder_target_h,
+        )
+    }
+}
+
+impl Render for ToolbarWidgetPopoverView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        sync_window_hover_state(window, cx);
+        let now = Instant::now();
+        let reduce_motion = !self.animations_enabled || cx.reduce_motion();
+        let (logo_collapse_frame, bookmarks_folder_frame, bookmarks_folder_target_h) =
+            self.step_popover_collapse_animations(now, reduce_motion, window);
 
         self.motion.step_motion(window, cx);
         let p = self.palette;
@@ -940,8 +1496,9 @@ impl Render for ToolbarWidgetPopoverView {
             .child(self.render_header(cx))
             .child(make_divider());
 
-        match self.settings {
+        match &self.settings {
             ToolbarWidgetSettingsState::Menu(cfg) => {
+                let cfg = *cfg;
                 content = content.child(self.render_menu_icon_picker(cfg, accent, cx));
                 if let Some(frame) = logo_collapse_frame
                     && frame.should_render
@@ -957,13 +1514,23 @@ impl Render for ToolbarWidgetPopoverView {
             }
             ToolbarWidgetSettingsState::NavHideWhenEmpty(checked) => {
                 content = content
-                    .child(self.render_hide_when_empty_row(false, checked, cx))
+                    .child(self.render_hide_when_empty_row(false, *checked, cx))
                     .child(make_divider());
             }
             ToolbarWidgetSettingsState::DownloadsHideWhenEmpty(checked) => {
                 content = content
-                    .child(self.render_hide_when_empty_row(true, checked, cx))
+                    .child(self.render_hide_when_empty_row(true, *checked, cx))
                     .child(make_divider());
+            }
+            ToolbarWidgetSettingsState::BookmarksBar { .. } => {
+                if let Some(section) = self.render_bookmarks_bar_settings(
+                    accent,
+                    bookmarks_folder_frame,
+                    bookmarks_folder_target_h,
+                    cx,
+                ) {
+                    content = content.child(section).child(make_divider());
+                }
             }
             ToolbarWidgetSettingsState::TabStrip { .. } => {
                 if let Some(section) = self.render_tab_strip_settings(accent, cx) {

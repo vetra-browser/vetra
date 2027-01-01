@@ -129,8 +129,8 @@ unsafe fn apply_popup_window_styles(
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GWL_EXSTYLE, GWL_STYLE, GWLP_HWNDPARENT, GetWindowLongPtrW, HWND_NOTOPMOST, IsWindow,
-        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowLongPtrW, SetWindowPos, WS_BORDER,
-        WS_CAPTION, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SetWindowLongPtrW, SetWindowPos,
+        WS_BORDER, WS_CAPTION, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
         WS_THICKFRAME,
     };
 
@@ -148,6 +148,24 @@ unsafe fn apply_popup_window_styles(
         let new_ex_style = compute_popup_ex_style(ex_style, kind);
         if new_ex_style != ex_style {
             let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex_style);
+        }
+
+        // Demote from `HWND_TOPMOST` BEFORE attaching `GWLP_HWNDPARENT` (and always pass
+        // `SWP_NOOWNERZORDER`): GPUI creates every `WindowKind::PopUp` with `WS_EX_TOPMOST`, and
+        // calling `SetWindowPos(owned, HWND_NOTOPMOST)` without `SWP_NOOWNERZORDER` after setting
+        // the owner lifts a background owner window to the top of the Z-order above the active one.
+        if !matches!(kind, PopupHwndKind::FramelessMenu)
+            && (ex_style & vetra_core::num::u32_to_isize(WS_EX_TOPMOST)) != 0
+        {
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_NOTOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER,
+            );
         }
 
         let owner_hwnd_raw = match kind {
@@ -171,20 +189,6 @@ unsafe fn apply_popup_window_styles(
                 ensure_clickthrough_popup_hwnd(hwnd);
             }
             PopupHwndKind::OwnedModalDialog { .. } => {}
-        }
-
-        if !matches!(kind, PopupHwndKind::FramelessMenu)
-            && (ex_style & vetra_core::num::u32_to_isize(WS_EX_TOPMOST)) != 0
-        {
-            let _ = SetWindowPos(
-                hwnd,
-                HWND_NOTOPMOST,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-            );
         }
 
         // Strip Windows 11's opaque `#454545` 1px outer DWM frame across all GPUI `WindowKind::PopUp`
@@ -747,19 +751,7 @@ pub(crate) fn move_drag_ghost_hwnd(
 
 pub(crate) fn hide_drag_ghost_hwnd(hwnd_raw: usize) {
     #[cfg(target_os = "windows")]
-    {
-        use windows_sys::Win32::Foundation::HWND;
-        use windows_sys::Win32::UI::WindowsAndMessaging::{IsWindow, SW_HIDE, ShowWindow};
-        if hwnd_raw == 0 {
-            return;
-        }
-        let hwnd = hwnd_raw as HWND;
-        unsafe {
-            if IsWindow(hwnd) != 0 {
-                let _ = ShowWindow(hwnd, SW_HIDE);
-            }
-        }
-    }
+    hide_popup_hwnd_noactivate(hwnd_raw);
     #[cfg(not(target_os = "windows"))]
     let _ = hwnd_raw;
 }
@@ -1408,6 +1400,85 @@ pub(crate) fn remove_gpui_window_cleanly(window: &mut gpui::Window) {
     let hwnd_raw = super::raw_window_hwnd_usize(window);
     quiesce_removed_gpui_hwnd(hwnd_raw);
     window.remove_window();
+}
+
+#[cfg(target_os = "windows")]
+fn hide_popup_hwnd_noactivate(hwnd_raw: usize) {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        IsWindow, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+        SetWindowPos,
+    };
+    if hwnd_raw == 0 {
+        return;
+    }
+    let hwnd = hwnd_raw as HWND;
+    unsafe {
+        if IsWindow(hwnd) != 0 {
+            let _ = SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_HIDEWINDOW,
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn detach_noactivate_popup_owner(hwnd_raw: usize) {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GWL_EXSTYLE, GWLP_HWNDPARENT, GetWindowLongPtrW, IsWindow, SetWindowLongPtrW,
+        WS_EX_NOACTIVATE,
+    };
+    if hwnd_raw == 0 {
+        return;
+    }
+    let hwnd = hwnd_raw as HWND;
+    unsafe {
+        if IsWindow(hwnd) == 0 {
+            return;
+        }
+        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        if (ex_style & vetra_core::num::u32_to_isize(WS_EX_NOACTIVATE)) != 0
+            && GetWindowLongPtrW(hwnd, GWLP_HWNDPARENT) != 0
+        {
+            let _ = SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, 0);
+        }
+    }
+}
+
+/// Quiesces and hides a GPUI popup `WindowHandle` immediately, then defers `Window::remove_window`
+/// by one foreground-executor turn so both:
+/// - any Windows AccessKit `WM_GETOBJECT` activation queued before `quiesce_removed_gpui_hwnd`
+///   drains against a still-registered `WindowId` instead of logging `window not found`, and
+/// - closing an auxiliary popup/overlay from inside another window's `render()` never mutates
+///   GPUI's dirty-window list mid-flush.
+pub(crate) fn remove_gpui_window_handle_cleanly<V: 'static>(
+    handle: gpui::WindowHandle<V>,
+    cx: &mut gpui::App,
+) {
+    let _ = handle.update(cx, |_, win, _| {
+        let hwnd_raw = super::raw_window_hwnd_usize(win);
+        if hwnd_raw != 0 {
+            quiesce_removed_gpui_hwnd(hwnd_raw);
+            #[cfg(target_os = "windows")]
+            {
+                detach_noactivate_popup_owner(hwnd_raw);
+                hide_popup_hwnd_noactivate(hwnd_raw);
+            }
+        }
+    });
+    cx.spawn(async move |cx| {
+        let _ = handle.update(cx, |_, win, _| {
+            win.remove_window();
+        });
+    })
+    .detach();
 }
 
 /// Marks a `WindowKind::PopUp` `HWND` as `WS_EX_NOACTIVATE` and overrides `gpui_platform_windows`'s

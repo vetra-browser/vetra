@@ -1,5 +1,6 @@
 mod address_suggestions;
 mod bookmarks;
+mod bookmarks_bar;
 mod customize;
 mod downloads;
 mod drag;
@@ -89,17 +90,18 @@ use crate::platform::{
     poll_client_cursor_logical, prepare_modal_exit_hwnds, prepare_tab_modal_exit_hwnds,
     present_dimming_scrim_hwnd_below, query_hwnd_client_logical_size, query_modal_scrim_geometry,
     quiesce_removed_gpui_hwnd, raise_window_below, raise_window_to_top_noactivate,
-    raw_window_hwnd_usize, remove_gpui_window_cleanly, request_system_window_move,
-    resize_popup_hwnd, restore_interactive_popup_hwnd_raw, restore_maximized_window_for_drag,
-    screen_point_to_client_logical, set_dimming_scrim_blocking, set_dimming_scrim_focus_target,
-    set_dimming_scrim_opacity_factor, set_window_cloaked, set_window_enabled,
+    raw_window_hwnd_usize, remove_gpui_window_cleanly, remove_gpui_window_handle_cleanly,
+    request_system_window_move, resize_popup_hwnd, restore_interactive_popup_hwnd_raw,
+    restore_maximized_window_for_drag, screen_point_to_client_logical, set_dimming_scrim_blocking,
+    set_dimming_scrim_focus_target, set_dimming_scrim_opacity_factor,
+    set_dimming_scrim_passthrough, set_window_cloaked, set_window_enabled,
     should_persist_window_bounds, show_and_focus_owned_modal_dialog_hwnd, show_file_in_os_folder,
     show_initial_window_at_z_order, show_noactivate_popup_hwnd, show_open_files_dialog_blocking,
     show_owned_tab_modal_dialog_hwnd, show_pick_folder_dialog_blocking,
     show_save_page_dialog_blocking, show_window_in_background_test_mode, sort_hwnds_by_z_order,
     spawn_detached_restart, stage_customize_overlay_sync, sync_popup_hwnd_rect,
-    update_non_minimized_windows, update_window_controls_hit_rect, was_menu_recently_closed,
-    write_image_to_clipboard,
+    toggle_window_maximized, update_non_minimized_windows, update_window_controls_hit_rect,
+    was_menu_recently_closed, write_image_to_clipboard,
 };
 #[cfg(test)]
 use crate::platform::{
@@ -177,11 +179,11 @@ use vetra_engine::{
 use crate::dialogs::{
     CLOSE_CONFIRM_DIALOG_HEIGHT, CLOSE_CONFIRM_DIALOG_WIDTH, CloseConfirmDialogView,
     CustomizePaletteLayout, CustomizeToolbarBarView, EmptyEdgeHintSnapshot,
-    EmptyEdgeHintsOverlayView, FULLSCREEN_TOAST_HEIGHT, FullscreenToastView, MENU_POPUP_HEIGHT,
-    MenuButtonIconConfig, MenuPopupView, ModalConfirmActionSpec, ModalConfirmPlacement,
-    ModalConfirmSpec, ModalOverlayDriver, NavHistoryDirection, NavHistoryMenuAction,
-    NavHistoryMenuEntry, NavHistoryMenuView, PageContextMenuView, PageSubmenuEvent, SubmenuEntry,
-    SubmenuItemSpec, SubmenuPopupView, TabContextAction, TabContextMenuFlags, TabContextMenuView,
+    EmptyEdgeHintsOverlayView, FULLSCREEN_TOAST_HEIGHT, FullscreenToastView, MenuButtonIconConfig,
+    MenuPopupView, ModalConfirmActionSpec, ModalConfirmPlacement, ModalConfirmSpec,
+    ModalOverlayDriver, NavHistoryDirection, NavHistoryMenuAction, NavHistoryMenuEntry,
+    NavHistoryMenuView, PageContextMenuView, PageSubmenuEvent, SubmenuEntry, SubmenuItemSpec,
+    SubmenuPopupView, TabContextAction, TabContextMenuFlags, TabContextMenuView,
     TabMoveWindowTarget, TabSubmenuEvent, ToolbarContextMenuKind, ToolbarContextMenuView,
     ToolbarDragGhostView, ToolbarPanelMenuSpec, ToolbarReloadActionSpec,
     ToolbarWidgetPopoverCallbacks, ToolbarWidgetPopoverView, ToolbarWidgetSettingsState,
@@ -1171,6 +1173,7 @@ struct VetraWindow {
     blocked_popups: BlockedPopupsUiState,
     page_zoom: PageZoomPopupUiState,
     bookmark_popup: BookmarkPopupUiState,
+    bookmarks_bar: bookmarks_bar::BookmarksBarUiState,
     site_info: SiteInfoUiState,
     chrome_tooltip: ChromeTooltipState,
     pending_adopt_transfer_tab: Rc<Cell<Option<TabId>>>,
@@ -1348,6 +1351,7 @@ impl VetraWindow {
             blocked_popups: BlockedPopupsUiState::default(),
             page_zoom: PageZoomPopupUiState::default(),
             bookmark_popup: BookmarkPopupUiState::default(),
+            bookmarks_bar: bookmarks_bar::BookmarksBarUiState::default(),
             site_info: SiteInfoUiState::default(),
             chrome_tooltip: ChromeTooltipState::default(),
             pending_adopt_transfer_tab: Rc::new(Cell::new(init.pending_adopt_id)),

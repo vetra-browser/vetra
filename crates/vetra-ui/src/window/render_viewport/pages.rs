@@ -1,3 +1,4 @@
+use super::super::customize::{CustomizeScrimPrepaintSync, CustomizeViewportScrimInput};
 use super::super::*;
 
 struct ViewportAttachContext {
@@ -7,11 +8,61 @@ struct ViewportAttachContext {
     pending_adopt_transfer_tab: Rc<Cell<Option<TabId>>>,
     startup_load_queue: Rc<RefCell<StartupLoadQueue>>,
     last_viewport: Rc<RefCell<ViewportRect>>,
+    latest_viewport_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    customize_scrim_sync: Option<CustomizeScrimPrepaintSync>,
     viewport_guard: Rc<RefCell<ViewportTransitionGuard>>,
     pending_paint_flush: Arc<AtomicBool>,
     active_tab: Option<vetra_core::Tab>,
     initial_active_web_tab: Option<(TabId, String)>,
     initial_chrome_claims_focus: bool,
+}
+
+fn sync_customize_scrim_from_prepaint_bounds(
+    sync: &CustomizeScrimPrepaintSync,
+    bounds: Bounds<Pixels>,
+    window: &Window,
+    cx: &App,
+) {
+    let scale = window.scale_factor();
+    let owner_hwnd_raw = if sync.owner_hwnd_raw != 0 {
+        sync.owner_hwnd_raw
+    } else {
+        raw_window_hwnd_usize(window)
+    };
+    let viewport_size = query_hwnd_client_logical_size(owner_hwnd_raw, scale)
+        .unwrap_or_else(|| window.viewport_size());
+    let scrim_geom = VetraWindow::compute_customize_scrim_geometry_for_viewport_bounds(
+        CustomizeViewportScrimInput {
+            owner_hwnd_raw,
+            window_bounds: window.bounds(),
+            viewport_size,
+            scale,
+            viewport_bounds: bounds,
+            startup_system_window_frame: sync.startup_system_window_frame,
+            is_fullscreen: sync.is_fullscreen || window.is_fullscreen(),
+        },
+    );
+    if sync.scrim_last_rect.get() == Some(scrim_geom) {
+        return;
+    }
+    sync.scrim_last_rect.set(Some(scrim_geom));
+    stage_customize_overlay_sync(StagedCustomizeOverlaySync {
+        owner_hwnd_raw,
+        bar_hwnd_raw: sync.bar_hwnd_raw,
+        bar_rect_px: None,
+        scrim_hwnd_raw: sync.scrim_hwnd_raw,
+        scrim_update: Some((scrim_geom, CUSTOMIZE_SCRIM_ALPHA, sync.scrim_factor)),
+        background_test: sync.background_test,
+    });
+    if !sync.overlay_sync_scheduled.replace(true) {
+        let flag = sync.overlay_sync_scheduled.clone();
+        cx.foreground_executor()
+            .spawn(async move {
+                flag.set(false);
+                flush_staged_customize_overlay_syncs();
+            })
+            .detach();
+    }
 }
 
 fn attach_engine_host_on_first_paint(
@@ -114,6 +165,8 @@ impl VetraWindow {
             pending_adopt_transfer_tab: self.pending_adopt_transfer_tab.clone(),
             startup_load_queue: self.startup_load_queue.clone(),
             last_viewport: self.last_viewport.clone(),
+            latest_viewport_bounds: self.chrome_metrics.latest_viewport_bounds.clone(),
+            customize_scrim_sync: self.build_customize_scrim_prepaint_sync(is_fullscreen),
             viewport_guard: self.viewport_guard.clone(),
             pending_paint_flush: self.pending_paint_flush.clone(),
             active_tab,
@@ -122,7 +175,7 @@ impl VetraWindow {
         };
 
         canvas(
-            move |bounds, window, _cx| {
+            move |bounds, window, cx| {
                 let scale = window.scale_factor();
                 let win_phys = window_physical_size(window);
                 let adj_top_logical = f32::from(bounds.origin.y) + cef_extra_reserve_logical;
@@ -140,6 +193,10 @@ impl VetraWindow {
                 };
                 if f32::from(bounds.size.width) < 2.0 || f32::from(bounds.size.height) < 2.0 {
                     return;
+                }
+                attach_ctx.latest_viewport_bounds.set(Some(bounds));
+                if let Some(ref scrim_sync) = attach_ctx.customize_scrim_sync {
+                    sync_customize_scrim_from_prepaint_bounds(scrim_sync, bounds, window, cx);
                 }
                 attach_ctx
                     .pending_paint_flush

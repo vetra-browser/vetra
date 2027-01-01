@@ -234,6 +234,8 @@ impl VetraWindow {
                     .content_smooth_scroll
                     .borrow()
                     .active
+                || self.chrome_metrics.left_hover_left_at.is_some()
+                || self.chrome_metrics.right_hover_left_at.is_some()
                 || self.tab_context_menu.closing_submenu_window.is_some()
                 || self.toolbar.closing_bar_window.is_some()
                 || self.close_confirm.closing_window.is_some()
@@ -371,9 +373,11 @@ impl VetraWindow {
             || should_show_nav_button(can_go_back, self.settings.hide_back_when_empty);
         let show_forward = self.toolbar.customize_active
             || should_show_nav_button(can_go_forward, self.settings.hide_forward_when_empty);
+        let show_bookmarks_bar = self.is_bookmarks_bar_currently_visible();
         let is_item_visible = |key: &ToolbarItemKey| match key.item {
             ToolbarItem::Back => show_back,
             ToolbarItem::Forward => show_forward,
+            ToolbarItem::BookmarksBar => show_bookmarks_bar,
             _ => true,
         };
         let snapshots: Vec<PanelSyncSnapshot> = self
@@ -585,6 +589,14 @@ impl VetraWindow {
         if let Some(bm) = self.bookmark_popup.window {
             let _ = bm.update(cx, |view, _win, cx| view.set_language(language, cx));
         }
+        for slot in &self.bookmarks_bar.menu_stack {
+            if let Some(win) = slot.window {
+                let _ = win.update(cx, |view, _win, cx| view.set_language(language, cx));
+            }
+        }
+        if let Some(ctx_menu) = self.bookmarks_bar.context_menu.window {
+            let _ = ctx_menu.update(cx, |view, _win, cx| view.set_language(language, cx));
+        }
         if let Some(fb) = self.find_bar.window {
             let _ = fb.update(cx, |view, _win, cx| view.set_language(language, cx));
         }
@@ -656,6 +668,18 @@ impl VetraWindow {
 
         if !should_reduce_motion(&loaded) && panels_changed {
             self.queue_toolbar_layout_sync_animations(&loaded);
+        }
+        if panels_changed {
+            for next_panel in &loaded.panels {
+                let prev_auto_hide = self
+                    .settings
+                    .panel_by_id(&next_panel.id)
+                    .map(|(_, p)| p.auto_hide);
+                if prev_auto_hide != Some(next_panel.auto_hide) {
+                    self.state
+                        .set_panel_visible(&next_panel.id, !next_panel.auto_hide);
+                }
+            }
         }
         self.settings = loaded;
         self.state.unload_policy =
@@ -729,6 +753,14 @@ impl VetraWindow {
         }
         if let Some(bm) = self.bookmark_popup.window {
             let _ = bm.update(cx, |view, _win, cx| view.set_language(language, cx));
+        }
+        for slot in &self.bookmarks_bar.menu_stack {
+            if let Some(win) = slot.window {
+                let _ = win.update(cx, |view, _win, cx| view.set_language(language, cx));
+            }
+        }
+        if let Some(ctx_menu) = self.bookmarks_bar.context_menu.window {
+            let _ = ctx_menu.update(cx, |view, _win, cx| view.set_language(language, cx));
         }
         if let Some(fb) = self.find_bar.window {
             let _ = fb.update(cx, |view, _win, cx| view.set_language(language, cx));

@@ -28,6 +28,7 @@ pub const BOOKMARK_POPUP_GAP_BELOW_BAR_PX: f32 = 6.0;
 pub const BOOKMARK_POPUP_SLIDE_OFFSET_PX: f32 = 8.0;
 
 const BOOKMARK_POPUP_BASE_HEIGHT_PX: f32 = 294.0;
+const BOOKMARK_FOLDER_POPUP_BASE_HEIGHT_PX: f32 = 228.0;
 const FOLDER_PICKER_ROW_HEIGHT_PX: f32 = 28.0;
 const FOLDER_PICKER_MAX_VISIBLE_ROWS: usize = 5;
 const FOLDER_PICKER_CHROME_PX: f32 = 10.0;
@@ -36,14 +37,25 @@ const ERROR_ROW_HEIGHT_PX: f32 = 22.0;
 const DRAWER_SPRING_MS: u32 = 145;
 const HEIGHT_SETTLE_EPSILON: f32 = 0.35;
 
+#[cfg(test)]
 #[must_use]
 pub const fn bookmark_popup_base_height() -> f32 {
     BOOKMARK_POPUP_BASE_HEIGHT_PX
 }
 
+#[must_use]
+pub const fn bookmark_popup_base_height_for(is_folder: bool) -> f32 {
+    if is_folder {
+        BOOKMARK_FOLDER_POPUP_BASE_HEIGHT_PX
+    } else {
+        BOOKMARK_POPUP_BASE_HEIGHT_PX
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BookmarkPopupSavePayload {
     pub existing_id: Option<BookmarkId>,
+    pub is_folder: bool,
     pub title: String,
     pub url: String,
     pub folder_id: BookmarkId,
@@ -69,6 +81,7 @@ pub struct BookmarkPopupOpenProps {
     pub palette: UiPalette,
     pub language: Language,
     pub existing_id: Option<BookmarkId>,
+    pub is_folder: bool,
     pub initial_title: String,
     pub initial_url: String,
     pub initial_folder_id: BookmarkId,
@@ -102,6 +115,7 @@ pub struct BookmarkPopupView {
     palette: UiPalette,
     language: Language,
     existing_id: Option<BookmarkId>,
+    is_folder: bool,
     title_input: TextInputController,
     url_input: TextInputController,
     new_folder_input: TextInputController,
@@ -168,11 +182,13 @@ impl BookmarkPopupView {
             PopupActivationState::Pending
         };
 
+        let base_h = bookmark_popup_base_height_for(props.is_folder);
         Self {
             focus_handle,
             palette: props.palette,
             language: props.language,
             existing_id: props.existing_id,
+            is_folder: props.is_folder,
             title_input,
             url_input,
             new_folder_input,
@@ -186,7 +202,7 @@ impl BookmarkPopupView {
             animations_enabled: props.animations_enabled,
             phase_motion: PopupMotionState::new(props.animations_enabled),
             height_spring: SpringState {
-                position: BOOKMARK_POPUP_BASE_HEIGHT_PX,
+                position: base_h,
                 velocity: 0.0,
             },
             last_motion_step: now,
@@ -255,7 +271,7 @@ impl BookmarkPopupView {
     }
 
     fn target_height_logical(&self) -> f32 {
-        let mut h = BOOKMARK_POPUP_BASE_HEIGHT_PX;
+        let mut h = bookmark_popup_base_height_for(self.is_folder);
         h += self.folder_picker_target_height();
         if self.drawer == BookmarkPopupDrawer::NewFolder {
             h += NEW_FOLDER_ROW_HEIGHT_PX;
@@ -346,6 +362,27 @@ impl BookmarkPopupView {
         if self.phase_motion.is_closing() {
             return;
         }
+        let title = self.title_input.input.text().trim().to_string();
+        if self.is_folder {
+            if title.is_empty() {
+                self.error_message = Some(SharedString::from(
+                    self.language.strings().bookmarks_error_empty_folder_name,
+                ));
+                self.set_active_field(ActiveField::Title, false);
+                cx.notify();
+                return;
+            }
+            let payload = BookmarkPopupSavePayload {
+                existing_id: self.existing_id,
+                is_folder: true,
+                title,
+                url: String::new(),
+                folder_id: self.selected_folder_id,
+            };
+            let on_save = self.callbacks.save.clone();
+            cx.defer(move |cx| on_save(payload, cx));
+            return;
+        }
         let raw_url = self.url_input.input.text().to_string();
         let Some(url) = normalize_bookmark_url_input(&raw_url) else {
             self.error_message = Some(SharedString::from(
@@ -355,9 +392,9 @@ impl BookmarkPopupView {
             cx.notify();
             return;
         };
-        let title = self.title_input.input.text().trim().to_string();
         let payload = BookmarkPopupSavePayload {
             existing_id: self.existing_id,
+            is_folder: false,
             title,
             url,
             folder_id: self.selected_folder_id,
@@ -393,7 +430,13 @@ impl BookmarkPopupView {
     }
 
     fn cycle_field(&mut self, backwards: bool) {
-        let order: &[ActiveField] = if self.drawer == BookmarkPopupDrawer::NewFolder {
+        let order: &[ActiveField] = if self.is_folder {
+            if self.drawer == BookmarkPopupDrawer::NewFolder {
+                &[ActiveField::Title, ActiveField::NewFolder]
+            } else {
+                &[ActiveField::Title]
+            }
+        } else if self.drawer == BookmarkPopupDrawer::NewFolder {
             &[ActiveField::Title, ActiveField::Url, ActiveField::NewFolder]
         } else {
             &[ActiveField::Title, ActiveField::Url]
@@ -925,10 +968,16 @@ impl BookmarkPopupView {
         let is_editing = self.existing_id.is_some();
         let primary_label = if is_editing {
             s.bookmarks_save_button
+        } else if self.is_folder {
+            s.bookmarks_create_button
         } else {
             s.bookmarks_add_button
         };
-        let url_empty = self.url_input.input.text().trim().is_empty();
+        let submit_disabled = if self.is_folder {
+            self.title_input.input.text().trim().is_empty()
+        } else {
+            self.url_input.input.text().trim().is_empty()
+        };
 
         div()
             .w_full()
@@ -968,7 +1017,7 @@ impl BookmarkPopupView {
                         Button::new("bookmark-popup-save-btn", primary_label)
                             .primary()
                             .size(ButtonSize::Md)
-                            .disabled(url_empty)
+                            .disabled(submit_disabled)
                             .palette(p)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.submit_bookmark(cx);
@@ -1097,10 +1146,16 @@ impl Render for BookmarkPopupView {
         let (phase, _current_h) = self.step_motion(window, cx);
         let p = self.palette;
         let s = self.language.strings();
-        let heading = if self.existing_id.is_some() {
-            s.bookmarks_edit_bookmark
+        let heading = match (self.is_folder, self.existing_id.is_some()) {
+            (true, true) => s.bookmarks_edit_folder,
+            (true, false) => s.bookmarks_new_folder,
+            (false, true) => s.bookmarks_edit_bookmark,
+            (false, false) => s.bookmarks_add_bookmark,
+        };
+        let title_placeholder = if self.is_folder {
+            s.bookmarks_field_folder_name_placeholder
         } else {
-            s.bookmarks_add_bookmark
+            s.bookmarks_field_name_placeholder
         };
         let has_err = self.error_message.is_some();
         let err_text = self.error_message.clone().unwrap_or_default();
@@ -1133,17 +1188,19 @@ impl Render for BookmarkPopupView {
             .child(self.render_labeled_field(
                 "bookmark-popup-title-input",
                 s.bookmarks_field_name,
-                s.bookmarks_field_name_placeholder,
+                title_placeholder,
                 ActiveField::Title,
                 cx,
             ))
-            .child(self.render_labeled_field(
-                "bookmark-popup-url-input",
-                s.bookmarks_field_url,
-                s.bookmarks_field_url_placeholder,
-                ActiveField::Url,
-                cx,
-            ))
+            .when(!self.is_folder, |el| {
+                el.child(self.render_labeled_field(
+                    "bookmark-popup-url-input",
+                    s.bookmarks_field_url,
+                    s.bookmarks_field_url_placeholder,
+                    ActiveField::Url,
+                    cx,
+                ))
+            })
             .child(
                 div()
                     .w_full()

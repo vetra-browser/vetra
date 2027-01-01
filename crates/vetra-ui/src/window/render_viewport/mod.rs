@@ -7,7 +7,9 @@ mod side_overlay;
 
 #[cfg(test)]
 pub(in crate::window) use side_overlay::side_hover_dwell_ready;
-pub(in crate::window) use side_overlay::{SidePanelOverlayFrameClip, SidePanelOverlayView};
+pub(in crate::window) use side_overlay::{
+    SidePanelOverlayFrameClip, SidePanelOverlayView, should_use_side_panel_overlay,
+};
 
 use super::render_chrome::{
     ChromePanelRenderOptions, SIDE_PANEL_COLLAPSED_WIDTH_PX, VerticalTabStripRenderOptions,
@@ -145,7 +147,9 @@ impl VetraWindow {
         self.nav_history.press_state = None;
         *self.nav_history.hold_task.borrow_mut() = None;
         *self.tab_strip.scroll_hold_task.borrow_mut() = None;
+        self.bookmarks_bar.suppress_next_click_anchor = None;
         self.finish_bookmark_drag(cx);
+        self.finish_bookmarks_bar_drag(cx);
         self.finish_toolbar_drag(cx);
     }
 
@@ -156,6 +160,30 @@ impl VetraWindow {
             .size_full()
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.is_any_popup_menu_open(cx) {
+                        this.dismiss_all_popup_menus(cx);
+                    }
+                }),
+            )
+            .on_mouse_down(
+                gpui::MouseButton::Right,
+                cx.listener(|this, _, _, cx| {
+                    if this.is_any_popup_menu_open(cx) {
+                        this.dismiss_all_popup_menus(cx);
+                    }
+                }),
+            )
+            .on_mouse_down(
+                gpui::MouseButton::Middle,
+                cx.listener(|this, _, _, cx| {
+                    if this.is_any_popup_menu_open(cx) {
+                        this.dismiss_all_popup_menus(cx);
+                    }
+                }),
+            )
             .on_mouse_move(cx.listener(Self::handle_mouse_move))
             .on_mouse_up(
                 gpui::MouseButton::Left,
@@ -168,11 +196,15 @@ impl VetraWindow {
                         cx.notify();
                     }
                     this.finish_bookmark_drag(cx);
+                    this.finish_bookmarks_bar_drag(cx);
                 }),
             )
             .on_mouse_up(
                 gpui::MouseButton::Middle,
-                cx.listener(|this, _, _, _| this.tab_context_menu.middle_pressed_tab = None),
+                cx.listener(|this, _, _, _| {
+                    this.tab_context_menu.middle_pressed_tab = None;
+                    this.bookmarks_bar.middle_pressed_bookmark = None;
+                }),
             )
             .on_mouse_up(
                 gpui::MouseButton::Right,
@@ -180,6 +212,7 @@ impl VetraWindow {
                     this.tab_context_menu.right_pressed_tab = None;
                     this.nav_history.right_pressed_nav = None;
                     this.toolbar.right_pressed_toolbar = false;
+                    this.bookmarks_bar.right_pressed_target = None;
                 }),
             )
             .on_drop(
@@ -245,6 +278,21 @@ impl VetraWindow {
     ) -> bool {
         let is_popup_window_tab_strip =
             self.is_popup_window && panel.items.contains(&ToolbarItem::TabStrip);
+        if super::bookmarks_bar::should_collapse_panel_for_hidden_bookmarks_bar(
+            panel,
+            self.toolbar.customize_active,
+            self.is_bookmarks_bar_currently_visible(),
+        ) {
+            return false;
+        }
+        if !self.toolbar.customize_active
+            && self
+                .chrome_metrics
+                .side_panels_collapsing_from_customize
+                .contains(&panel.id)
+        {
+            return false;
+        }
         let script_visible = self.state.is_panel_visible(&panel.id);
         let edge_hovered = if panel.auto_hide {
             match panel.edge {
@@ -260,6 +308,7 @@ impl VetraWindow {
                         self.chrome_metrics.pointer_near_left,
                         phase,
                         self.chrome_metrics.left_hover_entered_at,
+                        self.chrome_metrics.left_hover_left_at,
                         now,
                         any_popup_open,
                     )
@@ -274,6 +323,7 @@ impl VetraWindow {
                         self.chrome_metrics.pointer_near_right,
                         phase,
                         self.chrome_metrics.right_hover_entered_at,
+                        self.chrome_metrics.right_hover_left_at,
                         now,
                         any_popup_open,
                     )
@@ -304,17 +354,44 @@ impl VetraWindow {
         any_popup_open: bool,
         now: Instant,
     ) -> (Vec<(String, PanelEdge, bool)>, bool) {
+        let has_expanded_auto_hide_on_edge = |edge: PanelEdge| {
+            self.settings.panels.iter().any(|p| {
+                p.auto_hide
+                    && p.edge == edge
+                    && !self
+                        .chrome_metrics
+                        .side_panels_collapsing_from_customize
+                        .contains(&p.id)
+                    && self
+                        .chrome_metrics
+                        .panel_slides
+                        .get(&p.id)
+                        .is_some_and(|s| s.phase() > 0.005)
+            })
+        };
         if self.chrome_metrics.pointer_near_left {
             self.chrome_metrics.left_hover_entered_at.get_or_insert(now);
+            self.chrome_metrics.left_hover_left_at = None;
         } else {
             self.chrome_metrics.left_hover_entered_at = None;
+            if has_expanded_auto_hide_on_edge(PanelEdge::Left) {
+                self.chrome_metrics.left_hover_left_at.get_or_insert(now);
+            } else {
+                self.chrome_metrics.left_hover_left_at = None;
+            }
         }
         if self.chrome_metrics.pointer_near_right {
             self.chrome_metrics
                 .right_hover_entered_at
                 .get_or_insert(now);
+            self.chrome_metrics.right_hover_left_at = None;
         } else {
             self.chrome_metrics.right_hover_entered_at = None;
+            if has_expanded_auto_hide_on_edge(PanelEdge::Right) {
+                self.chrome_metrics.right_hover_left_at.get_or_insert(now);
+            } else {
+                self.chrome_metrics.right_hover_left_at = None;
+            }
         }
 
         let mut waiting_side_hover_dwell = false;
@@ -324,13 +401,32 @@ impl VetraWindow {
             .iter()
             .map(|p| {
                 let target_visible = self.is_panel_target_visible(p, any_popup_open, now);
-                if p.auto_hide && p.edge.is_vertical() && !target_visible && !any_popup_open {
-                    let hovered = if p.edge == PanelEdge::Left {
-                        self.chrome_metrics.pointer_near_left
+                if p.auto_hide
+                    && p.edge.is_vertical()
+                    && !self
+                        .chrome_metrics
+                        .side_panels_collapsing_from_customize
+                        .contains(&p.id)
+                {
+                    let (hovered, left_at) = if p.edge == PanelEdge::Left {
+                        (
+                            self.chrome_metrics.pointer_near_left,
+                            self.chrome_metrics.left_hover_left_at,
+                        )
                     } else {
-                        self.chrome_metrics.pointer_near_right
+                        (
+                            self.chrome_metrics.pointer_near_right,
+                            self.chrome_metrics.right_hover_left_at,
+                        )
                     };
-                    if hovered {
+                    if (!target_visible && !any_popup_open && hovered)
+                        || (target_visible
+                            && !hovered
+                            && left_at.is_some_and(|t| {
+                                now.saturating_duration_since(t)
+                                    < side_overlay::SIDE_PANEL_HOVER_COLLAPSE_DELAY
+                            }))
+                    {
                         waiting_side_hover_dwell = true;
                     }
                 }
@@ -426,9 +522,12 @@ impl VetraWindow {
         self.chrome_metrics
             .closing_panels
             .retain(|c| c.slide.should_render_panel());
+        self.prune_side_panels_collapsing_from_customize();
 
         self.chrome_metrics.panel_slides_initialized = true;
         self.chrome_metrics.prev_panel_layout = current_layout;
+
+        let all_rails_settled = self.step_side_panel_rail_slides(now, reduce_motion);
 
         let tab_panel_visible = self
             .settings
@@ -440,7 +539,109 @@ impl VetraWindow {
             .slide
             .set_target(tab_panel_visible, now, reduce_motion);
         let (_, tab_bar_settled) = self.tab_strip.slide.step(now, reduce_motion);
-        all_panels_settled && tab_bar_settled
+        all_panels_settled && all_rails_settled && tab_bar_settled
+    }
+
+    fn prune_side_panels_collapsing_from_customize(&mut self) {
+        self.chrome_metrics
+            .side_panels_collapsing_from_customize
+            .retain(|id| {
+                !self.toolbar.customize_active
+                    && self
+                        .settings
+                        .panels
+                        .iter()
+                        .any(|p| p.id == *id && p.edge.is_vertical() && p.auto_hide)
+                    && self
+                        .chrome_metrics
+                        .panel_slides
+                        .get(id)
+                        .is_some_and(|s| s.phase() > 0.005)
+            });
+    }
+
+    fn step_side_panel_rail_slides(&mut self, now: Instant, reduce_motion: bool) -> bool {
+        let customizing = self.toolbar.customize_active;
+        let bookmarks_bar_visible = self.is_bookmarks_bar_currently_visible();
+        let rail_targets: Vec<(String, bool)> = self
+            .settings
+            .panels
+            .iter()
+            .filter(|p| p.edge.is_vertical() && p.auto_hide)
+            .map(|p| {
+                let visible = !super::bookmarks_bar::should_collapse_panel_for_hidden_bookmarks_bar(
+                    p,
+                    customizing,
+                    bookmarks_bar_visible,
+                );
+                (p.id.clone(), visible)
+            })
+            .collect();
+        let active_ids: HashSet<&str> = rail_targets.iter().map(|(id, _)| id.as_str()).collect();
+        self.chrome_metrics
+            .panel_rail_slides
+            .retain(|id, _| active_ids.contains(id.as_str()));
+
+        let mut all_settled = true;
+        for (panel_id, target_visible) in rail_targets {
+            let slide = self
+                .chrome_metrics
+                .panel_rail_slides
+                .entry(panel_id)
+                .or_insert_with(|| {
+                    crate::motion::TabBarSlideState::new_with_dynamics(
+                        target_visible,
+                        crate::motion::PanelSlideDynamics::HorizontalBar,
+                        now,
+                    )
+                });
+            slide.set_target(target_visible, now, reduce_motion);
+            let (_, settled) = slide.step(now, reduce_motion);
+            if !settled {
+                all_settled = false;
+            }
+        }
+        all_settled
+    }
+
+    pub(super) fn is_side_panel_currently_rendered(
+        &self,
+        panel: &vetra_core::ChromePanelConfig,
+    ) -> bool {
+        if panel.auto_hide {
+            self.chrome_metrics
+                .panel_rail_slides
+                .get(&panel.id)
+                .is_none_or(crate::motion::TabBarSlideState::should_render_panel)
+        } else {
+            self.chrome_metrics
+                .panel_slides
+                .get(&panel.id)
+                .is_none_or(crate::motion::TabBarSlideState::should_render_panel)
+        }
+    }
+
+    fn step_slide_offset_map<K: Eq + std::hash::Hash>(
+        offsets: &mut HashMap<K, ToolbarSlideOffset>,
+        last_step: &mut Option<Instant>,
+        now: Instant,
+        reduce_motion: bool,
+        prune_settled: bool,
+    ) -> bool {
+        let dt = last_step.map_or(1.0 / 60.0, |prev| {
+            now.saturating_duration_since(prev).as_secs_f32()
+        });
+        let mut settled = true;
+        for state in offsets.values_mut() {
+            if !state.step(dt, reduce_motion) {
+                settled = false;
+            }
+        }
+        if prune_settled {
+            offsets.retain(|_, s| s.x.abs() >= 0.08 || s.vx.abs() >= 0.5);
+        }
+        *last_step = (!settled).then_some(now);
+        settled
     }
 
     fn step_chrome_frame_animations(
@@ -483,16 +684,13 @@ impl VetraWindow {
         if chrome_reveal_settled {
             self.fullscreen_ui.chrome_reveal_started_at = None;
         }
-        let toolbar_dt = self.toolbar.slide_last_step.map_or(1.0 / 60.0, |prev| {
-            now.saturating_duration_since(prev).as_secs_f32()
-        });
-        let mut toolbar_slides_settled = true;
-        for state in self.toolbar.slide_offsets.values_mut() {
-            if !state.step(toolbar_dt, reduce_motion) {
-                toolbar_slides_settled = false;
-            }
-        }
-        self.toolbar.slide_last_step = (!toolbar_slides_settled).then_some(now);
+        let toolbar_slides_settled = Self::step_slide_offset_map(
+            &mut self.toolbar.slide_offsets,
+            &mut self.toolbar.slide_last_step,
+            now,
+            reduce_motion,
+            false,
+        );
         let tab_slide_dt = self.tab_strip.slide_last_step.map_or(1.0 / 60.0, |prev| {
             now.saturating_duration_since(prev).as_secs_f32()
         });
@@ -506,25 +704,20 @@ impl VetraWindow {
             tab_slides_settled = false;
         }
         self.tab_strip.slide_last_step = (!tab_slides_settled).then_some(now);
-        let bookmark_slide_dt = self
-            .internal_pages
-            .bookmarks
-            .row_slide_last_step
-            .map_or(1.0 / 60.0, |prev| {
-                now.saturating_duration_since(prev).as_secs_f32()
-            });
-        let mut bookmark_slides_settled = true;
-        for state in self.internal_pages.bookmarks.row_slide_offsets.values_mut() {
-            if !state.step(bookmark_slide_dt, reduce_motion) {
-                bookmark_slides_settled = false;
-            }
-        }
-        self.internal_pages
-            .bookmarks
-            .row_slide_offsets
-            .retain(|_, s| s.x.abs() >= 0.08 || s.vx.abs() >= 0.5);
-        self.internal_pages.bookmarks.row_slide_last_step =
-            (!bookmark_slides_settled).then_some(now);
+        let bookmark_slides_settled = Self::step_slide_offset_map(
+            &mut self.internal_pages.bookmarks.row_slide_offsets,
+            &mut self.internal_pages.bookmarks.row_slide_last_step,
+            now,
+            reduce_motion,
+            true,
+        );
+        let bbar_slides_settled = Self::step_slide_offset_map(
+            &mut self.bookmarks_bar.slide_offsets,
+            &mut self.bookmarks_bar.slide_last_step,
+            now,
+            reduce_motion,
+            true,
+        );
         if !self.tab_strip.opening_tabs.is_empty()
             || !self.tab_strip.closing_tabs.is_empty()
             || !self.tab_strip.fade_ghosts.is_empty()
@@ -535,6 +728,7 @@ impl VetraWindow {
             || !toolbar_slides_settled
             || !tab_slides_settled
             || !bookmark_slides_settled
+            || !bbar_slides_settled
             || !self.toolbar.fade_ghosts.is_empty()
             || !self.toolbar.item_fade_in.is_empty()
             || self.toolbar.bar_height_animating
@@ -551,27 +745,49 @@ impl VetraWindow {
     fn wrap_panel_slide(
         panel_el: gpui::Stateful<gpui::Div>,
         edge: PanelEdge,
-        bar_h: f32,
+        extent: f32,
         phase: f32,
         settled: bool,
     ) -> AnyElement {
         if settled {
             return panel_el.into_any_element();
         }
-        let inner = match edge {
-            PanelEdge::Bottom => div().w_full().child(panel_el),
-            _ => div()
-                .w_full()
-                .mt(px(-bar_h * (1.0 - phase)))
-                .child(panel_el),
-        };
-        div()
-            .w_full()
-            .h(px((bar_h * phase).max(0.0)))
-            .overflow_hidden()
-            .opacity(phase)
-            .child(inner)
-            .into_any_element()
+        match edge {
+            PanelEdge::Left | PanelEdge::Right => {
+                let inner = match edge {
+                    PanelEdge::Right => div().h_full().flex_shrink_0().child(panel_el),
+                    _ => div()
+                        .h_full()
+                        .flex_shrink_0()
+                        .ml(px(-extent * (1.0 - phase)))
+                        .child(panel_el),
+                };
+                div()
+                    .w(px((extent * phase).max(0.0)))
+                    .h_full()
+                    .flex_shrink_0()
+                    .overflow_hidden()
+                    .opacity(phase)
+                    .child(inner)
+                    .into_any_element()
+            }
+            PanelEdge::Top | PanelEdge::Bottom => {
+                let inner = match edge {
+                    PanelEdge::Bottom => div().w_full().child(panel_el),
+                    _ => div()
+                        .w_full()
+                        .mt(px(-extent * (1.0 - phase)))
+                        .child(panel_el),
+                };
+                div()
+                    .w_full()
+                    .h(px((extent * phase).max(0.0)))
+                    .overflow_hidden()
+                    .opacity(phase)
+                    .child(inner)
+                    .into_any_element()
+            }
+        }
     }
 
     fn active_hovered_new_panel_slot(&self) -> Option<NewPanelDropSlot> {
@@ -1012,16 +1228,51 @@ impl VetraWindow {
                 corner_hit = Some((h, side));
             }
         }
+        let hwnd_raw = self.window_hwnd.load(Ordering::Relaxed);
         if let Some((h, side)) = corner_hit {
-            let sf = window.scale_factor();
+            let sf = window.scale_factor().max(0.5);
+            let controls_b = *self.chrome_metrics.window_controls_bounds.borrow();
+            let max_b = *self.chrome_metrics.window_controls_max_bounds.borrow();
+            let (eff_h_px, measured_bounds_px) = if let (Some(cb), Some(mb)) = (controls_b, max_b) {
+                let ctrl_left = if side == WindowControlsSide::Left {
+                    0
+                } else {
+                    vetra_core::num::f32_to_i32((f32::from(cb.origin.x) * sf).floor().max(0.0))
+                };
+                let ctrl_right = if side == WindowControlsSide::Right {
+                    i32::MAX
+                } else {
+                    vetra_core::num::f32_to_i32(
+                        (f32::from(cb.origin.x + cb.size.width) * sf)
+                            .ceil()
+                            .max(1.0),
+                    )
+                };
+                let max_left =
+                    vetra_core::num::f32_to_i32((f32::from(mb.origin.x) * sf).floor().max(0.0));
+                let max_right = vetra_core::num::f32_to_i32(
+                    (f32::from(mb.origin.x + mb.size.width) * sf)
+                        .ceil()
+                        .max(1.0),
+                );
+                let cb_bottom = f32::from(cb.origin.y + cb.size.height);
+                (
+                    cb_bottom.max(h).max(24.0) * sf,
+                    Some((ctrl_left, ctrl_right, max_left, max_right)),
+                )
+            } else {
+                (h.max(24.0) * sf, None)
+            };
             update_window_controls_hit_rect(
+                hwnd_raw,
                 true,
-                h.max(24.0) * sf,
+                eff_h_px,
                 WINDOW_CONTROL_BTN_WIDTH_PX * sf,
                 side == WindowControlsSide::Left,
+                measured_bounds_px,
             );
         } else {
-            update_window_controls_hit_rect(false, 0.0, 0.0, false);
+            update_window_controls_hit_rect(hwnd_raw, false, 0.0, 0.0, false, None);
         }
     }
 
@@ -1035,10 +1286,14 @@ impl VetraWindow {
         if !edge.is_vertical() {
             return (None, false, 1.0);
         }
+        let inline_customize_collapse = self
+            .chrome_metrics
+            .side_panels_collapsing_from_customize
+            .contains(&panel_cfg.id);
         if side_overlay::should_use_side_panel_overlay(
             edge,
             panel_cfg.auto_hide,
-            self.toolbar.customize_active,
+            self.toolbar.customize_active || inline_customize_collapse,
         ) {
             // Keep auto-hidden side panels at a fixed collapsed rail in the main window layout
             // while the expanded surface floats in `SidePanelOverlayView` above the web page,
@@ -1053,32 +1308,38 @@ impl VetraWindow {
         (Some(expanded_w), false, 1.0)
     }
 
-    fn render_single_edge_panel(
+    fn is_outermost_rendered_side_panel(&self, edge: PanelEdge, panel_idx: usize) -> bool {
+        if edge == PanelEdge::Left {
+            self.settings
+                .panels_on_edge(edge)
+                .filter(|(_, p)| self.is_side_panel_currently_rendered(p))
+                .last()
+                .is_some_and(|(idx, _)| idx == panel_idx)
+        } else if edge == PanelEdge::Right {
+            self.settings
+                .panels_on_edge(edge)
+                .find(|(_, p)| self.is_side_panel_currently_rendered(p))
+                .is_some_and(|(idx, _)| idx == panel_idx)
+        } else {
+            false
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "renders the tab strip widget for a panel with its layout and frame metrics"
+    )]
+    fn render_edge_panel_tab_strip(
         &self,
-        edge: PanelEdge,
-        panel_idx: usize,
-        is_topmost: bool,
+        panel_cfg: &vetra_core::ChromePanelConfig,
+        is_vertical: bool,
+        side_collapsed: bool,
+        expand_phase: f32,
         metrics: ChromeFrameMetrics,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let panel_cfg = self.settings.panels.get(panel_idx)?.clone();
-        let (phase, settled, should_render) = self
-            .chrome_metrics
-            .panel_slides
-            .get(&panel_cfg.id)
-            .map_or((1.0, true, true), |s| {
-                (s.phase(), s.is_settled(), s.should_render_panel())
-            });
-        let is_vertical = edge.is_vertical();
-        if !(should_render || is_vertical && panel_cfg.auto_hide) {
-            return None;
-        }
-        let expanded_w = f32::from(panel_cfg.resolved_width_px());
-        let (side_panel_width_px, side_collapsed, expand_phase) =
-            self.resolve_side_panel_layout_width(edge, &panel_cfg, phase, expanded_w);
-        let has_tab_strip = panel_cfg.items.contains(&ToolbarItem::TabStrip);
-        let tab_strip_el = has_tab_strip.then(|| {
+        panel_cfg.items.contains(&ToolbarItem::TabStrip).then(|| {
             if is_vertical {
                 self.render_vertical_tab_strip_widget(
                     &VerticalTabStripRenderOptions {
@@ -1103,7 +1364,56 @@ impl VetraWindow {
                     cx,
                 )
             }
-        });
+        })
+    }
+
+    fn render_single_edge_panel(
+        &self,
+        edge: PanelEdge,
+        panel_idx: usize,
+        is_topmost: bool,
+        metrics: ChromeFrameMetrics,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let panel_cfg = self.settings.panels.get(panel_idx)?.clone();
+        let (phase, settled, should_render) = self
+            .chrome_metrics
+            .panel_slides
+            .get(&panel_cfg.id)
+            .map_or((1.0, true, true), |s| {
+                (s.phase(), s.is_settled(), s.should_render_panel())
+            });
+        let is_vertical = edge.is_vertical();
+        let (rail_phase, rail_settled, rail_should_render) = if is_vertical && panel_cfg.auto_hide {
+            self.chrome_metrics
+                .panel_rail_slides
+                .get(&panel_cfg.id)
+                .map_or((1.0, true, true), |s| {
+                    (s.phase(), s.is_settled(), s.should_render_panel())
+                })
+        } else {
+            (1.0, true, true)
+        };
+        if is_vertical && panel_cfg.auto_hide {
+            if !rail_should_render {
+                return None;
+            }
+        } else if !should_render {
+            return None;
+        }
+        let expanded_w = f32::from(panel_cfg.resolved_width_px());
+        let (side_panel_width_px, side_collapsed, expand_phase) =
+            self.resolve_side_panel_layout_width(edge, &panel_cfg, phase, expanded_w);
+        let tab_strip_el = self.render_edge_panel_tab_strip(
+            &panel_cfg,
+            is_vertical,
+            side_collapsed,
+            expand_phase,
+            metrics,
+            window,
+            cx,
+        );
         let options = ChromePanelRenderOptions {
             is_topmost_visible_panel: is_topmost,
             panel_settled: settled,
@@ -1113,26 +1423,15 @@ impl VetraWindow {
             now: metrics.now,
             reduce_motion: metrics.reduce_motion,
         };
-        let is_outermost_side_panel = if edge == PanelEdge::Left {
-            self.settings
-                .panels_on_edge(edge)
-                .last()
-                .is_some_and(|(idx, _)| idx == panel_idx)
-        } else if edge == PanelEdge::Right {
-            self.settings
-                .panels_on_edge(edge)
-                .next()
-                .is_some_and(|(idx, _)| idx == panel_idx)
-        } else {
-            false
-        };
+        let is_outermost_side_panel = self.is_outermost_rendered_side_panel(edge, panel_idx);
         let mut panel_el = self.render_chrome_panel(panel_idx, tab_strip_el, &options, window, cx);
-        if Self::should_render_side_panel_resize_handle(
+        let allow_inner_resize = Self::should_render_side_panel_resize_handle(
             is_vertical,
             side_collapsed,
             self.is_any_chrome_drag_active(),
         ) && !is_outermost_side_panel
-        {
+            && (panel_cfg.auto_hide || (settled && phase > 0.95));
+        if allow_inner_resize {
             panel_el = panel_el.child(self.render_side_panel_resize_handle(
                 panel_cfg.id.clone(),
                 edge,
@@ -1141,18 +1440,29 @@ impl VetraWindow {
                 cx,
             ));
         }
-        if is_vertical {
-            Some(panel_el.into_any_element())
+        let (extent, slide_phase, slide_settled) = if is_vertical && panel_cfg.auto_hide {
+            (
+                side_panel_width_px.unwrap_or(SIDE_PANEL_COLLAPSED_WIDTH_PX),
+                rail_phase,
+                rail_settled,
+            )
+        } else if is_vertical {
+            (expanded_w, phase, settled)
         } else {
             let bar_h = self
                 .chrome_metrics
                 .panel_heights
                 .get(&panel_cfg.id)
                 .map_or(DEFAULT_URL_BAR_HEIGHT_PX, |c| c.get());
-            Some(Self::wrap_panel_slide(
-                panel_el, edge, bar_h, phase, settled,
-            ))
-        }
+            (bar_h, phase, settled)
+        };
+        Some(Self::wrap_panel_slide(
+            panel_el,
+            edge,
+            extent,
+            slide_phase,
+            slide_settled,
+        ))
     }
 
     fn build_edge_panels(
@@ -1552,6 +1862,7 @@ impl Render for VetraWindow {
             .w_full()
             .flex()
             .flex_row();
+        self.prepare_and_step_customize_scrim(visual_fullscreen, window, cx);
         if !visual_fullscreen
             && let Some(left_chrome) =
                 self.render_side_chrome_area(PanelEdge::Left, false, metrics, window, cx)
@@ -1594,7 +1905,11 @@ impl Render for VetraWindow {
         }
         if !visual_fullscreen {
             self.sync_customize_toolbar_bar_window(window, cx);
-        } else if self.toolbar.bar_window.is_some() || self.toolbar.bar_opening {
+        } else if self.toolbar.bar_window.is_some()
+            || self.toolbar.bar_opening
+            || self.toolbar.scrim_hwnd != 0
+            || self.toolbar.closing_scrim_cell.is_some()
+        {
             self.close_customize_toolbar_bar(cx);
         }
         self.sync_side_panel_overlays(visual_fullscreen, window, cx);

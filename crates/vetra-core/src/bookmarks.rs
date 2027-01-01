@@ -236,6 +236,15 @@ impl BookmarkStore {
     }
 
     #[must_use]
+    pub fn direct_bookmark_urls(&self, folder_id: BookmarkId) -> Vec<String> {
+        self.nodes
+            .iter()
+            .filter(|n| n.parent_id == folder_id)
+            .filter_map(|n| n.url().map(str::to_string))
+            .collect()
+    }
+
+    #[must_use]
     pub fn subfolders_of(&self, parent_id: BookmarkId) -> Vec<&BookmarkNode> {
         self.nodes
             .iter()
@@ -1061,5 +1070,33 @@ B\t3\t42\t10\t10\tOrphan\thttps://orphan.test
         for node in repaired.nodes() {
             assert_eq!(node.parent_id, BookmarkId::ROOT);
         }
+    }
+
+    #[test]
+    fn direct_bookmark_urls_returns_only_direct_bookmarks_in_order() {
+        let mut store = BookmarkStore::new();
+        let folder = store.add_folder(BookmarkId::ROOT, "Work", 1).unwrap();
+        let nested = store.add_folder(folder, "Nested", 2).unwrap();
+        store
+            .add_bookmark(folder, "A", "https://a.example", 3)
+            .unwrap();
+        store
+            .add_bookmark(nested, "Deep", "https://deep.example", 4)
+            .unwrap();
+        store
+            .add_bookmark(folder, "B", "https://b.example", 5)
+            .unwrap();
+
+        assert_eq!(
+            store.direct_bookmark_urls(folder),
+            vec![
+                "https://a.example".to_string(),
+                "https://b.example".to_string()
+            ]
+        );
+        assert_eq!(
+            store.direct_bookmark_urls(nested),
+            vec!["https://deep.example".to_string()]
+        );
     }
 }

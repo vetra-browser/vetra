@@ -1057,6 +1057,120 @@ fn window_control_pills_fit_hitbox_slots_with_equal_gaps_and_outer_margin() {
     assert_eq!(ml0, mr2);
 }
 
+#[test]
+fn panel_drag_and_double_click_zoom_apply_only_to_titlebar_panels() {
+    use super::super::render_chrome::panel_allows_window_drag_and_zoom;
+    use vetra_core::PanelEdge;
+
+    // Topmost visible horizontal bar (e.g. tab bar or URL bar when tabs moved to sidebar) allows it.
+    assert!(panel_allows_window_drag_and_zoom(
+        PanelEdge::Top,
+        true,
+        false
+    ));
+    assert!(panel_allows_window_drag_and_zoom(
+        PanelEdge::Top,
+        true,
+        true
+    ));
+    // Secondary top bars (such as Bookmarks Bar or URL bar below Tab Bar) do not maximize on double-click.
+    assert!(!panel_allows_window_drag_and_zoom(
+        PanelEdge::Top,
+        false,
+        false
+    ));
+    // Unless the user explicitly moved WindowControls onto that horizontal bar.
+    assert!(panel_allows_window_drag_and_zoom(
+        PanelEdge::Top,
+        false,
+        true
+    ));
+    assert!(panel_allows_window_drag_and_zoom(
+        PanelEdge::Bottom,
+        false,
+        true
+    ));
+    // Regular bottom and side panels never maximize on double-click.
+    assert!(!panel_allows_window_drag_and_zoom(
+        PanelEdge::Bottom,
+        false,
+        false
+    ));
+    assert!(!panel_allows_window_drag_and_zoom(
+        PanelEdge::Left,
+        false,
+        false
+    ));
+    assert!(!panel_allows_window_drag_and_zoom(
+        PanelEdge::Left,
+        false,
+        true
+    ));
+    assert!(!panel_allows_window_drag_and_zoom(
+        PanelEdge::Right,
+        false,
+        false
+    ));
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn window_controls_hit_test_is_per_hwnd_and_respects_measured_max_button_bounds() {
+    use crate::platform::{
+        hit_test_window_controls_from_client_rect, update_window_controls_hit_rect,
+    };
+
+    let hwnd_a = 0xDEAD_BEEF_usize;
+    let hwnd_b = 0xFEED_FACE_usize;
+
+    // Window A has WindowControls inset by 8px CSS padding-right on a 1000px client width:
+    // min=[854..900), max=[900..946), close=[946..992), extended to right edge (i32::MAX).
+    update_window_controls_hit_rect(
+        hwnd_a,
+        true,
+        40.0,
+        46.0,
+        false,
+        Some((854, i32::MAX, 900, 946)),
+    );
+    // Window B disables native hit-rect (e.g. entering Customize mode or having a full-height right panel).
+    update_window_controls_hit_rect(hwnd_b, false, 0.0, 0.0, false, None);
+
+    // Window B's update must not wipe Window A's hit-rect.
+    assert_eq!(
+        hit_test_window_controls_from_client_rect(hwnd_a, 870, 20, 1000),
+        Some(1)
+    );
+    assert_eq!(
+        hit_test_window_controls_from_client_rect(hwnd_a, 902, 20, 1000),
+        Some(9)
+    );
+    assert_eq!(
+        hit_test_window_controls_from_client_rect(hwnd_a, 945, 20, 1000),
+        Some(9)
+    );
+    assert_eq!(
+        hit_test_window_controls_from_client_rect(hwnd_a, 960, 20, 1000),
+        Some(1)
+    );
+    assert_eq!(
+        hit_test_window_controls_from_client_rect(hwnd_a, 998, 20, 1000),
+        Some(1)
+    );
+    assert_eq!(
+        hit_test_window_controls_from_client_rect(hwnd_a, 850, 20, 1000),
+        None
+    );
+    assert_eq!(
+        hit_test_window_controls_from_client_rect(hwnd_b, 920, 20, 1000),
+        None
+    );
+
+    // Clean up test entries.
+    update_window_controls_hit_rect(hwnd_a, false, 0.0, 0.0, false, None);
+    update_window_controls_hit_rect(hwnd_b, false, 0.0, 0.0, false, None);
+}
+
 #[gpui::test]
 fn separator_line_has_uniform_horizontal_and_vertical_gaps_between_toolbar_controls(
     cx: &mut gpui::TestAppContext,
@@ -1178,10 +1292,10 @@ fn palette_drag_retains_dragged_unique_item_until_drop_preventing_mid_drag_row_j
         full_height: false,
     }];
     let before = available_palette_items_with_active_drag(&panels, true, None);
-    assert_eq!(before.len(), 6);
+    assert_eq!(before.len(), 7);
 
     // Mid-drag: user drags `Menu` onto `#url-bar` (`placed = Some`), temporarily inserting `Menu`
-    // into `panels[0].items` for live toolbar preview. Palette item list MUST remain 6 items
+    // into `panels[0].items` for live toolbar preview. Palette item list MUST remain 7 items
     // (keeping `Menu` in its slot) so the palette window does not shift mid-drag.
     panels[0].items.push(ToolbarItem::Menu);
     let during_drag =
@@ -1190,7 +1304,7 @@ fn palette_drag_retains_dragged_unique_item_until_drop_preventing_mid_drag_row_j
 
     // Once mouse button is released (`active_palette_drag_item = None`), `Menu` leaves the palette.
     let after_drop = available_palette_items_with_active_drag(&panels, true, None);
-    assert_eq!(after_drop.len(), 5);
+    assert_eq!(after_drop.len(), 6);
     assert!(!after_drop.contains(&ToolbarItem::Menu));
 }
 

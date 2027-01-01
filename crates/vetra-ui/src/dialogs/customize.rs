@@ -12,9 +12,7 @@ use crate::motion::{
     ICON_SWAP_DURATION, InteractiveMotion, PopupMotionState, apply_press_tint, effects_fast_spring,
     lerp_hsla, m3_emphasized_decelerate,
 };
-use crate::platform::{
-    make_popup_hwnd_clickthrough, set_dimming_scrim_opacity_factor, set_dimming_scrim_passthrough,
-};
+use crate::platform::make_popup_hwnd_clickthrough;
 use crate::widgets::{
     AnimatedHorizontalReveal, AppIcon, Button, ButtonSize, ButtonVariant, Checkbox,
     FLUENT_SCROLLBAR_THICKNESS_PX, IconGlyph, SmoothScrollHandle, UiLabel, UiPalette, VectorIcon,
@@ -408,6 +406,7 @@ pub(crate) fn toolbar_item_label(item: ToolbarItem, language: Language) -> &'sta
         ToolbarItem::Forward => s.toolbar_item_forward,
         ToolbarItem::Reload => s.toolbar_item_reload,
         ToolbarItem::AddressBar => s.toolbar_item_address_bar,
+        ToolbarItem::BookmarksBar => s.toolbar_item_bookmarks_bar,
         ToolbarItem::History => s.toolbar_item_history,
         ToolbarItem::Downloads => s.toolbar_item_downloads,
         ToolbarItem::Menu => s.toolbar_item_menu,
@@ -425,6 +424,7 @@ pub(crate) fn toolbar_item_icon(item: ToolbarItem) -> IconGlyph {
         ToolbarItem::Forward => IconGlyph::ArrowRight,
         ToolbarItem::Reload => IconGlyph::RotateCw,
         ToolbarItem::AddressBar => IconGlyph::Search,
+        ToolbarItem::BookmarksBar => IconGlyph::Bookmark,
         ToolbarItem::History => IconGlyph::History,
         ToolbarItem::Downloads => IconGlyph::Download,
         ToolbarItem::Menu => IconGlyph::Menu,
@@ -469,9 +469,6 @@ pub struct CustomizeToolbarBarView {
     smooth_scroll: SmoothScrollHandle,
     motion: PopupMotionState,
     popup_hwnd: usize,
-    scrim_hwnd: usize,
-    background_test: bool,
-    last_synced_scrim_factor: Option<u8>,
     on_exit_complete: Option<CustomizeBarActionCallback>,
     on_start_drag: ToolbarDragCallback,
     on_undo: CustomizeBarActionCallback,
@@ -526,9 +523,6 @@ impl CustomizeToolbarBarView {
             // live popup presentation arms entrance motion via `begin_enter`.
             motion: PopupMotionState::new(false),
             popup_hwnd: 0,
-            scrim_hwnd: 0,
-            background_test: false,
-            last_synced_scrim_factor: None,
             on_exit_complete: None,
             on_start_drag,
             on_undo,
@@ -543,14 +537,10 @@ impl CustomizeToolbarBarView {
         &mut self,
         animations_enabled: bool,
         popup_hwnd: usize,
-        scrim_hwnd: usize,
         background_test: bool,
         cx: &mut Context<Self>,
     ) {
         self.popup_hwnd = popup_hwnd;
-        self.scrim_hwnd = scrim_hwnd;
-        self.background_test = background_test;
-        self.last_synced_scrim_factor = None;
         self.on_exit_complete = None;
         self.motion = PopupMotionState::new(animations_enabled && !background_test);
         self.motion.begin_enter(Instant::now());
@@ -559,38 +549,26 @@ impl CustomizeToolbarBarView {
 
     pub(crate) fn begin_exit(
         &mut self,
-        scrim_hwnd: usize,
         on_complete: CustomizeBarActionCallback,
         cx: &mut Context<Self>,
     ) -> bool {
         if self.motion.is_closing() {
             return true;
         }
-        if scrim_hwnd != 0 {
-            self.scrim_hwnd = scrim_hwnd;
-        }
         if self.popup_hwnd != 0 {
             make_popup_hwnd_clickthrough(self.popup_hwnd);
-        }
-        if self.scrim_hwnd != 0 {
-            set_dimming_scrim_passthrough(self.scrim_hwnd);
         }
         if !self.motion.begin_exit(Instant::now()) {
             on_complete(cx);
             return false;
         }
         self.on_exit_complete = Some(on_complete);
-        self.last_synced_scrim_factor = None;
         cx.notify();
         true
     }
 
     pub(crate) fn disarm_exit_callback(&mut self) {
         self.on_exit_complete = None;
-    }
-
-    pub(crate) fn current_scrim_factor(&self) -> u8 {
-        vetra_core::num::f32_to_u8((self.motion.opacity() * 255.0).round().clamp(0.0, 255.0))
     }
 
     pub fn set_needs_scroll(&mut self, needs_scroll: bool, cx: &mut Context<Self>) {
@@ -689,19 +667,6 @@ impl CustomizeToolbarBarView {
             cx.defer(move |app| done(app));
         }
         let panel_opacity = self.motion.opacity();
-        if self.scrim_hwnd != 0 && !self.background_test {
-            let factor =
-                vetra_core::num::f32_to_u8((panel_opacity * 255.0).round().clamp(0.0, 255.0));
-            if self.last_synced_scrim_factor != Some(factor) {
-                self.last_synced_scrim_factor = Some(factor);
-                let scrim = self.scrim_hwnd;
-                cx.foreground_executor()
-                    .spawn(async move {
-                        let _ = set_dimming_scrim_opacity_factor(scrim, factor, false);
-                    })
-                    .detach();
-            }
-        }
 
         let target_drop = if self.drop_hover { 1.0 } else { 0.0 };
         let drop_animating = if reduce_motion {
@@ -1237,7 +1202,9 @@ pub fn toolbar_drag_ghost_size_for(
         ToolbarItem::Separator => (16.0, 28.0),
         ToolbarItem::Spacer => (28.0, 28.0),
         ToolbarItem::FlexibleSpacer => (84.0, 28.0),
-        ToolbarItem::AddressBar | ToolbarItem::TabStrip => (148.0, 30.0),
+        ToolbarItem::AddressBar | ToolbarItem::TabStrip | ToolbarItem::BookmarksBar => {
+            (148.0, 30.0)
+        }
     }
 }
 
@@ -1350,7 +1317,7 @@ impl Render for ToolbarDragGhostView {
             ToolbarItem::FlexibleSpacer => {
                 render_spacer_drag_ghost(Some(icon), accent, bg, p.text_strong)
             }
-            ToolbarItem::AddressBar | ToolbarItem::TabStrip => {
+            ToolbarItem::AddressBar | ToolbarItem::TabStrip | ToolbarItem::BookmarksBar => {
                 let label = toolbar_item_label(self.item, self.language);
                 div()
                     .id("toolbar-drag-ghost")

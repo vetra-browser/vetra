@@ -58,6 +58,14 @@
     order: 2;
 }
 
+#bookmarks-bar {
+    display: flex;
+    flex-direction: row;
+    gap: 4px;
+    padding: 2px 8px 6px 8px;
+    order: 3;
+}
+
 .tab {
     display: flex;
     flex-direction: row;
@@ -97,6 +105,20 @@
 
 .nav-btn:hover {
     background: #2e3548;
+    color: #ffffff;
+}
+
+.bookmark-item {
+    padding: 3px 7px;
+    border-radius: 6px;
+    font-size: 12px;
+    color: #cbd2e1;
+    border: 1px solid transparent;
+    transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.bookmark-item:hover {
+    background: #2a3040;
     color: #ffffff;
 }
 
@@ -172,6 +194,15 @@
 
 .nav-btn.anonymous:hover {
     background: #3a2c56;
+    color: #ffffff;
+}
+
+.bookmark-item.anonymous {
+    color: #d7ceea;
+}
+
+.bookmark-item.anonymous:hover {
+    background: #36294f;
     color: #ffffff;
 }
 

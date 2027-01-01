@@ -2,7 +2,7 @@ use super::*;
 use crate::dialogs::{
     BOOKMARK_POPUP_GAP_BELOW_BAR_PX, BOOKMARK_POPUP_SLIDE_OFFSET_PX, BOOKMARK_POPUP_WIDTH_PX,
     BookmarkPopupCallbacks, BookmarkPopupOpenProps, BookmarkPopupSavePayload, BookmarkPopupView,
-    bookmark_popup_base_height,
+    bookmark_popup_base_height_for,
 };
 use crate::platform::is_hwnd_active_or_foreground;
 use vetra_core::{BookmarkId, BookmarkNode, BookmarkStore, is_bookmarkable_url};
@@ -541,6 +541,7 @@ impl VetraWindow {
             palette: self.ui_palette(),
             language: self.settings.language,
             existing_id,
+            is_folder: false,
             initial_title,
             initial_url,
             initial_folder_id,
@@ -574,19 +575,35 @@ impl VetraWindow {
         let Some((tab_url, tab_title)) = self.active_tab_bookmark_target() else {
             return;
         };
+        let open_props = self.resolve_bookmark_popup_initial_state(tab_url, tab_title);
+        self.open_bookmark_popup_with_props(open_props, None, window, cx);
+    }
+
+    pub(super) fn open_bookmark_popup_with_props(
+        &mut self,
+        open_props: BookmarkPopupOpenProps,
+        anchor_bounds_override: Option<Bounds<Pixels>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.dismiss_all_popup_menus(cx);
         if self.address.focused {
             self.address.blur();
             self.sync_engine_keyboard_focus_claim();
         }
 
-        let open_props = self.resolve_bookmark_popup_initial_state(tab_url, tab_title);
         let parent_bounds = window.bounds();
         let area_bounds = window.display(cx).map_or(parent_bounds, |d| d.bounds());
         let popup_w = BOOKMARK_POPUP_WIDTH_PX;
-        let popup_h = bookmark_popup_base_height();
-        let (anchor_left_logical, anchor_top_logical) =
-            self.compute_bookmark_popup_anchor(parent_bounds);
+        let popup_h = bookmark_popup_base_height_for(open_props.is_folder);
+        let (anchor_left_logical, anchor_top_logical) = if let Some(b) = anchor_bounds_override {
+            (
+                f32::from(b.origin.x),
+                f32::from(b.origin.y + b.size.height) + BOOKMARK_POPUP_GAP_BELOW_BAR_PX,
+            )
+        } else {
+            self.compute_bookmark_popup_anchor(parent_bounds)
+        };
 
         let (clamped_x, clamped_y) = clamp_context_menu_origin(
             f32::from(parent_bounds.origin.x) + anchor_left_logical,
@@ -603,7 +620,7 @@ impl VetraWindow {
             size(px(popup_w), px(popup_h)),
         );
 
-        let callbacks = Self::build_bookmark_popup_callbacks(window, cx);
+        let callbacks = self.build_bookmark_popup_callbacks(window, cx);
         let animations_enabled = self.settings.animations;
         let bg_test = is_background_test_mode();
 
@@ -636,6 +653,7 @@ impl VetraWindow {
             parent_scale,
             anchor_screen_px,
             (clamped_x, clamped_y),
+            popup_h,
             area_px,
             animations_enabled,
             bg_test,
@@ -684,6 +702,7 @@ impl VetraWindow {
     }
 
     fn build_bookmark_popup_callbacks(
+        &self,
         window: &Window,
         cx: &Context<Self>,
     ) -> BookmarkPopupCallbacks {
@@ -741,7 +760,7 @@ impl VetraWindow {
             .detach();
         });
 
-        let main_handle = Window::window_handle(window).downcast::<VetraWindow>();
+        let main_handle = self.resolve_main_window_handle(window);
         let on_shortcut = Rc::new(move |shortcut: String, app: &mut App| {
             let Some(h) = main_handle else {
                 return;
@@ -773,7 +792,16 @@ impl VetraWindow {
     ) {
         let now_ms = current_unix_ms();
         let created_id = self.mutate_bookmarks(cx, |store| {
-            if let Some(id) = payload.existing_id {
+            if payload.is_folder {
+                if let Some(id) = payload.existing_id {
+                    let _ = store.update_folder(id, &payload.title, payload.folder_id, now_ms);
+                    None
+                } else {
+                    store
+                        .add_folder(payload.folder_id, &payload.title, now_ms)
+                        .ok()
+                }
+            } else if let Some(id) = payload.existing_id {
                 let _ = store.update_bookmark(
                     id,
                     &payload.title,
@@ -805,13 +833,13 @@ impl VetraWindow {
         parent_scale: f32,
         anchor_screen_px: Option<(i32, i32)>,
         fallback_logical_origin: (f32, f32),
+        popup_h: f32,
         area_px: PopupAreaPx,
         animations_enabled: bool,
         bg_test: bool,
         cx: &mut Context<Self>,
     ) {
         let popup_w = BOOKMARK_POPUP_WIDTH_PX;
-        let popup_h = bookmark_popup_base_height();
         cx.spawn(async move |this, cx| match open_task.await {
             Ok(handle) => {
                 let (popup_hwnd, sf) = handle

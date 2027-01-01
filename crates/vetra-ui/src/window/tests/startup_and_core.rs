@@ -218,9 +218,30 @@ fn auto_hide_panel_stays_hidden_when_popup_opens_without_edge_hover() {
     // while preserving an already-expanded side panel during a popup opened from it.
     let t0 = Instant::now();
     let later = t0 + Duration::from_millis(250);
-    assert!(!side_hover_dwell_ready(true, 0.0, Some(t0), later, true,));
-    assert!(side_hover_dwell_ready(true, 0.0, Some(t0), later, false,));
-    assert!(side_hover_dwell_ready(true, 0.8, Some(t0), later, true,));
+    assert!(!side_hover_dwell_ready(
+        true,
+        0.0,
+        Some(t0),
+        None,
+        later,
+        true,
+    ));
+    assert!(side_hover_dwell_ready(
+        true,
+        0.0,
+        Some(t0),
+        None,
+        later,
+        false,
+    ));
+    assert!(side_hover_dwell_ready(
+        true,
+        0.8,
+        Some(t0),
+        None,
+        later,
+        true,
+    ));
 }
 
 #[test]
@@ -277,6 +298,7 @@ fn collects_script_and_builtin_intercepted_shortcuts() {
         "shift+f3",
         "ctrl+shift+g",
         "f11",
+        "ctrl+shift+b",
         "ctrl+,",
         "ctrl+1",
         "ctrl+9",
@@ -286,7 +308,7 @@ fn collects_script_and_builtin_intercepted_shortcuts() {
             "expected {expected} in intercepted shortcuts {shortcuts:?}"
         );
     }
-    for removed in ["ctrl+b", "ctrl+shift+b", "ctrl+shift+d"] {
+    for removed in ["ctrl+b", "ctrl+shift+d"] {
         assert!(
             !shortcuts.iter().any(|s| s == removed),
             "did not expect {removed} in default intercepted shortcuts {shortcuts:?}"

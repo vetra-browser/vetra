@@ -934,9 +934,27 @@ impl ChromePanelRenderCtx<'_> {
         } else {
             WindowControlsSide::Right
         };
-        let is_top_corner = is_topmost_visible_panel
-            && (item_state.item_idx == 0 || item_state.item_idx + 1 == panel_len);
-        let bounds_probe = self.make_bounds_probe(item_state.key, item_state.visual_dx, None);
+        let is_left_corner = item_state.item_idx == 0
+            && !self
+                .window_ref
+                .settings
+                .has_full_height_panel_on_edge(PanelEdge::Left);
+        let is_right_corner = item_state.item_idx + 1 == panel_len
+            && !self
+                .window_ref
+                .settings
+                .has_full_height_panel_on_edge(PanelEdge::Right);
+        let is_top_corner = is_topmost_visible_panel && (is_left_corner || is_right_corner);
+        let bounds_probe = self.make_bounds_probe(
+            item_state.key,
+            item_state.visual_dx,
+            Some(
+                self.window_ref
+                    .chrome_metrics
+                    .window_controls_bounds
+                    .clone(),
+            ),
+        );
         let handlers = self.make_toolbar_drag_handlers(item_state.item_idx, cx);
         let is_dragged = item_state.is_dragged;
         let item_customize_border = item_state.item_customize_border;

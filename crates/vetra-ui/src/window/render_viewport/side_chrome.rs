@@ -439,10 +439,18 @@ impl VetraWindow {
             || !self
                 .settings
                 .panels_on_edge(edge)
-                .any(|(_, p)| !p.full_height);
+                .any(|(_, p)| !p.full_height && self.is_side_panel_currently_rendered(p));
 
         let side_style = self.resolve_chrome_style(Some(css_id), &[]);
         let side_panels = self.build_edge_panels(edge, Some(full_height_only), metrics, window, cx);
+        if side_panels.is_empty() {
+            if owns_viewport_edge {
+                *edge_slot.borrow_mut() = None;
+                *real_slot.borrow_mut() = None;
+                *y_bounds_slot.borrow_mut() = None;
+            }
+            return None;
+        }
         let bounds_probe = Self::build_side_chrome_bounds_probe(
             edge,
             owns_viewport_edge,
@@ -541,19 +549,24 @@ impl VetraWindow {
         let outer_panel = if edge == PanelEdge::Left {
             self.settings
                 .panels_on_edge(edge)
-                .filter(|(_, p)| p.full_height == full_height_only)
+                .filter(|(_, p)| {
+                    p.full_height == full_height_only && self.is_side_panel_currently_rendered(p)
+                })
                 .last()
         } else {
-            self.settings
-                .panels_on_edge(edge)
-                .find(|(_, p)| p.full_height == full_height_only)
+            self.settings.panels_on_edge(edge).find(|(_, p)| {
+                p.full_height == full_height_only && self.is_side_panel_currently_rendered(p)
+            })
         };
         let (_, panel_cfg) = outer_panel?;
-        let phase = self
+        let (phase, settled) = self
             .chrome_metrics
             .panel_slides
             .get(&panel_cfg.id)
-            .map_or(1.0, crate::motion::TabBarSlideState::phase);
+            .map_or((1.0, true), |s| (s.phase(), s.is_settled()));
+        if !panel_cfg.auto_hide && (!settled || phase <= 0.95) {
+            return None;
+        }
         let side_collapsed =
             panel_cfg.auto_hide && (!self.toolbar.customize_active || phase < 0.15);
         let drag_active = self.is_any_chrome_drag_active();
