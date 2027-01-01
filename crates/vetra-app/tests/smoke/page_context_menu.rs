@@ -2,8 +2,8 @@
 use crate::common::{
     LocalHttpServer, SmokeWorkDir, VetraSession, assert_no_fatal_logs, click_popup_menu_item,
     find_all_gpui_window_hwnds, find_cef_widget_child_hwnd, find_live_gpui_window_hwnd,
-    find_secondary_gpui_window_hwnd, lock_live_smoke, post_right_click, pump_window_paint,
-    read_popup_menu_snapshot, read_window_title,
+    find_secondary_gpui_window_hwnd, lock_live_smoke_exclusive, post_right_click,
+    pump_window_paint, read_popup_menu_snapshot, read_window_title,
 };
 #[cfg(all(feature = "cef", target_os = "windows"))]
 use std::path::PathBuf;
@@ -761,7 +761,7 @@ impl PageCtxHarness<'_> {
 #[cfg(all(feature = "cef", target_os = "windows"))]
 #[test]
 fn page_context_menu_supports_open_link_submenu_image_save_stop_and_mhtml_export_in_cef() {
-    let _live_guard = lock_live_smoke();
+    let _live_guard = lock_live_smoke_exclusive();
     let state = PageCtxServerState::default();
     let mut server = state.start_server();
 
