@@ -374,6 +374,27 @@ impl VetraWindow {
             p.system_window_frame,
             p.is_fullscreen,
         );
+        let (target_left_px, target_top_px) = p.anchor_screen_px.unwrap_or((
+            vetra_core::num::f32_to_i32((p.popup_origin_logical.0 * sf).round()),
+            vetra_core::num::f32_to_i32(
+                ((p.popup_origin_logical.1 - p.y_slide_logical) * sf).round(),
+            ),
+        ));
+        let initial_y_px =
+            target_top_px + vetra_core::num::f32_to_i32((p.y_slide_logical * sf).round());
+        // Demote `popup_hwnd` from `WS_EX_TOPMOST` and attach `GWLP_HWNDPARENT` BEFORE presenting
+        // the dimming scrim beneath it so `SetWindowPos(scrim, popup)` never promotes the scrim
+        // into the topmost band.
+        configure_owned_modal_dialog_hwnd(
+            popup_hwnd,
+            p.parent_hwnd_raw,
+            target_left_px,
+            initial_y_px,
+            CLOSE_CONFIRM_DIALOG_WIDTH,
+            CLOSE_CONFIRM_DIALOG_HEIGHT,
+            sf,
+            bg_test,
+        );
         let scrim_hwnd = ensure_dimming_scrim_hwnd(0, p.parent_hwnd_raw, DimmingScrimInput::Block);
         set_dimming_scrim_focus_target(scrim_hwnd, popup_hwnd);
         let initial_scrim_factor = if p.reduce_motion { 255 } else { 0 };
@@ -383,24 +404,6 @@ impl VetraWindow {
             scrim_geom,
             MODAL_SCRIM_ALPHA,
             initial_scrim_factor,
-            bg_test,
-        );
-        let (target_left_px, target_top_px) = p.anchor_screen_px.unwrap_or((
-            vetra_core::num::f32_to_i32((p.popup_origin_logical.0 * sf).round()),
-            vetra_core::num::f32_to_i32(
-                ((p.popup_origin_logical.1 - p.y_slide_logical) * sf).round(),
-            ),
-        ));
-        let initial_y_px =
-            target_top_px + vetra_core::num::f32_to_i32((p.y_slide_logical * sf).round());
-        configure_owned_modal_dialog_hwnd(
-            popup_hwnd,
-            p.parent_hwnd_raw,
-            target_left_px,
-            initial_y_px,
-            CLOSE_CONFIRM_DIALOG_WIDTH,
-            CLOSE_CONFIRM_DIALOG_HEIGHT,
-            sf,
             bg_test,
         );
         (scrim_hwnd, target_left_px, target_top_px)

@@ -1090,6 +1090,20 @@ impl VetraWindow {
                     return;
                 }
 
+                let initial_y_px =
+                    target_top_px + vetra_core::num::f32_to_i32((y_slide_logical * sf).round());
+                // Demote `popup_hwnd` from `WS_EX_TOPMOST` and attach `GWLP_HWNDPARENT` BEFORE
+                // presenting the dimming scrim beneath it so the scrim never promotes to topmost.
+                configure_owned_modal_dialog_hwnd(
+                    popup_hwnd,
+                    parent_hwnd_raw,
+                    target_left_px,
+                    initial_y_px,
+                    metrics.width_px,
+                    metrics.height_px,
+                    sf,
+                    bg_test,
+                );
                 let scrim_hwnd =
                     ensure_dimming_scrim_hwnd(0, parent_hwnd_raw, DimmingScrimInput::Block);
                 set_dimming_scrim_focus_target(scrim_hwnd, popup_hwnd);
@@ -1100,18 +1114,6 @@ impl VetraWindow {
                     scrim_geom,
                     MODAL_SCRIM_ALPHA,
                     initial_scrim_factor,
-                    bg_test,
-                );
-                let initial_y_px =
-                    target_top_px + vetra_core::num::f32_to_i32((y_slide_logical * sf).round());
-                configure_owned_modal_dialog_hwnd(
-                    popup_hwnd,
-                    parent_hwnd_raw,
-                    target_left_px,
-                    initial_y_px,
-                    metrics.width_px,
-                    metrics.height_px,
-                    sf,
                     bg_test,
                 );
                 let _ = handle.update(cx, |view, win, cx| {

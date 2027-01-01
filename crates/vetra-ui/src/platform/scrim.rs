@@ -576,6 +576,17 @@ pub(crate) fn present_dimming_scrim_hwnd(
 }
 
 #[cfg(target_os = "windows")]
+unsafe fn is_hwnd_topmost(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GWL_EXSTYLE, GetWindowLongPtrW, WS_EX_TOPMOST,
+    };
+
+    unsafe {
+        (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & vetra_core::num::u32_to_isize(WS_EX_TOPMOST)) != 0
+    }
+}
+
+#[cfg(target_os = "windows")]
 unsafe fn resolve_scrim_insert_after_hwnd(
     scrim_hwnd: windows_sys::Win32::Foundation::HWND,
     explicit_above_raw: usize,
@@ -588,21 +599,27 @@ unsafe fn resolve_scrim_insert_after_hwnd(
     unsafe {
         if explicit_above_raw != 0 {
             let explicit = explicit_above_raw as HWND;
-            if explicit != scrim_hwnd && IsWindow(explicit) != 0 {
+            // Never insert `scrim_hwnd` after a `WS_EX_TOPMOST` window: Win32's `SetWindowPos`
+            // silently promotes any non-topmost window inserted beneath a topmost window into the
+            // topmost band, which would leave the blocking scrim stuck above every app and above
+            // the modal dialog once that dialog is demoted to non-topmost.
+            if explicit != scrim_hwnd && IsWindow(explicit) != 0 && !is_hwnd_topmost(explicit) {
                 return explicit;
             }
         }
         let owner = GetWindow(scrim_hwnd, GW_OWNER);
         if !owner.is_null() && IsWindow(owner) != 0 {
-            // Walk upward from `owner` to find the lowest visible owned overlay popup (such as
-            // `CustomizeToolbarBarView`, `JsDialogView`, or `ModalConfirmDialogView`), placing
-            // `scrim_hwnd` strictly beneath all visible owned overlays while still above `owner`.
+            // Walk upward from `owner` to find the lowest visible non-topmost owned overlay popup
+            // (such as `CustomizeToolbarBarView`, `JsDialogView`, or `ModalConfirmDialogView`),
+            // placing `scrim_hwnd` strictly beneath all visible owned overlays while still above
+            // `owner`.
             let mut cur = GetWindow(owner, GW_HWNDPREV);
             let mut steps = 0usize;
             while !cur.is_null() && steps < 256 {
                 if cur != scrim_hwnd
                     && GetWindow(cur, GW_OWNER) == owner
                     && IsWindowVisible(cur) != 0
+                    && !is_hwnd_topmost(cur)
                 {
                     return cur;
                 }
@@ -630,8 +647,8 @@ unsafe fn render_scrim_dib_and_present(
         CreateDIBSection, DIB_RGB_COLORS, DeleteObject, SelectObject,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowPos, ULW_ALPHA,
-        UpdateLayeredWindow,
+        HWND_NOTOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_SHOWWINDOW,
+        SetWindowPos, ULW_ALPHA, UpdateLayeredWindow,
     };
 
     unsafe {
@@ -693,6 +710,17 @@ unsafe fn render_scrim_dib_and_present(
                 &raw const blend,
                 ULW_ALPHA,
             );
+            if is_hwnd_topmost(hwnd) {
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_NOTOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER,
+                );
+            }
             let insert_after = resolve_scrim_insert_after_hwnd(hwnd, above_overlay_hwnd_raw);
             let _ = SetWindowPos(
                 hwnd,
@@ -701,7 +729,7 @@ unsafe fn render_scrim_dib_and_present(
                 0,
                 0,
                 0,
-                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER,
             );
             let _ = SelectObject(mem_dc, old_obj);
         }
@@ -925,6 +953,15 @@ pub(crate) fn set_dimming_scrim_opacity_factor(
         if scrim_hwnd_raw == 0 || background_test {
             return false;
         }
+        STAGED_CUSTOMIZE_OVERLAY_SYNCS.with(|cell| {
+            for item in cell.borrow_mut().iter_mut() {
+                if item.scrim_hwnd_raw == scrim_hwnd_raw
+                    && let Some((_, _, ref mut staged_factor)) = item.scrim_update
+                {
+                    *staged_factor = factor_alpha;
+                }
+            }
+        });
         let hwnd = scrim_hwnd_raw as HWND;
         unsafe {
             if IsWindow(hwnd) == 0 {
