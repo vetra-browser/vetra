@@ -1509,3 +1509,53 @@ fn address_url_reveal_springs_on_focus_and_blur_and_snaps_on_text_change() {
     assert_eq!(f_rm.color_t, 0.0);
     assert!(f_rm.settled);
 }
+
+#[test]
+fn folder_icon_morph_and_animated_phase_transition_smoothly_and_honor_reduce_motion() {
+    let closed = sample_folder_icon_morph(0.0);
+    assert!((closed.closed_opacity - 1.0).abs() < 1e-5);
+    assert!((closed.closed_scale - 1.0).abs() < 1e-5);
+    assert!(closed.open_opacity.abs() < 1e-5);
+    assert!(closed.chevron_rotation_rad.abs() < 1e-5);
+
+    let mid = sample_folder_icon_morph(0.5);
+    assert!((mid.closed_opacity - 0.5).abs() < 1e-5);
+    assert!((mid.open_opacity - 0.5).abs() < 1e-5);
+    assert!(mid.closed_scale < 1.0 && mid.open_scale < 1.0);
+    assert!((mid.chevron_rotation_rad - std::f32::consts::FRAC_PI_4).abs() < 1e-5);
+
+    let open = sample_folder_icon_morph(1.0);
+    assert!(open.closed_opacity.abs() < 1e-5);
+    assert!((open.open_opacity - 1.0).abs() < 1e-5);
+    assert!((open.open_scale - 1.0).abs() < 1e-5);
+    assert!((open.chevron_rotation_rad - std::f32::consts::FRAC_PI_2).abs() < 1e-5);
+
+    let mut t = Instant::now();
+    let mut st = AnimatedPhaseState::new(0.0, t);
+    let (p0, settled0) = st.step(0.0, Some(spatial_fast_spring()), t, false);
+    assert_eq!(p0, 0.0);
+    assert!(settled0);
+
+    t += Duration::from_millis(16);
+    let (p1, settled1) = st.step(1.0, Some(spatial_fast_spring()), t, false);
+    assert!(p1 > 0.05 && p1 < 0.95 && !settled1);
+
+    let mut p_end = p1;
+    let mut settled_end = false;
+    for _ in 0..30 {
+        t += Duration::from_millis(16);
+        let (p, s) = st.step(1.0, Some(spatial_fast_spring()), t, false);
+        p_end = p;
+        settled_end = s;
+        if s {
+            break;
+        }
+    }
+    assert_eq!(p_end, 1.0);
+    assert!(settled_end);
+
+    t += Duration::from_millis(16);
+    let (p_rm, settled_rm) = st.step(0.0, Some(spatial_fast_spring()), t, true);
+    assert_eq!(p_rm, 0.0);
+    assert!(settled_rm);
+}

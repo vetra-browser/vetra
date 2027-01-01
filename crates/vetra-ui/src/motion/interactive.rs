@@ -476,3 +476,145 @@ impl Element for InteractiveMotion {
         layout_state.inner.paint(window, cx);
     }
 }
+
+pub(crate) struct AnimatedPhaseState {
+    spring: SpringState,
+    was_animating: bool,
+    updated_at: Instant,
+}
+
+impl AnimatedPhaseState {
+    pub(crate) fn new(initial: f32, now: Instant) -> Self {
+        Self {
+            spring: SpringState {
+                position: initial,
+                velocity: 0.0,
+            },
+            was_animating: false,
+            updated_at: now,
+        }
+    }
+
+    pub(crate) fn step(
+        &mut self,
+        target: f32,
+        spring_cfg: Option<SpringConfig>,
+        now: Instant,
+        reduce_motion: bool,
+    ) -> (f32, bool) {
+        let raw_dt = now
+            .saturating_duration_since(self.updated_at)
+            .as_secs_f32()
+            .min(0.05);
+        let dt = if self.was_animating {
+            raw_dt
+        } else {
+            raw_dt.min(1.0 / 60.0)
+        };
+        self.updated_at = now;
+
+        let settled = step_channel(&mut self.spring, target, spring_cfg, dt, reduce_motion);
+        self.was_animating = !settled;
+        (self.spring.position.clamp(0.0, 1.0), settled)
+    }
+}
+
+/// Lightweight hitbox-free GPUI element wrapper driving a single `0.0..=1.0` physical spring
+/// (for chevron rotations, folder icon morphs, and similar disclosure indicators) with
+/// mid-flight velocity preservation and automatic `reduce_motion` support.
+#[must_use]
+pub struct AnimatedPhase {
+    id: ElementId,
+    target: f32,
+    spring: Option<SpringConfig>,
+    builder: Option<Box<dyn FnOnce(f32) -> AnyElement>>,
+}
+
+impl AnimatedPhase {
+    pub fn new<E: IntoElement + 'static>(
+        id: impl Into<ElementId>,
+        target: f32,
+        builder: impl FnOnce(f32) -> E + 'static,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            target: target.clamp(0.0, 1.0),
+            spring: Some(spatial_fast_spring()),
+            builder: Some(Box::new(move |phase| builder(phase).into_any_element())),
+        }
+    }
+
+    pub fn spring(mut self, spring: Option<SpringConfig>) -> Self {
+        self.spring = spring;
+        self
+    }
+}
+
+impl Element for AnimatedPhase {
+    type RequestLayoutState = AnyElement;
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        Some(self.id.clone())
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let reduce_motion = cx.reduce_motion();
+        let target = self.target;
+        let spring_cfg = self.spring;
+
+        window.with_element_state(
+            global_id.expect("AnimatedPhase has ElementId"),
+            |state, window| {
+                let now = Instant::now();
+                let mut state = state.unwrap_or_else(|| AnimatedPhaseState::new(target, now));
+                let (phase, settled) = state.step(target, spring_cfg, now, reduce_motion);
+                let builder = self
+                    .builder
+                    .take()
+                    .expect("AnimatedPhase::request_layout called once");
+                let mut inner = builder(phase);
+                let layout_id = inner.request_layout(window, cx);
+                if !settled {
+                    window.request_animation_frame();
+                }
+                ((layout_id, inner), state)
+            },
+        )
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        inner: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        inner.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        inner: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        inner.paint(window, cx);
+    }
+}

@@ -40,6 +40,31 @@ pub struct IconSwapSample {
     pub in_rotation_rad: f32,
 }
 
+/// Sampled transform/opacity channels for a folder disclosure row (`phase` in `0.0..=1.0`):
+/// clockwise `0..90 deg` chevron rotation and smooth `Folder` <-> `FolderOpen` cross-morph.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FolderIconMorphSample {
+    pub closed_opacity: f32,
+    pub closed_scale: f32,
+    pub open_opacity: f32,
+    pub open_scale: f32,
+    pub chevron_rotation_rad: f32,
+}
+
+/// Evaluates spring-driven channels for folder disclosure (`Folder` <-> `FolderOpen`
+/// plus `0..90 deg` clockwise chevron rotation).
+#[must_use]
+pub fn sample_folder_icon_morph(phase: f32) -> FolderIconMorphSample {
+    let t = phase.clamp(0.0, 1.0);
+    FolderIconMorphSample {
+        closed_opacity: 1.0 - t,
+        closed_scale: 1.0 - 0.16 * t,
+        open_opacity: t,
+        open_scale: 0.84 + 0.16 * t,
+        chevron_rotation_rad: t * std::f32::consts::FRAC_PI_2,
+    }
+}
+
 /// Evaluates overlapping outgoing/incoming channels for a directional icon morph.
 #[must_use]
 pub fn sample_icon_swap(t: f32, clockwise: bool) -> IconSwapSample {

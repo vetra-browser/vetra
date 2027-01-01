@@ -273,7 +273,52 @@ pub fn apply_hover(
 fn decl_border_color(decl: &StyleDeclaration) -> Option<Hsla> {
     decl.border_color
         .or_else(|| decl.border.map(|b| b.color))
+        .or_else(|| decl.border_top.map(|b| b.color))
+        .or_else(|| decl.border_right.map(|b| b.color))
+        .or_else(|| decl.border_bottom.map(|b| b.color))
+        .or_else(|| decl.border_left.map(|b| b.color))
         .map(to_hsla)
+}
+
+fn decl_border_side_widths(decl: &StyleDeclaration) -> (f32, f32, f32, f32) {
+    let base = decl.border.map_or(0.0, |b| b.width);
+    (
+        decl.border_top.map_or(base, |b| b.width),
+        decl.border_right.map_or(base, |b| b.width),
+        decl.border_bottom.map_or(base, |b| b.width),
+        decl.border_left.map_or(base, |b| b.width),
+    )
+}
+
+fn apply_stable_border_widths<E: Styled>(
+    mut el: E,
+    inactive: &StyleDeclaration,
+    active: Option<&StyleDeclaration>,
+) -> (E, bool) {
+    let (it, ir, ib, il) = decl_border_side_widths(inactive);
+    let (at, ar, ab, al) = active.map_or((0.0, 0.0, 0.0, 0.0), decl_border_side_widths);
+    let (t, r, b, l) = (it.max(at), ir.max(ar), ib.max(ab), il.max(al));
+    let has_border = t > 0.0 || r > 0.0 || b > 0.0 || l > 0.0;
+    if !has_border {
+        return (el, false);
+    }
+    if (t - r).abs() <= 1e-4 && (t - b).abs() <= 1e-4 && (t - l).abs() <= 1e-4 {
+        el = el.border(px(t));
+    } else {
+        if t > 0.0 {
+            el = el.border_t(px(t));
+        }
+        if r > 0.0 {
+            el = el.border_r(px(r));
+        }
+        if b > 0.0 {
+            el = el.border_b(px(b));
+        }
+        if l > 0.0 {
+            el = el.border_l(px(l));
+        }
+    }
+    (el, true)
 }
 
 fn press_shifted_background(bg: &Background, press_t: f32) -> Background {
@@ -417,7 +462,11 @@ pub fn apply_animated_interactive_style<E: Styled>(
         Some(act) if frame.active >= 0.5 => &act.base,
         _ => &inactive.base,
     };
-    let mut el = apply_style(el, layout_decl);
+    let (mut el, has_border) = apply_stable_border_widths(
+        apply_style(el, layout_decl),
+        &inactive.base,
+        active.map(|act| &act.base),
+    );
 
     let hover_t = frame.hover.clamp(0.0, 1.0);
     let press_t = frame.press.clamp(0.0, 1.0);
@@ -437,6 +486,8 @@ pub fn apply_animated_interactive_style<E: Styled>(
     }
     if let Some(bc) = resolve_blended_hsla(inactive, active, hover_t, active_t, decl_border_color) {
         el = el.border_color(bc);
+    } else if has_border {
+        el = el.border_color(gpui::transparent_black());
     }
 
     let base_op = layout_decl.opacity.unwrap_or(1.0);
@@ -497,5 +548,79 @@ mod tests {
         assert_eq!(active_menu.base.border, active_tab.base.border);
         assert_eq!(active_menu.base.padding, nav_base.padding);
         assert_eq!(active_menu.hover, StyleDeclaration::default());
+    }
+
+    #[test]
+    fn default_theme_bookmark_item_matches_active_border_width() {
+        let sheet = parse_stylesheet(include_str!("../../../assets/default_theme.css"))
+            .expect("parse default_theme.css");
+
+        for classes in [&["bookmark-item"][..], &["bookmark-item", "anonymous"][..]] {
+            let mut active_classes = classes.to_vec();
+            active_classes.push("active");
+            let inactive = resolve_interactive_style(&sheet, None, classes);
+            let active = resolve_interactive_style(&sheet, None, &active_classes);
+
+            let inactive_border = inactive
+                .base
+                .border
+                .expect("bookmark-item must reserve a resting border matching .active");
+            let active_border = active
+                .base
+                .border
+                .expect("bookmark-item.active must define a border");
+            assert_eq!(inactive_border.width, active_border.width);
+            assert_eq!(inactive_border.color.a, 0);
+        }
+    }
+
+    #[test]
+    fn apply_animated_interactive_style_keeps_border_widths_stable_when_only_active_has_border() {
+        let custom_css = r"
+            .bookmark-item { padding: 3px 7px; color: #cbd2e1; }
+            .active { background: #334066; color: #ffffff; border: 1px solid #4e64a3; }
+        ";
+        let sheet = parse_stylesheet(custom_css).expect("parse custom css");
+        let inactive = resolve_interactive_style(&sheet, None, &["bookmark-item"]);
+        let active = resolve_interactive_style(&sheet, None, &["bookmark-item", "active"]);
+
+        let eval = |active_phase: f32| {
+            let frame = MotionFrame {
+                active: active_phase,
+                ..Default::default()
+            };
+            apply_animated_interactive_style(
+                gpui::StyleRefinement::default(),
+                &inactive,
+                Some(&active),
+                frame,
+            )
+        };
+
+        let at_0 = eval(0.0);
+        let at_quarter = eval(0.25);
+        let at_half = eval(0.5);
+        let at_1 = eval(1.0);
+
+        let expected_widths = gpui::EdgesRefinement {
+            top: Some(px(1.0).into()),
+            right: Some(px(1.0).into()),
+            bottom: Some(px(1.0).into()),
+            left: Some(px(1.0).into()),
+        };
+        assert_eq!(at_0.border_widths, expected_widths);
+        assert_eq!(at_quarter.border_widths, expected_widths);
+        assert_eq!(at_half.border_widths, expected_widths);
+        assert_eq!(at_1.border_widths, expected_widths);
+        assert_eq!(at_0.border_color, Some(gpui::transparent_black()));
+        assert!(
+            at_quarter
+                .border_color
+                .is_some_and(|c| c.a > 0.1 && c.a < 0.5)
+        );
+        assert_eq!(
+            at_1.border_color,
+            Some(to_hsla(Color::rgb(0x4e, 0x64, 0xa3)))
+        );
     }
 }
