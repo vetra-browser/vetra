@@ -8,9 +8,8 @@ use crate::platform::configure_owned_floating_panel_hwnd;
 
 pub(in crate::window) const SIDE_PANEL_OVERLAY_SHADOW_PAD_PX: f32 = 24.0;
 const SIDE_PANEL_OVERLAY_SHADOW_CASTER_WIDTH_PX: f32 = 48.0;
-pub(in crate::window) const SIDE_PANEL_HOVER_EXPAND_DELAY: Duration = Duration::from_millis(100);
-pub(in crate::window) const SIDE_PANEL_HOVER_COLLAPSE_DELAY: Duration =
-    SIDE_PANEL_HOVER_EXPAND_DELAY;
+pub(in crate::window) const SIDE_PANEL_HOVER_EXPAND_DELAY: Duration = Duration::from_millis(150);
+pub(in crate::window) const SIDE_PANEL_HOVER_COLLAPSE_DELAY: Duration = Duration::from_millis(300);
 const WINDOW_CORNER_RADIUS_LOGICAL_PX: f32 = 8.0;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -1407,7 +1406,7 @@ mod tests {
     #[test]
     fn side_hover_dwell_filters_brief_pass_through_and_keeps_mid_flight_reopen() {
         let t0 = Instant::now();
-        // Brief pass over collapsed rail (< 100ms) must not start expanding.
+        // Brief pass over collapsed rail (< 150ms) must not start expanding.
         assert!(!side_hover_dwell_ready(
             true,
             0.0,
@@ -1421,10 +1420,10 @@ mod tests {
             0.0,
             Some(t0),
             None,
-            t0 + Duration::from_millis(60),
+            t0 + Duration::from_millis(100),
             false
         ));
-        // Once cursor rests for >= 100ms, panel opens.
+        // Once cursor rests for >= 150ms, panel opens.
         assert!(side_hover_dwell_ready(
             true,
             0.0,
@@ -1442,16 +1441,16 @@ mod tests {
             t0,
             false
         ));
-        // Leaving keeps the open panel up for the symmetric collapse dwell pause (< 100ms).
+        // Leaving keeps the open panel up for the collapse dwell pause (< 300ms).
         assert!(side_hover_dwell_ready(
             false,
             1.0,
             None,
             Some(t0),
-            t0 + Duration::from_millis(60),
+            t0 + Duration::from_millis(250),
             false
         ));
-        // Once the collapse dwell pause elapses (>= 100ms), panel collapses.
+        // Once the collapse dwell pause elapses (>= 300ms), panel collapses.
         assert!(!side_hover_dwell_ready(
             false,
             1.0,
