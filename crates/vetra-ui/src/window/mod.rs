@@ -67,14 +67,13 @@ use zoom::PageZoomPopupUiState;
 
 use crate::platform::{
     CUSTOMIZE_SCRIM_ALPHA, ClientCursorPoll, DimmingScrimInput, HighResTimerGuard,
-    MODAL_SCRIM_ALPHA, ModalScrimGeometry, OpenFileDialogStrings, SavePageDialogStrings,
-    StagedCustomizeOverlaySync, activate_browser_window, align_popup_hwnd_origin_for_anchor,
+    MODAL_SCRIM_ALPHA, ModalScrimGeometry, SavePageDialogStrings, StagedCustomizeOverlaySync,
+    activate_browser_window, align_popup_hwnd_origin_for_anchor,
     align_popup_hwnd_origin_for_cursor, any_mouse_button_down, apply_anonymous_window_privacy,
     apply_background_test_window_fullscreen, apply_hidden_test_window_bounds, apply_window_z_order,
     bring_restarted_window_to_front, capture_cursor_screen_pos,
     clear_staged_customize_overlay_sync, client_point_to_screen_px,
-    compute_customize_scrim_geometry, compute_customize_scrim_geometry_4_edges,
-    configure_drag_ghost_hwnd, configure_edge_hints_overlay_hwnd,
+    compute_customize_scrim_geometry, configure_drag_ghost_hwnd,
     configure_frameless_popup_menu_hwnd_hidden, configure_owned_floating_panel_hwnd_hidden,
     configure_owned_modal_dialog_hwnd, destroy_dimming_scrim_hwnd, ensure_dimming_scrim_hwnd,
     ensure_initial_window_maximized, ensure_initial_window_minimized,
@@ -93,10 +92,9 @@ use crate::platform::{
     raw_window_hwnd_usize, remove_gpui_window_cleanly, remove_gpui_window_handle_cleanly,
     request_system_window_move, resize_popup_hwnd, restore_interactive_popup_hwnd_raw,
     restore_maximized_window_for_drag, screen_point_to_client_logical, set_dimming_scrim_blocking,
-    set_dimming_scrim_focus_target, set_dimming_scrim_opacity_factor,
-    set_dimming_scrim_passthrough, set_window_cloaked, set_window_enabled,
-    should_persist_window_bounds, show_and_focus_owned_modal_dialog_hwnd, show_file_in_os_folder,
-    show_initial_window_at_z_order, show_noactivate_popup_hwnd, show_open_files_dialog_blocking,
+    set_dimming_scrim_focus_target, set_dimming_scrim_opacity_factor, set_window_cloaked,
+    set_window_enabled, should_persist_window_bounds, show_and_focus_owned_modal_dialog_hwnd,
+    show_file_in_os_folder, show_initial_window_at_z_order, show_noactivate_popup_hwnd,
     show_owned_tab_modal_dialog_hwnd, show_pick_folder_dialog_blocking,
     show_save_page_dialog_blocking, show_window_in_background_test_mode, sort_hwnds_by_z_order,
     spawn_detached_restart, stage_customize_overlay_sync, sync_popup_hwnd_rect,
@@ -105,8 +103,8 @@ use crate::platform::{
 };
 #[cfg(test)]
 use crate::platform::{
-    configure_owned_floating_panel_hwnd, present_dimming_scrim_hwnd,
-    present_dimming_scrim_hwnd_with_factor,
+    compute_customize_scrim_geometry_4_edges, configure_owned_floating_panel_hwnd,
+    present_dimming_scrim_hwnd, present_dimming_scrim_hwnd_with_factor,
 };
 use crate::tab_layout::{
     DetachedDragHoverRaise, TabBarLayout, TabBarLayoutInput, TabDragState, TabSwitchCtx,
@@ -124,17 +122,19 @@ use crate::text_input::{TextInputController, TextInputKeyOutcome};
 use crate::toolbar_drag::{
     ChromePanel, CrossfadeGhost, NewPanelDropSlot, PANEL_SEAM_DRAG_MIN_DY_PX, PaletteDragState,
     TOOLBAR_CROSSFADE_DURATION, TOOLBAR_DRAG_THRESHOLD_PX, ToolbarDragDropTarget, ToolbarDragState,
-    ToolbarFadeGhost, ToolbarItemKey, ToolbarSlideOffset, available_palette_items_with_active_drag,
-    collect_panel_seam_positions, compute_toolbar_insert_index_by_key,
-    compute_toolbar_reorder_by_key, compute_toolbar_sync_slide_deltas,
-    detect_single_moved_strip_item, detect_single_moved_toolbar_item, global_panel_keys_for,
+    ToolbarFadeGhost, ToolbarItemKey, ToolbarSlideOffset, collect_panel_seam_positions,
+    compute_toolbar_insert_index_by_key, compute_toolbar_reorder_by_key,
+    compute_toolbar_sync_slide_deltas, detect_single_moved_toolbar_item, global_panel_keys_for,
     hit_test_panel_seam_slot_2d, is_redundant_new_panel_slot, is_toolbar_layout_default,
     predict_toolbar_panel_sync_lefts, predict_toolbar_slot_lefts_by_key,
     resolve_toolbar_drag_drop_target, resolve_toolbar_item_resting_x, toolbar_crossfade_progress,
     toolbar_customize_pulse,
 };
 #[cfg(test)]
-use crate::toolbar_drag::{available_palette_items, hit_test_panel_seam_slot};
+use crate::toolbar_drag::{
+    available_palette_items, available_palette_items_with_active_drag,
+    detect_single_moved_strip_item, hit_test_panel_seam_slot,
+};
 use crate::window_placement::{
     BrowserWindowOptionsSpec, DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, PreFullscreenGeometry,
     ResolvedInitialWindow, ViewportTransitionGuard, browser_window_options,
@@ -166,10 +166,10 @@ use vetra_core::{
     FaviconCache, HistoryEntryId, HistoryRetention, IdleUnloadTimeout, InternalPage, Language,
     MAX_CLOSED_TABS, PanelEdge, SavedSession, SavedWindowPlacement, SavedWindowSession,
     ScriptEngine, ScriptLogLevel, ShortcutAction, ShortcutBindings, SitePermissions, StyleSheet,
-    Tab, TabAudioIconPosition, TabHistoryDeltaPlan, TabHistoryItem, TabId, TabLifecycle,
-    TabUrlNavPlan, ToolbarItem, UnloadPolicy, WindowControlsSide, civil_datetime_from_unix_ms,
-    format_shortcut, format_wall_time, format_zoom_percent, is_recordable_history_url,
-    map_key_to_us_qwerty, normalize_url, normalize_url_with_search_engines, parse_stylesheet,
+    Tab, TabAudioIconPosition, TabHistoryItem, TabId, TabLifecycle, ToolbarItem, UnloadPolicy,
+    WindowControlsSide, civil_datetime_from_unix_ms, format_shortcut, format_wall_time,
+    format_zoom_percent, is_recordable_history_url, map_key_to_us_qwerty, normalize_url,
+    normalize_url_with_search_engines, parse_stylesheet,
 };
 use vetra_engine::{
     EngineEvent, EngineHostId, HostEngine, OpenTabDisposition, PumpWakeSignal, ViewportRect,
@@ -178,27 +178,22 @@ use vetra_engine::{
 
 use crate::dialogs::{
     CLOSE_CONFIRM_DIALOG_HEIGHT, CLOSE_CONFIRM_DIALOG_WIDTH, CloseConfirmDialogView,
-    CustomizePaletteLayout, CustomizeToolbarBarView, EmptyEdgeHintSnapshot,
-    EmptyEdgeHintsOverlayView, FULLSCREEN_TOAST_HEIGHT, FullscreenToastView, MenuButtonIconConfig,
-    MenuPopupView, ModalConfirmActionSpec, ModalConfirmPlacement, ModalConfirmSpec,
-    ModalOverlayDriver, NavHistoryDirection, NavHistoryMenuAction, NavHistoryMenuEntry,
-    NavHistoryMenuView, PageContextMenuView, PageSubmenuEvent, SubmenuEntry, SubmenuItemSpec,
-    SubmenuPopupView, TabContextAction, TabContextMenuFlags, TabContextMenuView,
-    TabMoveWindowTarget, TabSubmenuEvent, ToolbarContextMenuKind, ToolbarContextMenuView,
-    ToolbarDragGhostView, ToolbarPanelMenuSpec, ToolbarReloadActionSpec,
-    ToolbarWidgetPopoverCallbacks, ToolbarWidgetPopoverView, ToolbarWidgetSettingsState,
-    WIDGET_POPOVER_GAP_BELOW_ITEM_PX, clamp_context_menu_origin, clamp_submenu_origin,
-    compute_customize_palette_layout, compute_modal_confirm_layout,
+    FULLSCREEN_TOAST_HEIGHT, FullscreenToastView, MenuButtonIconConfig, ModalConfirmActionSpec,
+    ModalConfirmPlacement, ModalConfirmSpec, ModalOverlayDriver, NavHistoryDirection,
+    PageContextMenuView, PageSubmenuEvent, SubmenuEntry, SubmenuItemSpec, SubmenuPopupView,
+    TabContextAction, ToolbarDragGhostView, ToolbarWidgetPopoverView, ToolbarWidgetSettingsState,
+    clamp_context_menu_origin, clamp_submenu_origin, compute_modal_confirm_layout,
     compute_nav_history_menu_height, fullscreen_toast_copy, measure_fullscreen_toast_width,
-    measure_main_menu_width, measure_nav_history_menu_width, measure_page_context_menu_width,
-    measure_submenu_popup_width, measure_tab_context_menu_width,
-    measure_toolbar_context_menu_width, page_context_menu_submenu_row_top_y, page_zoom_icon_glyph,
-    render_menu_button_content, render_static_menu_button_content,
-    resolve_page_context_menu_box_size, resolve_page_menu_shortcut_hints,
-    resolve_tab_context_menu_flags, resolve_tab_context_menu_hints, resolve_tab_move_submenu_hints,
-    submenu_popup_height, tab_context_menu_height, tab_context_menu_move_row_top_y,
-    toolbar_context_menu_height, toolbar_drag_ghost_size_for, toolbar_item_icon,
-    toolbar_widget_popover_height, toolbar_widget_popover_width,
+    measure_nav_history_menu_width, measure_page_context_menu_width, measure_submenu_popup_width,
+    page_context_menu_submenu_row_top_y, page_zoom_icon_glyph, render_menu_button_content,
+    render_static_menu_button_content, resolve_page_context_menu_box_size,
+    resolve_page_menu_shortcut_hints, resolve_tab_context_menu_hints,
+    resolve_tab_move_submenu_hints, submenu_popup_height, toolbar_drag_ghost_size_for,
+    toolbar_item_icon,
+};
+#[cfg(test)]
+use crate::dialogs::{
+    ToolbarContextMenuKind, toolbar_context_menu_height, toolbar_widget_popover_height,
 };
 use crate::fullscreen_anim;
 use crate::fullscreen_anim::{
@@ -227,10 +222,9 @@ use crate::style_bridge::{
 };
 use crate::widgets::{
     AnimatedHorizontalReveal, BoundsProbe, ButtonVariant, IconGlyph, LinkClickDisposition,
-    MenuItemSubtitle, MenuItemSubtitleLeading, ResolvedLinkClick, SelectState, SmoothScrollHandle,
-    TabStripScrollOverlay, UiLabel, UiPalette, VectorIcon, keyboard_scroll_target_top,
-    new_smooth_scroll_handle, resolve_optical_baseline_delta, sync_window_hover_state,
-    system_prefers_overlay_scrollbars,
+    ResolvedLinkClick, SelectState, SmoothScrollHandle, TabStripScrollOverlay, UiLabel, UiPalette,
+    VectorIcon, keyboard_scroll_target_top, new_smooth_scroll_handle,
+    resolve_optical_baseline_delta, sync_window_hover_state, system_prefers_overlay_scrollbars,
 };
 
 const HISTORY_PAGE_INITIAL_LIMIT: usize = 200;
