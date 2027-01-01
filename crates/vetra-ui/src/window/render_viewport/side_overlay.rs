@@ -6,7 +6,8 @@ use super::ChromeFrameMetrics;
 use crate::fullscreen_anim::PhysicalRect;
 use crate::platform::configure_owned_floating_panel_hwnd;
 
-pub(in crate::window) const SIDE_PANEL_OVERLAY_SHADOW_PAD_PX: f32 = 16.0;
+pub(in crate::window) const SIDE_PANEL_OVERLAY_SHADOW_PAD_PX: f32 = 24.0;
+const SIDE_PANEL_OVERLAY_SHADOW_CASTER_WIDTH_PX: f32 = 48.0;
 pub(in crate::window) const SIDE_PANEL_HOVER_EXPAND_DELAY: Duration = Duration::from_millis(100);
 pub(in crate::window) const SIDE_PANEL_HOVER_COLLAPSE_DELAY: Duration =
     SIDE_PANEL_HOVER_EXPAND_DELAY;
@@ -1001,24 +1002,16 @@ fn wrap_side_panel_overlay_frame_clip(
         container = container.justify_end();
     }
     if shadow_phase > 0.01 {
-        let shadow_dx = if edge == PanelEdge::Left { 4.0 } else { -4.0 };
-        let mut caster =
-            div()
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .w(px(20.0))
-                .shadow(vec![gpui::BoxShadow {
-                    color: rgba(0x00_00_00_66).opacity(shadow_phase).into(),
-                    offset: point(px(shadow_dx), px(0.0)),
-                    blur_radius: px(12.0),
-                    spread_radius: px(0.0),
-                    inset: false,
-                }]);
+        let mut caster = div()
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .w(px(SIDE_PANEL_OVERLAY_SHADOW_CASTER_WIDTH_PX))
+            .shadow(build_side_panel_overlay_shadows(shadow_phase));
         caster = if edge == PanelEdge::Left {
-            caster.left(px(-20.0))
+            caster.left(px(-SIDE_PANEL_OVERLAY_SHADOW_CASTER_WIDTH_PX))
         } else {
-            caster.right(px(-20.0))
+            caster.right(px(-SIDE_PANEL_OVERLAY_SHADOW_CASTER_WIDTH_PX))
         };
         let mut strip = div()
             .absolute()
@@ -1035,6 +1028,29 @@ fn wrap_side_panel_overlay_frame_clip(
         container = container.child(strip);
     }
     container.child(panel_box).into_any_element()
+}
+
+fn build_side_panel_overlay_shadows(shadow_phase: f32) -> Vec<gpui::BoxShadow> {
+    // GPUI treats `blur_radius` as Gaussian sigma (tail extends to `3 * sigma`), so the
+    // ambient layer uses `sigma = 8.0` to decay cleanly to ~0 within the 24px shadow gutter,
+    // paired with a tight contact layer for crisp depth right next to the panel edge.
+    let phase = shadow_phase.clamp(0.0, 1.0);
+    vec![
+        gpui::BoxShadow {
+            color: rgba(0x00_00_00_52).opacity(phase).into(),
+            offset: point(px(0.0), px(0.0)),
+            blur_radius: px(8.0),
+            spread_radius: px(0.0),
+            inset: false,
+        },
+        gpui::BoxShadow {
+            color: rgba(0x00_00_00_47).opacity(phase).into(),
+            offset: point(px(0.0), px(0.0)),
+            blur_radius: px(2.0),
+            spread_radius: px(0.0),
+            inset: false,
+        },
+    ]
 }
 
 #[cfg(test)]
@@ -1059,7 +1075,7 @@ mod tests {
         assert_eq!(normal_left.rect.left, 100);
         // Uses exact measured side-chrome top (78.0) so the 1px top-chrome bottom border stays visible.
         assert_eq!(normal_left.rect.top, 128);
-        assert_eq!(normal_left.rect.width, 256);
+        assert_eq!(normal_left.rect.width, 264);
         assert_eq!(normal_left.rect.height, 682);
 
         let full_left = compute_side_panel_overlay_geometry(SidePanelOverlayLayoutInput {
@@ -1077,7 +1093,7 @@ mod tests {
         });
         assert_eq!(full_left.rect.left, 100);
         assert_eq!(full_left.rect.top, 50);
-        assert_eq!(full_left.rect.width, 384);
+        assert_eq!(full_left.rect.width, 396);
         assert_eq!(full_left.rect.height, 1200);
 
         let full_right = compute_side_panel_overlay_geometry(SidePanelOverlayLayoutInput {
@@ -1093,10 +1109,33 @@ mod tests {
             base_offset_px: 0.0,
             expanded_width_px: 240.0,
         });
-        assert_eq!(full_right.rect.left, 100 + (1200 - 256));
+        assert_eq!(full_right.rect.left, 100 + (1200 - 264));
         assert_eq!(full_right.rect.top, 50);
-        assert_eq!(full_right.rect.width, 256);
+        assert_eq!(full_right.rect.width, 264);
         assert_eq!(full_right.rect.height, 800);
+    }
+
+    #[test]
+    fn side_panel_overlay_shadow_fits_inside_gutter_without_clipping() {
+        let shadows = build_side_panel_overlay_shadows(1.0);
+        assert!(
+            shadows.len() >= 2,
+            "expected layered ambient + contact shadow for natural elevation"
+        );
+        for shadow in &shadows {
+            let offset_x = f32::from(shadow.offset.x).abs();
+            let sigma = f32::from(shadow.blur_radius);
+            let tail = offset_x + 3.0 * sigma;
+            assert!(
+                tail <= SIDE_PANEL_OVERLAY_SHADOW_PAD_PX,
+                "shadow tail ({tail}px) exceeds overlay shadow gutter ({SIDE_PANEL_OVERLAY_SHADOW_PAD_PX}px)"
+            );
+            assert!(
+                SIDE_PANEL_OVERLAY_SHADOW_CASTER_WIDTH_PX >= 3.0 * sigma,
+                "caster width ({SIDE_PANEL_OVERLAY_SHADOW_CASTER_WIDTH_PX}px) is narrower than shadow falloff ({}px)",
+                3.0 * sigma
+            );
+        }
     }
 
     #[test]
