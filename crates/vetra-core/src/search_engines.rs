@@ -267,48 +267,7 @@ impl SearchEngineEntry {
 
     #[must_use]
     pub fn favicon_candidate_urls(&self) -> Vec<String> {
-        let Some(origin_key) = url_origin_key(&self.url_template) else {
-            return Vec::new();
-        };
-        let origin_slash = format!("{origin_key}/");
-        let mut urls: Vec<String> = Vec::with_capacity(3);
-
-        // Prefer curated high-resolution icons whenever the URL origin matches a known provider.
-        for preset in SearchEngine::ALL {
-            if preset.origin_url() == origin_slash {
-                for &cand in preset.favicon_candidate_urls() {
-                    let s = cand.to_string();
-                    if !urls.contains(&s) {
-                        urls.push(s);
-                    }
-                }
-            }
-        }
-
-        let direct_ico = format!("{origin_slash}favicon.ico");
-        if !urls.contains(&direct_ico) {
-            urls.push(direct_ico);
-        }
-
-        // Fallback to parent domain `/favicon.ico` for subdomains (e.g. `www.youtube.com` -> `youtube.com`,
-        // `search.example.org` -> `example.org`) in case the subdomain itself has no `/favicon.ico`.
-        if let Some((scheme, host_port)) = origin_key.split_once("://")
-            && !host_port.contains(':')
-        {
-            let labels: Vec<&str> = host_port.split('.').collect();
-            if labels.len() >= 3 {
-                let apex = format!(
-                    "{scheme}://{}.{}/favicon.ico",
-                    labels[labels.len() - 2],
-                    labels[labels.len() - 1]
-                );
-                if !urls.contains(&apex) {
-                    urls.push(apex);
-                }
-            }
-        }
-
-        urls
+        crate::favicons::standalone_favicon_candidate_urls(&self.url_template)
     }
 
     #[must_use]

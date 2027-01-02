@@ -28,6 +28,7 @@ struct StubState {
     js_dialog_responses: Vec<(TabId, u64, JsDialogResponse)>,
     find_requests: Vec<StubFindRequest>,
     stop_findings: Vec<(TabId, bool)>,
+    standalone_favicon_requests: Vec<(String, Vec<String>)>,
 }
 
 impl Default for StubState {
@@ -46,6 +47,7 @@ impl Default for StubState {
             js_dialog_responses: Vec::new(),
             find_requests: Vec::new(),
             stop_findings: Vec::new(),
+            standalone_favicon_requests: Vec::new(),
         }
     }
 }
@@ -92,6 +94,10 @@ impl StubEngine {
 
     pub fn take_stop_findings(&self) -> Vec<(TabId, bool)> {
         std::mem::take(&mut self.state.borrow_mut().stop_findings)
+    }
+
+    pub fn take_standalone_favicon_requests(&self) -> Vec<(String, Vec<String>)> {
+        std::mem::take(&mut self.state.borrow_mut().standalone_favicon_requests)
     }
 
     pub fn push_event(&self, event: EngineEvent) {
@@ -271,6 +277,19 @@ impl WebEngine for StubEngine {
         self.state.borrow_mut().animations_enabled = enabled;
     }
 
+    fn fetch_standalone_favicon_for(
+        &self,
+        _host_id: EngineHostId,
+        cache_url: &str,
+        candidate_urls: &[&str],
+    ) -> Result<(), EngineError> {
+        self.state.borrow_mut().standalone_favicon_requests.push((
+            cache_url.to_string(),
+            candidate_urls.iter().map(|s| (*s).to_string()).collect(),
+        ));
+        Ok(())
+    }
+
     fn request_site_cookies_count(&self, tab_id: TabId, url: &str) -> Result<(), EngineError> {
         if let Some(origin) = vetra_core::url_origin_key(url) {
             self.state
@@ -315,5 +334,6 @@ impl WebEngine for StubEngine {
         st.js_dialog_responses.clear();
         st.find_requests.clear();
         st.stop_findings.clear();
+        st.standalone_favicon_requests.clear();
     }
 }

@@ -34,7 +34,7 @@ pub use downloads::{
     MAX_DOWNLOAD_HISTORY_ENTRIES, default_downloads_dir, format_byte_size, format_download_eta,
     format_download_speed, unique_download_path,
 };
-pub use favicons::FaviconCache;
+pub use favicons::{FaviconCache, standalone_favicon_candidate_urls};
 pub use history::{
     BrowsingHistory, CivilDate, CivilDateTime, DAY_MS, DEFAULT_ADDRESS_BAR_SUGGESTION_LIMIT,
     HOUR_MS, HistoryClearRange, HistoryDayGroup, HistoryEntry, HistoryEntryId, HistoryRetention,

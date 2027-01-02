@@ -831,3 +831,109 @@ fn bookmarks_inline_editor_closes_when_clean_and_prompts_before_unload_when_dirt
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[gpui::test]
+fn adding_bookmark_fetches_missing_standalone_favicon_and_caches_result(
+    cx: &mut gpui::TestAppContext,
+) {
+    // Valid 1x1 transparent PNG.
+    const TEST_PNG: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+
+    let (view, vcx, dir) = open_test_bookmarks_window(cx, BookmarkStore::new());
+    view.update(vcx, |w, cx| {
+        let now = Instant::now();
+        let mut editor = BookmarkInlineEditorState::new_bookmark(BookmarkId::ROOT, now);
+        editor.title_input.input.set_text("Docs");
+        editor
+            .url_input
+            .input
+            .set_text("https://docs.example.org/guide");
+        w.internal_pages.bookmarks.editor = Some(editor);
+        w.internal_pages.bookmarks.editor_open = true;
+        w.submit_bookmarks_inline_editor(cx);
+    });
+    vcx.run_until_parked();
+
+    assert!(
+        view.read_with(vcx, |w, _| {
+            w.favicons
+                .in_flight_standalone
+                .contains("https://docs.example.org/")
+        }),
+        "adding a bookmark without a cached favicon must start a standalone favicon fetch"
+    );
+
+    // Delivering the fetched standalone favicon caches it for the origin and makes it available to UI.
+    vcx.update(|window, app| {
+        view.update(app, |w, cx| {
+            let changed = w.handle_engine_event(
+                vetra_engine::EngineEvent::StandaloneFaviconFetched {
+                    cache_url: "https://docs.example.org/".to_string(),
+                    image_bytes: Some(TEST_PNG.to_vec()),
+                },
+                window,
+                cx,
+            );
+            assert!(changed);
+        });
+    });
+    vcx.run_until_parked();
+
+    assert!(
+        view.read_with(vcx, |w, cx| {
+            !w.favicons
+                .in_flight_standalone
+                .contains("https://docs.example.org/")
+                && w.resolve_cached_favicon_image("https://docs.example.org/guide", cx)
+                    .is_some()
+        }),
+        "fetched favicon must be decoded and cached for the bookmark URL"
+    );
+
+    // Adding another bookmark on the same cached origin must not re-fetch.
+    view.update(vcx, |w, cx| {
+        let now = Instant::now();
+        let mut editor = BookmarkInlineEditorState::new_bookmark(BookmarkId::ROOT, now);
+        editor.title_input.input.set_text("API");
+        editor
+            .url_input
+            .input
+            .set_text("https://docs.example.org/api");
+        w.internal_pages.bookmarks.editor = Some(editor);
+        w.internal_pages.bookmarks.editor_open = true;
+        w.submit_bookmarks_inline_editor(cx);
+    });
+    vcx.run_until_parked();
+    assert!(
+        view.read_with(vcx, |w, _| w.favicons.in_flight_standalone.is_empty()),
+        "already-cached origin must not trigger a duplicate standalone favicon fetch"
+    );
+
+    // Anonymous windows must not trigger standalone favicon fetches on bookmark add.
+    view.update(vcx, |w, cx| {
+        w.is_anonymous = true;
+        let now = Instant::now();
+        let mut editor = BookmarkInlineEditorState::new_bookmark(BookmarkId::ROOT, now);
+        editor.title_input.input.set_text("Private");
+        editor
+            .url_input
+            .input
+            .set_text("https://private.example.net/");
+        w.internal_pages.bookmarks.editor = Some(editor);
+        w.internal_pages.bookmarks.editor_open = true;
+        w.submit_bookmarks_inline_editor(cx);
+    });
+    vcx.run_until_parked();
+    assert!(
+        view.read_with(vcx, |w, _| w.favicons.in_flight_standalone.is_empty()),
+        "anonymous window must skip standalone favicon fetch when adding bookmarks"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

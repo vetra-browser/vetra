@@ -785,39 +785,70 @@ impl VetraWindow {
         }
     }
 
+    pub(in crate::window) fn maybe_fetch_standalone_favicon_for_url(&mut self, url: &str) {
+        if self.is_anonymous || self.favicons.cache.get(url).is_some() {
+            return;
+        }
+        let Some(origin_key) = vetra_core::url_origin_key(url) else {
+            return;
+        };
+        let origin = format!("{origin_key}/");
+        let now = Instant::now();
+        if self.favicons.in_flight_standalone.contains(&origin)
+            || self
+                .favicons
+                .failed_standalone
+                .get(&origin)
+                .is_some_and(|&retry_at| now < retry_at)
+        {
+            return;
+        }
+        let candidates = vetra_core::standalone_favicon_candidate_urls(url);
+        if candidates.is_empty() {
+            return;
+        }
+        self.favicons.in_flight_standalone.insert(origin.clone());
+        let refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
+        let _ = self.engine.fetch_standalone_favicon(&origin, &refs);
+    }
+
     fn apply_bookmark_popup_save(
         &mut self,
         payload: &BookmarkPopupSavePayload,
         cx: &mut Context<Self>,
     ) {
         let now_ms = current_unix_ms();
-        let created_id = self.mutate_bookmarks(cx, |store| {
+        let (created_id, saved_bookmark_url) = self.mutate_bookmarks(cx, |store| {
             if payload.is_folder {
                 if let Some(id) = payload.existing_id {
                     let _ = store.update_folder(id, &payload.title, payload.folder_id, now_ms);
-                    None
+                    (None, None)
                 } else {
-                    store
-                        .add_folder(payload.folder_id, &payload.title, now_ms)
-                        .ok()
+                    (
+                        store
+                            .add_folder(payload.folder_id, &payload.title, now_ms)
+                            .ok(),
+                        None,
+                    )
                 }
             } else if let Some(id) = payload.existing_id {
-                let _ = store.update_bookmark(
-                    id,
-                    &payload.title,
-                    &payload.url,
-                    payload.folder_id,
-                    now_ms,
-                );
-                None
+                let updated = store
+                    .update_bookmark(id, &payload.title, &payload.url, payload.folder_id, now_ms)
+                    .is_ok();
+                (None, updated.then(|| payload.url.clone()))
             } else {
-                store
+                let added = store
                     .add_bookmark(payload.folder_id, &payload.title, &payload.url, now_ms)
-                    .ok()
+                    .ok();
+                let url = added.is_some().then(|| payload.url.clone());
+                (added, url)
             }
         });
         if let Some(new_id) = created_id {
             self.internal_pages.bookmarks.newly_added_ids.insert(new_id);
+        }
+        if let Some(url) = saved_bookmark_url {
+            self.maybe_fetch_standalone_favicon_for_url(&url);
         }
         self.close_bookmark_popup(false, true, cx);
     }

@@ -40,6 +40,13 @@ impl VetraWindow {
                         .expanded_folders
                         .insert(parent_id);
                 }
+                if matches!(
+                    kind,
+                    BookmarkInlineEditorKind::CreateBookmark
+                        | BookmarkInlineEditorKind::EditBookmark(_)
+                ) {
+                    self.maybe_fetch_standalone_favicon_for_url(&url);
+                }
                 self.internal_pages.bookmarks.discard_inline_editor();
                 cx.notify();
             }

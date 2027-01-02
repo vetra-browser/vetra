@@ -1,5 +1,5 @@
 use crate::storage::write_atomic;
-use crate::url::{normalize_favicon_url_key, url_origin_key};
+use crate::url::{SearchEngine, normalize_favicon_url_key, url_origin_key};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -20,6 +20,56 @@ fn hash_favicon_bytes(bytes: &[u8]) -> u128 {
             .wrapping_mul(0x9e37_79b9_7f4a_7c15);
     }
     (u128::from(h1) << 64) | u128::from(h2 ^ (bytes.len() as u64))
+}
+
+/// Builds an ordered list of standalone favicon candidate URLs for an HTTP(S) `url`.
+///
+/// Prefers curated high-resolution icons when `url` matches a known search provider origin,
+/// then falls back to `<origin>/favicon.ico` and, for subdomains, `<scheme>://<apex>/favicon.ico`.
+#[must_use]
+pub fn standalone_favicon_candidate_urls(url: &str) -> Vec<String> {
+    let Some(origin_key) = url_origin_key(url) else {
+        return Vec::new();
+    };
+    let origin_slash = format!("{origin_key}/");
+    let mut urls: Vec<String> = Vec::with_capacity(3);
+
+    // Prefer curated high-resolution icons whenever the URL origin matches a known provider.
+    for preset in SearchEngine::ALL {
+        if preset.origin_url() == origin_slash {
+            for &cand in preset.favicon_candidate_urls() {
+                let s = cand.to_string();
+                if !urls.contains(&s) {
+                    urls.push(s);
+                }
+            }
+        }
+    }
+
+    let direct_ico = format!("{origin_slash}favicon.ico");
+    if !urls.contains(&direct_ico) {
+        urls.push(direct_ico);
+    }
+
+    // Fallback to parent domain `/favicon.ico` for subdomains (e.g. `www.youtube.com` -> `youtube.com`,
+    // `search.example.org` -> `example.org`) in case the subdomain itself has no `/favicon.ico`.
+    if let Some((scheme, host_port)) = origin_key.split_once("://")
+        && !host_port.contains(':')
+    {
+        let labels: Vec<&str> = host_port.split('.').collect();
+        if labels.len() >= 3 {
+            let apex = format!(
+                "{scheme}://{}.{}/favicon.ico",
+                labels[labels.len() - 2],
+                labels[labels.len() - 1]
+            );
+            if !urls.contains(&apex) {
+                urls.push(apex);
+            }
+        }
+    }
+
+    urls
 }
 
 #[derive(Debug, Clone, Default)]
@@ -403,6 +453,29 @@ mod tests {
         assert_eq!(
             cache.get("https://three.test/c").as_deref(),
             Some(p3.as_ref())
+        );
+    }
+
+    #[test]
+    fn standalone_favicon_candidate_urls_resolves_origin_subdomain_presets_and_skips_non_http() {
+        assert_eq!(
+            super::standalone_favicon_candidate_urls("https://docs.example.org/guide?page=1"),
+            vec![
+                "https://docs.example.org/favicon.ico".to_string(),
+                "https://example.org/favicon.ico".to_string(),
+            ]
+        );
+        assert_eq!(
+            super::standalone_favicon_candidate_urls("https://example.org/"),
+            vec!["https://example.org/favicon.ico".to_string()]
+        );
+        assert_eq!(
+            super::standalone_favicon_candidate_urls("vetra://bookmarks"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            super::standalone_favicon_candidate_urls("file:///C:/index.html"),
+            Vec::<String>::new()
         );
     }
 }

@@ -10,7 +10,7 @@ struct PopupCreatedPayload {
 }
 
 impl VetraWindow {
-    pub(super) fn handle_engine_event(
+    pub(in crate::window) fn handle_engine_event(
         &mut self,
         ev: EngineEvent,
         window: &mut Window,
@@ -609,7 +609,9 @@ impl VetraWindow {
             }
             debug!(cache_url = %cache_url, "Cached standalone site favicon");
             if self.is_address_suggestions_open(cx)
-                && !self.address_suggestions.search_items.is_empty()
+                && (!self.address_suggestions.search_items.is_empty()
+                    || !self.address_suggestions.bookmark_items.is_empty()
+                    || !self.address_suggestions.history_items.is_empty())
             {
                 self.update_open_address_suggestions_popup_in_place(cx);
             }
