@@ -1,3 +1,13 @@
+---
+name: vetra-deps-cef
+description: >-
+  Dependency policy, vetra://credits third-party license/NOTICE maintenance,
+  and CEF upgrade and 6-platform SHA-256 checksum pinning procedure for
+  vetra-browser/cef-builds. Use before editing Cargo.toml, Cargo.lock,
+  crates/download-cef, crates/vetra-ui/build.rs, credits_data.rs,
+  scripts/update_cef.py, or bundled fonts/icons/assets.
+---
+
 # Dependencies, Licenses (`vetra://credits`) & CEF Upgrades
 
 ## Dependency & Toolchain Policy
