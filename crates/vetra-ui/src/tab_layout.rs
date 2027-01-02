@@ -532,22 +532,41 @@ pub(crate) fn step_vertical_pinned_2d_drag_reorder(
     (target_idx != cur_idx).then_some(target_idx)
 }
 
-/// Computes the target index within the vertical pinned section when dragging a full-width
-/// titled pinned tab vertically. Treats each packed icon-only row as a single visual row unit
-/// so dragging a titled pinned tab up or down moves symmetrically by whole rows without
-/// splitting an icon-only row in half.
-pub(crate) fn step_vertical_pinned_titled_drag_reorder(
-    drag: &TabDragState,
+#[derive(Clone, Copy)]
+struct VerticalPinnedVisualRow {
+    start: usize,
+    end: usize,
+    y: f32,
+    h: f32,
+    is_icon_row: bool,
+}
+
+impl VerticalPinnedVisualRow {
+    const fn count(self) -> usize {
+        self.end.saturating_sub(self.start)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TitledPinnedDragGeometry {
+    pointer_x: f32,
+    visual_top: f32,
+    origin_x: f32,
+    avail_w: f32,
+    cols: usize,
+}
+
+fn collect_vertical_pinned_visual_rows(
     tabs: &[vetra_core::Tab],
     rects: &[(TabId, f32, f32, f32, f32)],
-    pinned_cols: usize,
-) -> Option<usize> {
-    let cols = pinned_cols.max(1);
-    let mut rows: Vec<(usize, usize, f32, f32)> = Vec::new();
+    cols: usize,
+) -> Vec<VerticalPinnedVisualRow> {
+    let mut rows = Vec::new();
     let mut idx = 0;
     while idx < tabs.len() {
         let start = idx;
-        if tabs[idx].is_pinned_icon_only() {
+        let is_icon_row = tabs[idx].is_pinned_icon_only();
+        if is_icon_row {
             let mut count = 0;
             while idx < tabs.len() && tabs[idx].is_pinned_icon_only() && count < cols {
                 idx += 1;
@@ -565,40 +584,175 @@ pub(crate) fn step_vertical_pinned_titled_drag_reorder(
             }
         }
         if min_y.is_finite() && max_bottom > min_y {
-            rows.push((start, idx, min_y, max_bottom - min_y));
+            rows.push(VerticalPinnedVisualRow {
+                start,
+                end: idx,
+                y: min_y,
+                h: max_bottom - min_y,
+                is_icon_row,
+            });
         }
     }
+    rows
+}
 
+fn vertical_pinned_split_count_for_x(
+    pointer_x: f32,
+    origin_x: f32,
+    avail_w: f32,
+    zones: usize,
+    current_count: Option<usize>,
+) -> usize {
+    if zones <= 1 || avail_w <= 1.0 {
+        return 1;
+    }
+    let rel_x = (pointer_x - origin_x).clamp(0.0, avail_w);
+    let zone_w = avail_w / vetra_core::num::usize_to_f32(zones);
+    if let Some(cur) = current_count
+        && cur >= 1
+        && cur <= zones
+    {
+        let hyst = (zone_w * 0.12).clamp(4.0, 10.0);
+        let left_bound = vetra_core::num::usize_to_f32(cur - 1) * zone_w - hyst;
+        let right_bound = vetra_core::num::usize_to_f32(cur) * zone_w + hyst;
+        if rel_x >= left_bound && rel_x <= right_bound {
+            return cur;
+        }
+    }
+    let raw = vetra_core::num::f32_to_usize((rel_x / zone_w).floor()) + 1;
+    raw.clamp(1, zones)
+}
+
+fn resolve_titled_drag_down_target(
+    geom: TitledPinnedDragGeometry,
+    rows: &[VerticalPinnedVisualRow],
+    cur_row_idx: usize,
+    target_row_idx: usize,
+    next_row: VerticalPinnedVisualRow,
+) -> usize {
+    if !next_row.is_icon_row || next_row.count() < 2 {
+        return next_row.end.saturating_sub(1);
+    }
+    let is_last_row = target_row_idx + 1 == rows.len();
+    if is_last_row && geom.visual_top > next_row.y + next_row.h * (1.0 - TAB_DRAG_SWAP_OVERLAP_FRAC)
+    {
+        return next_row.end.saturating_sub(1);
+    }
+    if target_row_idx == cur_row_idx + 1
+        && cur_row_idx > 0
+        && rows[cur_row_idx - 1].is_icon_row
+        && rows[cur_row_idx - 1].count() < geom.cols
+    {
+        let needed_to_fill = geom.cols - rows[cur_row_idx - 1].count();
+        if next_row.count() <= needed_to_fill + 1 {
+            return next_row.end.saturating_sub(1);
+        }
+        let rem_count = next_row.count() - needed_to_fill;
+        let split_k = vertical_pinned_split_count_for_x(
+            geom.pointer_x,
+            geom.origin_x,
+            geom.avail_w,
+            rem_count - 1,
+            None,
+        );
+        return next_row.start + needed_to_fill + split_k - 1;
+    }
+    let split_k = vertical_pinned_split_count_for_x(
+        geom.pointer_x,
+        geom.origin_x,
+        geom.avail_w,
+        next_row.count() - 1,
+        None,
+    );
+    next_row.start + split_k - 1
+}
+
+/// Computes the target index within the vertical pinned section when dragging a full-width
+/// titled pinned tab. Supports both moving past whole rows and splitting multi-icon rows so
+/// a titled pinned tab can be placed smoothly between any two icon-only pinned tabs using
+/// one unified `N - 1` horizontal split-zone rule.
+pub(crate) fn step_vertical_pinned_titled_drag_reorder(
+    drag: &TabDragState,
+    tabs: &[vetra_core::Tab],
+    rects: &[(TabId, f32, f32, f32, f32)],
+    pinned_cols: usize,
+    origin_x: f32,
+    avail_w: f32,
+) -> Option<usize> {
+    let cols = pinned_cols.max(1);
+    let rows = collect_vertical_pinned_visual_rows(tabs, rects, cols);
     let cur_idx = tabs.iter().position(|t| t.id == drag.tab_id)?;
     let cur_row_idx = rows
         .iter()
-        .position(|&(start, end, _, _)| cur_idx >= start && cur_idx < end)?;
-    let (_, _, _, cur_h) = rows[cur_row_idx];
+        .position(|r| cur_idx >= r.start && cur_idx < r.end)?;
+    let cur_h = rows[cur_row_idx].h;
     let visual_top = drag.current_x - drag.grab_offset_x;
     let visual_bottom = visual_top + cur_h;
+    let geom = TitledPinnedDragGeometry {
+        pointer_x: drag.pointer_x,
+        visual_top,
+        origin_x,
+        avail_w,
+        cols,
+    };
 
-    if let Some(&(_, end, _, _)) = rows
-        .iter()
-        .enumerate()
-        .filter(|&(r_idx, &(_, _, ry, rh))| {
-            r_idx > cur_row_idx && visual_bottom > ry + rh * TAB_DRAG_SWAP_OVERLAP_FRAC
-        })
-        .map(|(_, row)| row)
-        .next_back()
-    {
-        let target_idx = end.saturating_sub(1);
+    let prev_is_icon = cur_row_idx > 0 && rows[cur_row_idx - 1].is_icon_row;
+    let next_is_icon = cur_row_idx + 1 < rows.len() && rows[cur_row_idx + 1].is_icon_row;
+
+    if let Some((target_row_idx, &next_row)) = rows.iter().enumerate().rfind(|&(r_idx, r)| {
+        r_idx > cur_row_idx && visual_bottom > r.y + r.h * TAB_DRAG_SWAP_OVERLAP_FRAC
+    }) {
+        let target_idx =
+            resolve_titled_drag_down_target(geom, &rows, cur_row_idx, target_row_idx, next_row);
         return (target_idx != cur_idx).then_some(target_idx);
     }
 
-    if let Some(&(start, _, _, _)) = rows
-        .iter()
-        .enumerate()
-        .find(|&(r_idx, &(_, _, ry, rh))| {
-            r_idx < cur_row_idx && visual_top < (ry + rh) - rh * TAB_DRAG_SWAP_OVERLAP_FRAC
-        })
-        .map(|(_, row)| row)
-    {
-        return (start != cur_idx).then_some(start);
+    if let Some((target_row_idx, &prev_row)) = rows.iter().enumerate().find(|&(r_idx, r)| {
+        r_idx < cur_row_idx && visual_top < (r.y + r.h) - r.h * TAB_DRAG_SWAP_OVERLAP_FRAC
+    }) {
+        let splitting_adjacent_prev = target_row_idx + 1 == cur_row_idx
+            && prev_is_icon
+            && next_is_icon
+            && prev_row.count() < cols;
+        let past_upper_band = visual_top < prev_row.y + prev_row.h * TAB_DRAG_SWAP_OVERLAP_FRAC;
+        if splitting_adjacent_prev {
+            if past_upper_band {
+                return (prev_row.start != cur_idx).then_some(prev_row.start);
+            }
+        } else if prev_row.is_icon_row && prev_row.count() >= 2 && !past_upper_band {
+            let split_k = vertical_pinned_split_count_for_x(
+                drag.pointer_x,
+                origin_x,
+                avail_w,
+                prev_row.count() - 1,
+                None,
+            );
+            let target_idx = prev_row.start + split_k;
+            return (target_idx != cur_idx).then_some(target_idx);
+        } else {
+            return (prev_row.start != cur_idx).then_some(prev_row.start);
+        }
+    }
+
+    if prev_is_icon && next_is_icon {
+        let prev_row = rows[cur_row_idx - 1];
+        let below_icon_count = tabs[cur_idx + 1..]
+            .iter()
+            .take_while(|t| t.is_pinned_icon_only())
+            .count();
+        let total_available = prev_row.count() + below_icon_count;
+        let max_above = total_available.saturating_sub(1).min(cols);
+        if max_above >= 2 {
+            let desired_above = vertical_pinned_split_count_for_x(
+                drag.pointer_x,
+                origin_x,
+                avail_w,
+                max_above,
+                Some(prev_row.count()),
+            );
+            let target_idx = prev_row.start + desired_above;
+            return (target_idx != cur_idx).then_some(target_idx);
+        }
     }
 
     None

@@ -165,11 +165,199 @@ pub(in crate::window) struct VerticalTabReflowState {
     animating: bool,
 }
 
+#[derive(Clone, Copy)]
+struct ReflowTileSnapshot {
+    id: TabId,
+    target_x: f32,
+    target_y: f32,
+    target_w: f32,
+    h: f32,
+    cur_x: f32,
+    cur_y: f32,
+    cur_w: f32,
+    peek_y: f32,
+}
+
+fn should_hold_expanding_xw(me: ReflowTileSnapshot, snapshots: &[ReflowTileSnapshot]) -> bool {
+    snapshots.iter().any(|other| {
+        other.id != me.id
+            && (other.target_y - me.target_y).abs() > 1.0
+            && (other.cur_y - me.cur_y).abs() < me.h + 1.0
+            && me.target_x < other.cur_x + other.cur_w + 1.0
+            && other.cur_x < me.target_x + me.target_w + 1.0
+    })
+}
+
+fn xw_collides_at_cur_y(
+    me: ReflowTileSnapshot,
+    next_x: f32,
+    next_w: f32,
+    snapshots: &[ReflowTileSnapshot],
+) -> bool {
+    snapshots.iter().any(|other| {
+        other.id != me.id
+            && (other.target_y - me.target_y).abs() > 1.0
+            && (other.cur_y - me.cur_y).abs() < me.h + 1.0
+            && next_x < other.cur_x + other.cur_w + 1.0
+            && other.cur_x < next_x + next_w + 1.0
+    })
+}
+
+/// Returns the tightest `(gap_next / gap_prev)` shrink ratio so tiles converging onto the same
+/// target row finish clearing horizontally right as their vertical separation reaches `row_h + 1.5`,
+/// keeping vertical motion continuous instead of pausing into an L-shaped path.
+fn merging_shrink_ratio(me: ReflowTileSnapshot, snapshots: &[ReflowTileSnapshot]) -> Option<f32> {
+    let clearance = me.h + 1.5;
+    let mut min_ratio: Option<f32> = None;
+    for other in snapshots {
+        if other.id == me.id || (other.target_y - me.target_y).abs() >= 1.0 {
+            continue;
+        }
+        if me.cur_x >= other.cur_x + other.cur_w + 1.0 || other.cur_x >= me.cur_x + me.cur_w + 1.0 {
+            continue;
+        }
+        let dist_prev = (other.cur_y - me.cur_y).abs();
+        let dist_next = (other.peek_y - me.peek_y).abs();
+        let gap_prev = dist_prev - clearance;
+        if gap_prev > 0.5 && dist_next < dist_prev {
+            let gap_next = (dist_next - clearance).max(0.0);
+            let ratio = (gap_next / gap_prev).clamp(0.0, 1.0);
+            min_ratio = Some(min_ratio.map_or(ratio, |cur| cur.min(ratio)));
+        }
+    }
+    min_ratio
+}
+
+fn should_hold_merging_y(me: ReflowTileSnapshot, snapshots: &[ReflowTileSnapshot]) -> bool {
+    snapshots.iter().any(|other| {
+        other.id != me.id
+            && (other.target_y - me.target_y).abs() < 1.0
+            && me.cur_x < other.cur_x + other.cur_w + 1.0
+            && other.cur_x < me.cur_x + me.cur_w + 1.0
+            && ((me.peek_y - other.cur_y).abs() < me.h + 1.0
+                || (me.peek_y - other.peek_y).abs() < me.h + 1.0)
+    })
+}
+
 impl VerticalTabReflowState {
+    fn step_choreographed_offsets(
+        &mut self,
+        rects: &[VerticalTabRestingRect],
+        dragged_tab_id: Option<TabId>,
+        live_ids: &HashSet<TabId>,
+        dt: f32,
+    ) {
+        let mut snapshots: Vec<ReflowTileSnapshot> = rects
+            .iter()
+            .filter(|&&(id, ..)| Some(id) != dragged_tab_id)
+            .map(|&(id, tx, ty, tw, th)| {
+                let (ox, oy, ow) = self.offsets.get(&id).copied().unwrap_or_default();
+                let mut peek_oy = oy;
+                peek_oy.step(dt, false);
+                ReflowTileSnapshot {
+                    id,
+                    target_x: tx,
+                    target_y: ty,
+                    target_w: tw,
+                    h: th,
+                    cur_x: tx + ox.x,
+                    cur_y: ty + oy.x,
+                    cur_w: (tw + ow.x).max(1.0),
+                    peek_y: ty + peek_oy.x,
+                }
+            })
+            .collect();
+        let snap_by_id: HashMap<TabId, ReflowTileSnapshot> =
+            snapshots.iter().map(|s| (s.id, *s)).collect();
+
+        // Pass 1: step X/W (gating expansion until vertical clearance, and coupling shrink pace to
+        // vertical convergence so merging tiles glide diagonally without stalling on Y).
+        let mut xw_settled: HashMap<TabId, bool> = HashMap::with_capacity(self.offsets.len());
+        for (&id, (ox, _, ow)) in &mut self.offsets {
+            if !live_ids.contains(&id) {
+                continue;
+            }
+            let prev_x_delta = ox.x;
+            let prev_width_delta = ow.x;
+            let hold_xw = snap_by_id
+                .get(&id)
+                .is_some_and(|&me| ow.x < -0.5 && should_hold_expanding_xw(me, &snapshots));
+            let settled = if hold_xw {
+                ox.vx = 0.0;
+                ow.vx = 0.0;
+                false
+            } else {
+                let mut xs = ox.step(dt, false);
+                let mut ws = ow.step(dt, false);
+                if let Some(&me) = snap_by_id.get(&id)
+                    && let Some(ratio) = merging_shrink_ratio(me, &snapshots)
+                {
+                    let scaled_x_delta = prev_x_delta * ratio;
+                    let scaled_width_delta = prev_width_delta * ratio;
+                    let next_x_delta = if scaled_x_delta.abs() < ox.x.abs() {
+                        scaled_x_delta
+                    } else {
+                        ox.x
+                    };
+                    let next_width_delta = if scaled_width_delta.abs() < ow.x.abs() {
+                        scaled_width_delta
+                    } else {
+                        ow.x
+                    };
+                    let cand_x = me.target_x + next_x_delta;
+                    let cand_w = (me.target_w + next_width_delta).max(1.0);
+                    if !xw_collides_at_cur_y(me, cand_x, cand_w, &snapshots) {
+                        if (next_x_delta - ox.x).abs() > 0.01 {
+                            ox.x = next_x_delta;
+                            ox.vx = 0.0;
+                            xs = ox.x.abs() < 0.08;
+                        }
+                        if (next_width_delta - ow.x).abs() > 0.01 {
+                            ow.x = next_width_delta;
+                            ow.vx = 0.0;
+                            ws = ow.x.abs() < 0.08;
+                        }
+                    }
+                }
+                xs && ws
+            };
+            xw_settled.insert(id, settled);
+        }
+
+        // Refresh snapshots with post-step X/W so Pass 2 sees cleared horizontal spans on the same
+        // frame without introducing a 1-frame vertical stall.
+        for snap in &mut snapshots {
+            if let Some(&(ox, _, ow)) = self.offsets.get(&snap.id) {
+                snap.cur_x = snap.target_x + ox.x;
+                snap.cur_w = (snap.target_w + ow.x).max(1.0);
+            }
+        }
+        let post_snap_by_id: HashMap<TabId, ReflowTileSnapshot> =
+            snapshots.iter().map(|s| (s.id, *s)).collect();
+
+        // Pass 2: step Y (holding only if post-step X/W still collides on the target row).
+        self.offsets.retain(|id, (_, oy, _)| {
+            if !live_ids.contains(id) {
+                return false;
+            }
+            let hold_y = post_snap_by_id
+                .get(id)
+                .is_some_and(|&me| oy.x.abs() > 0.5 && should_hold_merging_y(me, &snapshots));
+            let y_settled = if hold_y {
+                oy.vx = 0.0;
+                false
+            } else {
+                oy.step(dt, false)
+            };
+            !(xw_settled.get(id).copied().unwrap_or(true) && y_settled)
+        });
+    }
+
     pub(in crate::window) fn update_and_step(
         &mut self,
         rects: &[VerticalTabRestingRect],
         sep_y: Option<f32>,
+        dragged_tab_id: Option<TabId>,
         enable_flip: bool,
         now: Instant,
         reduce_motion: bool,
@@ -200,14 +388,19 @@ impl VerticalTabReflowState {
                 let dw = prev_w - new_w;
                 if dx.abs() > 0.5 || dy.abs() > 0.5 || dw.abs() > 0.5 {
                     let entry = self.offsets.entry(id).or_default();
+                    let width_changing = dw.abs() > 0.5;
                     if dx.abs() > 0.5 {
-                        entry.0.add_delta(dx);
+                        if width_changing {
+                            entry.0.add_sync_delta(dx);
+                        } else {
+                            entry.0.add_delta(dx);
+                        }
                     }
                     if dy.abs() > 0.5 {
                         entry.1.add_delta(dy);
                     }
-                    if dw.abs() > 0.5 {
-                        entry.2.add_delta(dw);
+                    if width_changing {
+                        entry.2.add_sync_delta(dw);
                     }
                 }
             }
@@ -227,15 +420,7 @@ impl VerticalTabReflowState {
         }
         self.last_sep_y = sep_y;
 
-        self.offsets.retain(|id, (ox, oy, ow)| {
-            if !live_ids.contains(id) {
-                return false;
-            }
-            let x_settled = ox.step(dt, false);
-            let y_settled = oy.step(dt, false);
-            let w_settled = ow.step(dt, false);
-            !(x_settled && y_settled && w_settled)
-        });
+        self.step_choreographed_offsets(rects, dragged_tab_id, &live_ids, dt);
         let sep_settled = self.sep_offset_y.step(dt, false);
 
         self.animating = !self.offsets.is_empty() || !sep_settled;
@@ -429,6 +614,7 @@ mod tests {
         assert!(!reflow.update_and_step(
             &[(id, 114.0, 0.0, 110.0, 34.0)],
             Some(38.0),
+            None,
             true,
             t0,
             false
@@ -440,13 +626,14 @@ mod tests {
         assert!(reflow.update_and_step(
             &[(id, 0.0, 38.0, 224.0, 34.0)],
             Some(114.0),
+            None,
             true,
             t1,
             false
         ));
         let (dx, dy, dw, resting_w) = reflow.rect_offset_for(id);
         assert!(
-            dx > 80.0 && dy < -20.0 && dw < -80.0 && resting_w == Some(224.0),
+            dx > 70.0 && dy < -20.0 && dw < -70.0 && resting_w == Some(224.0),
             "expected 2D + width FLIP offset, got ({dx}, {dy}, {dw}, {resting_w:?})"
         );
         assert!(reflow.separator_offset_y() < -50.0);
@@ -456,11 +643,186 @@ mod tests {
         assert!(!reflow.update_and_step(
             &[(id, 0.0, 38.0, 224.0, 34.0)],
             Some(114.0),
+            None,
             true,
             t2,
             true
         ));
         assert_eq!(reflow.rect_offset_for(id), (0.0, 0.0, 0.0, Some(224.0)));
         assert_eq!(reflow.separator_offset_y(), 0.0);
+    }
+
+    fn rects_overlap_px(a: (f32, f32, f32, f32), b: (f32, f32, f32, f32)) -> bool {
+        let x_overlap = (a.0 + a.2).min(b.0 + b.2) - a.0.max(b.0);
+        let y_overlap = (a.1 + a.3).min(b.1 + b.3) - a.1.max(b.1);
+        x_overlap > 0.5 && y_overlap > 0.5
+    }
+
+    #[test]
+    fn vertical_tab_reflow_never_overlaps_icon_tiles_during_split_or_reunite() {
+        let mut reflow = VerticalTabReflowState::default();
+        let mut now = Instant::now();
+        let a = TabId(1);
+        let b = TabId(2);
+        let row_h = 34.0_f32;
+
+        // Seed packed 2-tile row on Row 1 (`y = 38`).
+        let packed_row1 = [(a, 0.0, 38.0, 110.0, row_h), (b, 114.0, 38.0, 110.0, row_h)];
+        assert!(!reflow.update_and_step(&packed_row1, None, None, true, now, false));
+
+        // 1. Split apart: A -> Row 0 (full width), B -> Row 2 (full width).
+        let split_rows = [(a, 0.0, 0.0, 224.0, row_h), (b, 0.0, 76.0, 224.0, row_h)];
+        for frame in 0..40 {
+            now += Duration::from_millis(16);
+            let animating = reflow.update_and_step(&split_rows, None, None, true, now, false);
+            let (ax, ay, aw, _) = reflow.rect_offset_for(a);
+            let (bx, by, bw, _) = reflow.rect_offset_for(b);
+            let ra = (0.0 + ax, 0.0 + ay, 224.0 + aw, row_h);
+            let rb = (0.0 + bx, 76.0 + by, 224.0 + bw, row_h);
+            assert!(
+                !rects_overlap_px(ra, rb),
+                "split frame {frame} overlapped: A={ra:?} B={rb:?}"
+            );
+            if !animating {
+                break;
+            }
+        }
+        assert!(
+            !reflow.is_animating(),
+            "split animation must settle within 40 frames"
+        );
+
+        // 2. Reunite onto Row 0: A stays on Row 0 (left half), B flies up from Row 2 (right half).
+        let packed_row0 = [(a, 0.0, 0.0, 110.0, row_h), (b, 114.0, 0.0, 110.0, row_h)];
+        for frame in 0..40 {
+            now += Duration::from_millis(16);
+            let animating = reflow.update_and_step(&packed_row0, None, None, true, now, false);
+            let (ax, ay, aw, _) = reflow.rect_offset_for(a);
+            let (bx, by, bw, _) = reflow.rect_offset_for(b);
+            let ra = (0.0 + ax, 0.0 + ay, 110.0 + aw, row_h);
+            let rb = (114.0 + bx, 0.0 + by, 110.0 + bw, row_h);
+            assert!(
+                !rects_overlap_px(ra, rb),
+                "reunite frame {frame} overlapped: A={ra:?} B={rb:?}"
+            );
+            if !animating {
+                break;
+            }
+        }
+        assert!(
+            !reflow.is_animating(),
+            "reunite animation must settle within 40 frames"
+        );
+
+        // 3. Split again from Row 0, then reunite symmetrically onto Row 1 (`y = 38`).
+        for _ in 0..40 {
+            now += Duration::from_millis(16);
+            if !reflow.update_and_step(&split_rows, None, None, true, now, false) {
+                break;
+            }
+        }
+        for frame in 0..40 {
+            now += Duration::from_millis(16);
+            let animating = reflow.update_and_step(&packed_row1, None, None, true, now, false);
+            let (ax, ay, aw, _) = reflow.rect_offset_for(a);
+            let (bx, by, bw, _) = reflow.rect_offset_for(b);
+            let ra = (0.0 + ax, 38.0 + ay, 110.0 + aw, row_h);
+            let rb = (114.0 + bx, 38.0 + by, 110.0 + bw, row_h);
+            assert!(
+                !rects_overlap_px(ra, rb),
+                "symmetric reunite frame {frame} overlapped: A={ra:?} B={rb:?}"
+            );
+            if !animating {
+                break;
+            }
+        }
+        assert!(
+            !reflow.is_animating(),
+            "symmetric reunite animation must settle within 40 frames"
+        );
+    }
+
+    #[test]
+    fn vertical_tab_reflow_moves_diagonally_without_l_shape_stalls() {
+        let mut reflow = VerticalTabReflowState::default();
+        let mut now = Instant::now();
+        let a = TabId(1);
+        let b = TabId(2);
+        let dragged = TabId(99);
+        let row_h = 34.0_f32;
+
+        // Seed packed 2-tile row on Row 0 with dragged titled tab on Row 1.
+        let initial = [
+            (a, 0.0, 0.0, 110.0, row_h),
+            (b, 114.0, 0.0, 110.0, row_h),
+            (dragged, 0.0, 38.0, 224.0, row_h),
+        ];
+        assert!(!reflow.update_and_step(&initial, None, Some(dragged), true, now, false));
+
+        // 1. Split: dragged tab inserts between A (Row 0) and B (Row 2).
+        // Once B clears A vertically (y >= 48), it must already be expanding diagonally rather
+        // than waiting for the dragged tab at y = 38 to clear.
+        let split = [
+            (a, 0.0, 0.0, 224.0, row_h),
+            (dragged, 0.0, 38.0, 224.0, row_h),
+            (b, 0.0, 76.0, 224.0, row_h),
+        ];
+        let mut saw_diagonal_split_expansion = false;
+        for frame in 0..40 {
+            now += Duration::from_millis(16);
+            let animating = reflow.update_and_step(&split, None, Some(dragged), true, now, false);
+            let (ax, ay, aw, _) = reflow.rect_offset_for(a);
+            let (bx, by, bw, _) = reflow.rect_offset_for(b);
+            let ra = (0.0 + ax, 0.0 + ay, 224.0 + aw, row_h);
+            let rb = (0.0 + bx, 76.0 + by, 224.0 + bw, row_h);
+            assert!(
+                !rects_overlap_px(ra, rb),
+                "split frame {frame} overlapped: A={ra:?} B={rb:?}"
+            );
+            if rb.1 >= 45.0 && rb.1 <= 68.0 && rb.2 > 130.0 {
+                saw_diagonal_split_expansion = true;
+            }
+            if !animating {
+                break;
+            }
+        }
+        assert!(
+            saw_diagonal_split_expansion,
+            "B must expand diagonally while descending past A instead of waiting at the bottom"
+        );
+
+        // 2. Reunite onto Row 0: B must move monotonically upward on every frame until settled
+        // (zero vertical stall frames) while shrinking smoothly with zero overlap.
+        let reunite_row0 = [
+            (a, 0.0, 0.0, 110.0, row_h),
+            (b, 114.0, 0.0, 110.0, row_h),
+            (dragged, 0.0, 38.0, 224.0, row_h),
+        ];
+        let mut prev_by = 76.0_f32;
+        for frame in 0..40 {
+            now += Duration::from_millis(16);
+            let animating =
+                reflow.update_and_step(&reunite_row0, None, Some(dragged), true, now, false);
+            let (ax, ay, aw, _) = reflow.rect_offset_for(a);
+            let (bx, by, bw, _) = reflow.rect_offset_for(b);
+            let ra = (0.0 + ax, 0.0 + ay, 110.0 + aw, row_h);
+            let rb = (114.0 + bx, 0.0 + by, 110.0 + bw, row_h);
+            assert!(
+                !rects_overlap_px(ra, rb),
+                "reunite frame {frame} overlapped: A={ra:?} B={rb:?}"
+            );
+            if prev_by > 1.0 {
+                assert!(
+                    rb.1 < prev_by - 0.1,
+                    "reunite frame {frame} stalled vertically at y={} (prev={prev_by})",
+                    rb.1
+                );
+            }
+            prev_by = rb.1;
+            if !animating {
+                break;
+            }
+        }
+        assert!(!reflow.is_animating());
     }
 }

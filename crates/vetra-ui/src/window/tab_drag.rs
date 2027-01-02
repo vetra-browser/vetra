@@ -345,6 +345,8 @@ impl VetraWindow {
                 &self.state.tabs[section_range.clone()],
                 &rects,
                 pinned_cols,
+                origin_x,
+                avail_w,
             )
         };
         let Some(local_new_idx) = local_new_idx else {

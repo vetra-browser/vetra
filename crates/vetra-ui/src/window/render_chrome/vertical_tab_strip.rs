@@ -971,16 +971,15 @@ impl VetraWindow {
             sep_idx,
             sep_live_slot_h,
         );
-        let regular_vertical_drag_active = self
-            .tab_strip
-            .drag
-            .filter(|d| d.dragging)
-            .and_then(|d| self.state.tabs.iter().find(|t| t.id == d.tab_id))
+        let dragged_tab_id = self.tab_strip.drag.filter(|d| d.dragging).map(|d| d.tab_id);
+        let regular_vertical_drag_active = dragged_tab_id
+            .and_then(|id| self.state.tabs.iter().find(|t| t.id == id))
             .is_some_and(|t| !t.pinned);
         let mut reflow = self.tab_strip.vertical_layout_reflow.borrow_mut();
         let animating = reflow.update_and_step(
             &rects,
             sep_y,
+            dragged_tab_id,
             options.expand_phase >= 0.999 && !regular_vertical_drag_active,
             options.now,
             options.reduce_motion,

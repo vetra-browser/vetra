@@ -2539,30 +2539,16 @@ fn vertical_pinned_2d_drag_updates_bounds_without_swap_back_oscillation(
 }
 
 #[gpui::test]
-fn vertical_pinned_titled_drag_moves_by_whole_icon_rows_symmetrically_with_reflow(
+fn vertical_pinned_titled_drag_splits_icon_rows_and_reunites_symmetrically_with_reflow(
     cx: &mut gpui::TestAppContext,
 ) {
-    let (view, vcx, dir) =
-        setup_settled_vertical_tab_strip_window(cx, "vetra-vert-pinned-titled-row-test", 4);
+    let (view, vcx, dir, (t_google, t_settings, t_bookmarks, _)) =
+        setup_settled_mixed_pinned_vertical_window(cx, "vetra-vert-pinned-titled-row-test");
 
-    let (t_google, t_settings, t_bookmarks) = view.read_with(vcx, |w, _| {
-        (w.state.tabs[0].id, w.state.tabs[1].id, w.state.tabs[2].id)
-    });
-    view.update(vcx, |w, cx| {
-        w.toggle_tab_pin(t_google, cx);
-        w.toggle_tab_pinned_show_title(t_google, cx);
-        w.toggle_tab_pin(t_settings, cx);
-        w.toggle_tab_pin(t_bookmarks, cx);
-        cx.notify();
-    });
-    let _ = vcx.refresh();
-
-    let b_google = vcx
-        .debug_bounds(Box::leak(format!("vtab-{}", t_google.0).into_boxed_str()))
-        .expect("google bounds");
-    let (b_settings, b_bookmarks) = view.read_with(vcx, |w, _| {
+    let (b_google, b_settings, b_bookmarks) = view.read_with(vcx, |w, _| {
         let map = w.tab_strip.bounds.borrow();
         (
+            *map.get(&t_google).expect("google resting bounds"),
             *map.get(&t_settings).expect("settings resting bounds"),
             *map.get(&t_bookmarks).expect("bookmarks resting bounds"),
         )
@@ -2573,53 +2559,181 @@ fn vertical_pinned_titled_drag_moves_by_whole_icon_rows_symmetrically_with_reflo
     );
     vcx.simulate_mouse_down(start_pos, gpui::MouseButton::Left, gpui::Modifiers::none());
 
-    // Drag `Google` DOWN over the LEFT half (above `Settings`): must jump past the WHOLE
-    // `[Settings | Bookmarks]` row without splitting it into 3 rows.
-    let down_y = f32::from(b_settings.origin.y + b_settings.size.height * 0.75);
+    // 1. Drag `Google` DOWN into `[Settings | Bookmarks]`: splits into `[Settings, Google, Bookmarks]`.
+    let split_down_y = f32::from(b_settings.origin.y + b_settings.size.height * 0.55);
     view.update(vcx, |w, cx| {
         let mut drag = w.tab_strip.drag.expect("drag started");
         drag.dragging = true;
         drag.pointer_x = f32::from(b_settings.origin.x + gpui::px(20.0));
-        drag.pointer_y = down_y;
-        drag.current_x = down_y;
-        assert!(w.apply_tab_drag_reorder(&mut drag, 1.0, down_y, 0.0, 700.0, true));
+        drag.pointer_y = split_down_y;
+        drag.current_x = split_down_y;
+        assert!(w.apply_tab_drag_reorder(&mut drag, 1.0, split_down_y, 0.0, 700.0, true));
         assert_eq!(
             (w.state.tabs[0].id, w.state.tabs[1].id, w.state.tabs[2].id),
-            (t_settings, t_bookmarks, t_google),
-            "dragging titled pinned tab down must not split the icon-only row"
+            (t_settings, t_google, t_bookmarks),
+            "dragging titled pinned tab into a 2-icon row must insert between the icons"
         );
         assert!(
-            !w.apply_tab_drag_reorder(&mut drag, 1.0, down_y, 0.0, 700.0, true),
+            !w.apply_tab_drag_reorder(&mut drag, 1.0, split_down_y, 0.0, 700.0, true),
             "must not oscillate on next tick at same position"
         );
         w.tab_strip.drag = Some(drag);
         cx.notify();
     });
     let _ = vcx.refresh();
-
-    // Reflow animation must stay enabled when dragging a titled pinned tab so the icon row glides.
-    let reflow_animating = view.read_with(vcx, |w, _| {
-        w.tab_strip.vertical_layout_reflow.borrow().is_animating()
-    });
     assert!(
-        reflow_animating,
+        view.read_with(vcx, |w, _| {
+            w.tab_strip.vertical_layout_reflow.borrow().is_animating()
+        }),
         "vertical_layout_reflow must stay enabled when dragging a titled pinned tab"
     );
 
-    // Drag `Google` BACK UP over the RIGHT half (above `Bookmarks`): must jump cleanly back to
-    // index 0 in one symmetric step without splitting `[Settings | Bookmarks]`.
-    let up_y = f32::from(b_google.origin.y + b_google.size.height * 0.25);
+    // 2. Continue DOWN into row 2 (`Bookmarks`): reunites `[Settings | Bookmarks]` above `Google`.
+    let b_bookmarks_row2 = view.read_with(vcx, |w, _| {
+        *w.tab_strip
+            .bounds
+            .borrow()
+            .get(&t_bookmarks)
+            .expect("bookmarks row 2 bounds")
+    });
+    let below_all_y = f32::from(b_bookmarks_row2.origin.y + b_bookmarks_row2.size.height * 0.55);
+    view.update(vcx, |w, cx| {
+        let mut drag = w.tab_strip.drag.expect("drag still active");
+        drag.pointer_y = below_all_y;
+        drag.current_x = below_all_y;
+        assert!(w.apply_tab_drag_reorder(&mut drag, 1.0, below_all_y, 0.0, 700.0, true));
+        assert_eq!(
+            (w.state.tabs[0].id, w.state.tabs[1].id, w.state.tabs[2].id),
+            (t_settings, t_bookmarks, t_google),
+        );
+        assert!(!w.apply_tab_drag_reorder(&mut drag, 1.0, below_all_y, 0.0, 700.0, true));
+        w.tab_strip.drag = Some(drag);
+        cx.notify();
+    });
+    let _ = vcx.refresh();
+
+    // 3. Drag UP into lower half of `[Settings | Bookmarks]`: splits again without jumping over Settings.
+    let split_up_y = f32::from(b_google.origin.y + b_google.size.height * 1.05);
     view.update(vcx, |w, cx| {
         let mut drag = w.tab_strip.drag.expect("drag still active");
         drag.pointer_x = f32::from(b_bookmarks.origin.x + gpui::px(20.0));
-        drag.pointer_y = up_y;
-        drag.current_x = up_y;
-        assert!(w.apply_tab_drag_reorder(&mut drag, 1.0, up_y, 0.0, 700.0, true));
+        drag.pointer_y = split_up_y;
+        drag.current_x = split_up_y;
+        assert!(w.apply_tab_drag_reorder(&mut drag, 1.0, split_up_y, 0.0, 700.0, true));
+        assert_eq!(
+            (w.state.tabs[0].id, w.state.tabs[1].id, w.state.tabs[2].id),
+            (t_settings, t_google, t_bookmarks),
+        );
+        assert!(!w.apply_tab_drag_reorder(&mut drag, 1.0, split_up_y, 0.0, 700.0, true));
+
+        // 4. Continue UP into upper half of row 0: reunites `[Settings | Bookmarks]` below `Google`.
+        let above_all_y = f32::from(b_google.origin.y + b_google.size.height * 0.5);
+        drag.pointer_y = above_all_y;
+        drag.current_x = above_all_y;
+        assert!(w.apply_tab_drag_reorder(&mut drag, 1.0, above_all_y, 0.0, 700.0, true));
         assert_eq!(
             (w.state.tabs[0].id, w.state.tabs[1].id, w.state.tabs[2].id),
             (t_google, t_settings, t_bookmarks),
-            "dragging titled pinned tab up over right icon must move symmetrically to index 0"
         );
+        w.tab_strip.drag = Some(drag);
+        cx.notify();
+    });
+
+    vcx.simulate_mouse_up(start_pos, gpui::MouseButton::Left, gpui::Modifiers::none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn vertical_pinned_titled_drag_selects_split_gap_by_horizontal_pointer_position(
+    cx: &mut gpui::TestAppContext,
+) {
+    let (view, vcx, dir) =
+        setup_settled_vertical_tab_strip_window(cx, "vetra-vert-pinned-titled-3icon-test", 5);
+
+    let (t_google, t_a, t_b, t_c) = view.read_with(vcx, |w, _| {
+        (
+            w.state.tabs[0].id,
+            w.state.tabs[1].id,
+            w.state.tabs[2].id,
+            w.state.tabs[3].id,
+        )
+    });
+    view.update(vcx, |w, cx| {
+        w.toggle_tab_pin(t_google, cx);
+        w.toggle_tab_pinned_show_title(t_google, cx);
+        w.toggle_tab_pin(t_a, cx);
+        w.toggle_tab_pin(t_b, cx);
+        w.toggle_tab_pin(t_c, cx);
+        cx.notify();
+    });
+    let _ = vcx.refresh();
+
+    let (b_google, b_a, b_c) = view.read_with(vcx, |w, _| {
+        let map = w.tab_strip.bounds.borrow();
+        (
+            *map.get(&t_google).expect("google bounds"),
+            *map.get(&t_a).expect("a bounds"),
+            *map.get(&t_c).expect("c bounds"),
+        )
+    });
+    let start_pos = gpui::point(
+        b_google.origin.x + gpui::px(24.0),
+        b_google.origin.y + b_google.size.height * 0.5,
+    );
+    vcx.simulate_mouse_down(start_pos, gpui::MouseButton::Left, gpui::Modifiers::none());
+
+    let row1_y = f32::from(b_a.origin.y + b_a.size.height * 0.55);
+    let left_x = f32::from(b_a.origin.x + b_a.size.width * 0.4);
+    let right_x = f32::from(b_c.origin.x + b_c.size.width * 0.6);
+
+    view.update(vcx, |w, cx| {
+        let mut drag = w.tab_strip.drag.expect("drag started");
+        drag.dragging = true;
+        // Enter `[A | B | C]` on the left half -> `[A] / Google / [B | C]`.
+        drag.pointer_x = left_x;
+        drag.pointer_y = row1_y;
+        drag.current_x = row1_y;
+        assert!(w.apply_tab_drag_reorder(&mut drag, 1.0, row1_y, 0.0, 700.0, true));
+        assert_eq!(
+            (
+                w.state.tabs[0].id,
+                w.state.tabs[1].id,
+                w.state.tabs[2].id,
+                w.state.tabs[3].id
+            ),
+            (t_a, t_google, t_b, t_c)
+        );
+
+        // Slide horizontally to the right half at the SAME Y -> `[A | B] / Google / [C]`.
+        drag.pointer_x = right_x;
+        assert!(w.apply_tab_drag_reorder(&mut drag, 1.0, row1_y, 0.0, 700.0, true));
+        assert_eq!(
+            (
+                w.state.tabs[0].id,
+                w.state.tabs[1].id,
+                w.state.tabs[2].id,
+                w.state.tabs[3].id
+            ),
+            (t_a, t_b, t_google, t_c)
+        );
+        assert!(
+            !w.apply_tab_drag_reorder(&mut drag, 1.0, row1_y, 0.0, 700.0, true),
+            "holding right_x must not oscillate"
+        );
+
+        // Slide horizontally back to the left half -> `[A] / Google / [B | C]`.
+        drag.pointer_x = left_x;
+        assert!(w.apply_tab_drag_reorder(&mut drag, 1.0, row1_y, 0.0, 700.0, true));
+        assert_eq!(
+            (
+                w.state.tabs[0].id,
+                w.state.tabs[1].id,
+                w.state.tabs[2].id,
+                w.state.tabs[3].id
+            ),
+            (t_a, t_google, t_b, t_c)
+        );
+
         w.tab_strip.drag = Some(drag);
         cx.notify();
     });
