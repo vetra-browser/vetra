@@ -972,6 +972,77 @@ fn vertical_toolbar_2d_insert_and_reorder_handle_rows_and_columns() {
 }
 
 #[test]
+fn vertical_toolbar_separator_drag_does_not_oscillate_on_horizontal_pointer_motion() {
+    use crate::toolbar_drag::{
+        compute_vertical_toolbar_insert_index_by_key, compute_vertical_toolbar_reorder_by_key,
+    };
+
+    let k_sep = ToolbarItemKey {
+        item: ToolbarItem::Separator,
+        occurrence: 0,
+    };
+    let k_menu = ToolbarItemKey {
+        item: ToolbarItem::Menu,
+        occurrence: 0,
+    };
+    let k_hist = ToolbarItemKey {
+        item: ToolbarItem::History,
+        occurrence: 0,
+    };
+    let k_tabs = ToolbarItemKey {
+        item: ToolbarItem::TabStrip,
+        occurrence: 0,
+    };
+
+    // Layout A: [Separator, Menu | History, TabStrip]
+    let keys_a = [k_sep, k_menu, k_hist, k_tabs];
+    let bounds_a = [
+        (k_sep, 8.0, 8.0, 224.0, 9.0),
+        (k_menu, 8.0, 23.0, 109.0, 26.0),
+        (k_hist, 123.0, 23.0, 109.0, 26.0),
+        (k_tabs, 8.0, 55.0, 224.0, 345.0),
+    ];
+
+    // Dragging Separator onto the right half of Menu places it between Menu and History.
+    let (keys_b, idx_b) =
+        compute_vertical_toolbar_reorder_by_key(&keys_a, 0, 100.0, 30.0, &bounds_a)
+            .expect("separator should move between Menu and History");
+    assert_eq!(idx_b, 1);
+    assert_eq!(keys_b, vec![k_menu, k_sep, k_hist, k_tabs]);
+
+    // Layout B: [Menu, Separator, History, TabStrip] (every item is now alone on its own row).
+    let bounds_b = [
+        (k_menu, 8.0, 8.0, 224.0, 26.0),
+        (k_sep, 8.0, 40.0, 224.0, 9.0),
+        (k_hist, 8.0, 55.0, 224.0, 26.0),
+        (k_tabs, 8.0, 87.0, 224.0, 313.0),
+    ];
+
+    // At the exact same pointer position (and anywhere horizontally along the bottom half of Menu),
+    // Separator must stay at index 1 instead of flip-flopping back to index 0.
+    for cur_x in [20.0_f32, 100.0, 200.0] {
+        assert_eq!(
+            compute_vertical_toolbar_reorder_by_key(&keys_b, 1, cur_x, 30.0, &bounds_b),
+            None,
+            "separator must not oscillate back above Menu at ({cur_x}, 30.0)"
+        );
+    }
+
+    // Moving vertically into the top half of Menu (even on its right half) moves Separator above Menu.
+    let (keys_top, idx_top) =
+        compute_vertical_toolbar_reorder_by_key(&keys_b, 1, 180.0, 14.0, &bounds_b)
+            .expect("top half of full-width Menu should move separator to index 0");
+    assert_eq!(idx_top, 0);
+    assert_eq!(keys_top[0], k_sep);
+
+    // Inserting over the top-right half of full-width TabStrip inserts before TabStrip, not after.
+    assert_eq!(
+        compute_vertical_toolbar_insert_index_by_key(&keys_b, 180.0, 120.0, &bounds_b),
+        3
+    );
+}
+
+#[test]
 fn customize_scrim_4_edges_excludes_left_and_right_side_panels() {
     use crate::fullscreen_anim::PhysicalRect;
     use crate::platform::ModalScrimGeometry;

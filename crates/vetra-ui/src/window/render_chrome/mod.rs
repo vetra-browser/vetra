@@ -3,6 +3,7 @@ mod bookmarks_bar;
 mod side_panel;
 mod tab_strip;
 mod toolbar_items;
+mod vertical_tab_motion;
 mod vertical_tab_strip;
 mod window_controls;
 
@@ -12,7 +13,12 @@ pub(in crate::window) use side_panel::{
 };
 #[cfg(test)]
 pub(super) use toolbar_items::{build_separator_box, compute_separator_device_metrics};
-pub(in crate::window) use vertical_tab_strip::VerticalTabStripRenderOptions;
+pub(in crate::window) use vertical_tab_motion::{
+    VerticalTabReflowState, compute_vertical_tab_resting_rects,
+};
+pub(in crate::window) use vertical_tab_strip::{
+    VERTICAL_TAB_ROW_HEIGHT_PX, VerticalTabStripRenderOptions,
+};
 #[cfg(test)]
 pub(super) use window_controls::resolve_frozen_badge_snapshot;
 #[cfg(test)]
@@ -54,6 +60,7 @@ pub(super) struct ChromePanelRenderCtx<'a> {
     pub(super) panel: ChromePanel,
     pub(super) is_vertical: bool,
     pub(super) side_collapsed: bool,
+    pub(super) side_expand_phase: f32,
     pub(super) side_panel_width_px: f32,
     pub(super) bar_style: vetra_core::style::StyleDeclaration,
     pub(super) nav_btn_style: ResolvedInteractiveStyle,
@@ -123,12 +130,14 @@ impl<'a> ChromePanelRenderCtx<'a> {
     fn new(
         window_ref: &'a VetraWindow,
         panel: ChromePanel,
-        side_panel_width_px: Option<f32>,
-        side_collapsed: bool,
-        scale_factor: f32,
-        now: Instant,
-        reduce_motion: bool,
+        options: &ChromePanelRenderOptions,
     ) -> Self {
+        let side_panel_width_px = options.side_panel_width_px;
+        let side_collapsed = options.side_collapsed;
+        let side_expand_phase = options.side_expand_phase;
+        let scale_factor = options.scale_factor;
+        let now = options.now;
+        let reduce_motion = options.reduce_motion;
         let panel_cfg = window_ref.settings.panels.get(panel);
         let panel_id = panel_cfg.map_or("panel", |p| p.id.as_str());
         let edge = panel_cfg.map_or(PanelEdge::Top, |p| p.edge);
@@ -178,6 +187,7 @@ impl<'a> ChromePanelRenderCtx<'a> {
             panel,
             is_vertical,
             side_collapsed,
+            side_expand_phase,
             side_panel_width_px: resolved_side_w,
             bar_style,
             nav_btn_style,
@@ -694,6 +704,7 @@ pub(in crate::window) struct ChromePanelRenderOptions {
     pub(in crate::window) panel_settled: bool,
     pub(in crate::window) side_panel_width_px: Option<f32>,
     pub(in crate::window) side_collapsed: bool,
+    pub(in crate::window) side_expand_phase: f32,
     pub(in crate::window) scale_factor: f32,
     pub(in crate::window) now: Instant,
     pub(in crate::window) reduce_motion: bool,
@@ -777,6 +788,137 @@ impl ChromePanelRenderCtx<'_> {
         row_div.into_any_element()
     }
 
+    fn nav_button_row_height_px(&self) -> f32 {
+        match self.nav_btn_style.base.height {
+            Some(vetra_core::style::Length::Px(h)) => h.max(1.0),
+            _ => {
+                style_vertical_pad_and_border(&self.nav_btn_style.base)
+                    + NAV_CONTROL_INNER_HEIGHT_PX
+            }
+        }
+    }
+
+    fn is_side_panel_mid_expand(&self) -> bool {
+        !self.reduce_motion && self.side_expand_phase > 0.001 && self.side_expand_phase < 0.999
+    }
+
+    fn side_panel_avail_width_px(&self) -> f32 {
+        (self.side_panel_width_px - style_horizontal_pad_and_border(&self.bar_style)).max(24.0)
+    }
+
+    fn flush_vertical_button_rows(
+        &self,
+        pending_rows: &mut Vec<Vec<usize>>,
+        panel_keys: &[ToolbarItemKey],
+        frame: &PanelRenderFrame,
+        out: &mut Vec<AnyElement>,
+        window: &mut Window,
+        cx: &mut Context<VetraWindow>,
+    ) {
+        if pending_rows.is_empty() {
+            return;
+        }
+        let total_buttons: usize = pending_rows.iter().map(Vec::len).sum();
+        if self.is_side_panel_mid_expand()
+            && total_buttons > 1
+            && pending_rows.len() < total_buttons
+        {
+            let row_counts: Vec<usize> = pending_rows.iter().map(Vec::len).collect();
+            let row_h = self.nav_button_row_height_px();
+            let glide = vertical_tab_motion::compute_vertical_grid_glide_layout(
+                vertical_tab_motion::VerticalGridGlideInput {
+                    row_counts: &row_counts,
+                    avail_w: self.side_panel_avail_width_px(),
+                    row_h,
+                    gap_px: self.bar_gap_px,
+                    expand_phase: self.side_expand_phase,
+                    scale_factor: self.scale_factor,
+                },
+            );
+            let mut no_strip = None;
+            let mut positioned = Vec::with_capacity(total_buttons);
+            for (idx, &slot) in pending_rows
+                .iter()
+                .flat_map(|row| row.iter().copied())
+                .zip(glide.tiles.iter())
+            {
+                let mut st = self.compute_item_state(idx, panel_keys[idx], false, cx);
+                st.fill_width = true;
+                if let Some(el) =
+                    self.render_single_panel_item(&st, frame, &mut no_strip, window, cx)
+                {
+                    positioned.push((slot, el));
+                }
+            }
+            out.push(vertical_tab_motion::render_vertical_glide_container(
+                glide.container_height_px,
+                row_h,
+                positioned,
+            ));
+            pending_rows.clear();
+            return;
+        }
+        for indices in pending_rows.drain(..) {
+            out.push(self.render_vertical_inline_row(panel_keys, indices, true, frame, window, cx));
+        }
+    }
+
+    fn resolve_vertical_panel_rows(
+        &self,
+        items: &[ToolbarItem],
+        visible: &[bool],
+    ) -> Vec<SidePanelRow> {
+        let pad_x = style_horizontal_pad_and_border(&self.bar_style);
+        let current_avail_w = (self.side_panel_width_px - pad_x).max(24.0);
+        if self.is_side_panel_mid_expand() {
+            let expanded_panel_w = self
+                .window_ref
+                .settings
+                .panels
+                .get(self.panel)
+                .map_or(self.side_panel_width_px, |p| {
+                    f32::from(p.resolved_width_px())
+                });
+            let expanded_avail_w = (expanded_panel_w - pad_x).max(24.0);
+            pack_side_panel_rows(items, visible, expanded_avail_w, self.bar_gap_px, false)
+        } else {
+            pack_side_panel_rows(
+                items,
+                visible,
+                current_avail_w,
+                self.bar_gap_px,
+                self.side_collapsed,
+            )
+        }
+    }
+
+    fn render_vertical_address_row(
+        &self,
+        panel_keys: &[ToolbarItemKey],
+        indices: Vec<usize>,
+        frame: &PanelRenderFrame,
+        out: &mut Vec<AnyElement>,
+        window: &mut Window,
+        cx: &mut Context<VetraWindow>,
+    ) {
+        if self.is_side_panel_mid_expand() && self.side_collapsed && indices.len() > 1 {
+            for idx in indices {
+                out.push(self.render_vertical_inline_row(
+                    panel_keys,
+                    vec![idx],
+                    true,
+                    frame,
+                    window,
+                    cx,
+                ));
+            }
+        } else {
+            out.push(
+                self.render_vertical_inline_row(panel_keys, indices, false, frame, window, cx),
+            );
+        }
+    }
+
     fn build_vertical_panel_rows(
         &self,
         panel_keys: &[ToolbarItemKey],
@@ -798,18 +940,23 @@ impl ChromePanelRenderCtx<'_> {
             })
             .collect();
         let visible: Vec<bool> = states.iter().map(|s| s.item_visible).collect();
-        let pad_x = style_horizontal_pad_and_border(&self.bar_style);
-        let avail_w = (self.side_panel_width_px - pad_x).max(24.0);
-        let rows = pack_side_panel_rows(
-            &items,
-            &visible,
-            avail_w,
-            self.bar_gap_px,
-            self.side_collapsed,
-        );
+        let rows = self.resolve_vertical_panel_rows(&items, &visible);
         let mut out = Vec::with_capacity(rows.len());
+        let mut pending_button_rows: Vec<Vec<usize>> = Vec::new();
 
         for row in rows {
+            if let SidePanelRow::ButtonRow(indices) = row {
+                pending_button_rows.push(indices);
+                continue;
+            }
+            self.flush_vertical_button_rows(
+                &mut pending_button_rows,
+                panel_keys,
+                frame,
+                &mut out,
+                window,
+                cx,
+            );
             match row {
                 SidePanelRow::TabStrip(idx) => {
                     if let Some(el) =
@@ -857,22 +1004,22 @@ impl ChromePanelRenderCtx<'_> {
                 SidePanelRow::Spacer { item_idx, flexible } => {
                     out.push(self.render_vertical_spacer_item(&states[item_idx], flexible, cx));
                 }
-                SidePanelRow::ButtonRow(indices) => {
-                    out.push(
-                        self.render_vertical_inline_row(
-                            panel_keys, indices, true, frame, window, cx,
-                        ),
-                    );
-                }
+                SidePanelRow::ButtonRow(_) => unreachable!(),
                 SidePanelRow::AddressRow(indices) => {
-                    out.push(
-                        self.render_vertical_inline_row(
-                            panel_keys, indices, false, frame, window, cx,
-                        ),
+                    self.render_vertical_address_row(
+                        panel_keys, indices, frame, &mut out, window, cx,
                     );
                 }
             }
         }
+        self.flush_vertical_button_rows(
+            &mut pending_button_rows,
+            panel_keys,
+            frame,
+            &mut out,
+            window,
+            cx,
+        );
         out
     }
 }
@@ -892,15 +1039,7 @@ impl VetraWindow {
             .get(panel)
             .map_or("panel", |p| p.id.as_str())
             .to_string();
-        let render_ctx = ChromePanelRenderCtx::new(
-            self,
-            panel,
-            options.side_panel_width_px,
-            options.side_collapsed,
-            options.scale_factor,
-            options.now,
-            options.reduce_motion,
-        );
+        let render_ctx = ChromePanelRenderCtx::new(self, panel, options);
         let (is_stop, reload_anim) = render_ctx.resolve_reload_state();
         let panel_keys = self.global_panel_keys(panel);
         let frame = PanelRenderFrame {

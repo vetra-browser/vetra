@@ -21,6 +21,15 @@ pub(super) struct DetachedTabDragState {
     pub(super) origin_window_pos_px: Option<(i32, i32)>,
 }
 
+#[derive(Clone, Copy)]
+struct VerticalPinnedGridMetrics {
+    origin_x: f32,
+    origin_y: f32,
+    avail_w: f32,
+    gap_px: f32,
+    pinned_cols: usize,
+}
+
 impl VetraWindow {
     fn resolve_single_tab_target_width(&self) -> f32 {
         let base_tab_style = self.stylesheet.resolve(None, &["tab"]);
@@ -156,6 +165,9 @@ impl VetraWindow {
             grab_offset_x: (axis_pos - axis_visual_start).max(0.0),
             grab_offset_y: (pointer_y - item_visual_top).max(0.0),
             current_x: axis_pos,
+            pointer_x,
+            pointer_y,
+            grab_offset_2d_x: (pointer_x - item_visual_left).max(0.0),
             turn_anchor_left: axis_visual_start,
             move_dir: 0,
             dragging: false,
@@ -205,7 +217,182 @@ impl VetraWindow {
         .detach();
     }
 
-    fn apply_tab_drag_reorder(
+    fn predict_and_refine_vertical_pinned_bounds(
+        &mut self,
+        drag: &TabDragState,
+        section_range: std::ops::Range<usize>,
+        grid: VerticalPinnedGridMetrics,
+        dragged_is_icon_only: bool,
+    ) -> Option<usize> {
+        let (mut predicted_rects, _) = super::render_chrome::compute_vertical_tab_resting_rects(
+            &self.state.tabs[section_range.clone()],
+            grid.pinned_cols,
+            grid.avail_w,
+            super::render_chrome::VERTICAL_TAB_ROW_HEIGHT_PX,
+            grid.gap_px,
+            None,
+            0.0,
+        );
+        let mut refined_idx = None;
+        // When an icon-only pinned tab crosses a full-width titled pinned row into an adjacent
+        // icon-only row, refine its horizontal column in the same tick if the pointer already lies
+        // over a sibling tile in that destination row (prevents a 2-step kick on the next tick).
+        if dragged_is_icon_only
+            && let Some(&(_, _, dragged_y, _, _)) = predicted_rects
+                .iter()
+                .find(|(id, _, _, _, _)| *id == drag.tab_id)
+            && let Some((same_row_idx, _)) =
+                predicted_rects
+                    .iter()
+                    .enumerate()
+                    .find(|&(_, &(id, rx, ry, rw, rh))| {
+                        id != drag.tab_id
+                            && (ry - dragged_y).abs() < 1.0
+                            && drag.pointer_x >= grid.origin_x + rx
+                            && drag.pointer_x <= grid.origin_x + rx + rw
+                            && drag.pointer_y >= grid.origin_y + ry
+                            && drag.pointer_y <= grid.origin_y + ry + rh
+                    })
+            && let Some((_, next_idx)) = self
+                .state
+                .move_tab(drag.tab_id, section_range.start + same_row_idx)
+        {
+            refined_idx = Some(next_idx);
+            let (refined_rects, _) = super::render_chrome::compute_vertical_tab_resting_rects(
+                &self.state.tabs[section_range],
+                grid.pinned_cols,
+                grid.avail_w,
+                super::render_chrome::VERTICAL_TAB_ROW_HEIGHT_PX,
+                grid.gap_px,
+                None,
+                0.0,
+            );
+            predicted_rects = refined_rects;
+        }
+        let mut map = self.tab_strip.bounds.borrow_mut();
+        for (id, x, y, w, h) in predicted_rects {
+            map.insert(
+                id,
+                Bounds::new(
+                    point(px(grid.origin_x + x), px(grid.origin_y + y)),
+                    size(px(w), px(h)),
+                ),
+            );
+        }
+        refined_idx
+    }
+
+    fn apply_vertical_pinned_2d_drag_reorder(
+        &mut self,
+        drag: &mut TabDragState,
+        scale: f32,
+        section_range: std::ops::Range<usize>,
+        tab_ids: &[TabId],
+    ) -> bool {
+        let section_offset = section_range.start;
+        let rects: Vec<(TabId, f32, f32, f32, f32)> = {
+            let map = self.tab_strip.bounds.borrow();
+            tab_ids
+                .iter()
+                .copied()
+                .filter_map(|id| {
+                    map.get(&id).map(|b| {
+                        (
+                            id,
+                            f32::from(b.origin.x),
+                            f32::from(b.origin.y),
+                            f32::from(b.size.width),
+                            f32::from(b.size.height),
+                        )
+                    })
+                })
+                .collect()
+        };
+        if rects.is_empty() {
+            return false;
+        }
+        let origin_x = rects
+            .iter()
+            .map(|(_, rx, _, _, _)| *rx)
+            .fold(f32::INFINITY, f32::min);
+        let origin_y = rects
+            .iter()
+            .map(|(_, _, ry, _, _)| *ry)
+            .fold(f32::INFINITY, f32::min);
+        let max_right = rects
+            .iter()
+            .map(|(_, rx, _, rw, _)| rx + rw)
+            .fold(f32::NEG_INFINITY, f32::max);
+        let avail_w = (max_right - origin_x).max(1.0);
+        let gap_px = self.resolve_tab_drag_gap_px(scale, true);
+        let pinned_cols = vertical_pinned_grid_columns(avail_w, gap_px);
+        let dragged_is_icon_only = self.state.tabs[section_range.clone()]
+            .iter()
+            .find(|t| t.id == drag.tab_id)
+            .is_some_and(vetra_core::Tab::is_pinned_icon_only);
+
+        let local_new_idx = if dragged_is_icon_only {
+            step_vertical_pinned_2d_drag_reorder(
+                drag.tab_id,
+                drag.pointer_x,
+                drag.pointer_y,
+                tab_ids,
+                &rects,
+            )
+        } else {
+            step_vertical_pinned_titled_drag_reorder(
+                drag,
+                &self.state.tabs[section_range.clone()],
+                &rects,
+                pinned_cols,
+            )
+        };
+        let Some(local_new_idx) = local_new_idx else {
+            return false;
+        };
+        let Some((prev_idx, mut final_idx)) = self
+            .state
+            .move_tab(drag.tab_id, section_offset + local_new_idx)
+        else {
+            return false;
+        };
+        let grid = VerticalPinnedGridMetrics {
+            origin_x,
+            origin_y,
+            avail_w,
+            gap_px,
+            pinned_cols,
+        };
+        if let Some(refined) = self.predict_and_refine_vertical_pinned_bounds(
+            drag,
+            section_range,
+            grid,
+            dragged_is_icon_only,
+        ) {
+            final_idx = refined;
+        }
+        debug!(
+            tab_id = drag.tab_id.0,
+            prev_idx, final_idx, dragged_is_icon_only, "tab_drag 2d vertical pinned reorder"
+        );
+        drag.dirty = true;
+        true
+    }
+
+    fn resolve_tab_drag_gap_px(&self, scale: f32, vertical: bool) -> f32 {
+        let raw_gap = self
+            .resolve_chrome_style(Some("tab-bar"), &[])
+            .gap
+            .unwrap_or(if vertical { 4.0 } else { 6.0 })
+            .max(if vertical { 2.0 } else { 0.0 });
+        if vertical {
+            raw_gap
+        } else {
+            snap_to_device_px(raw_gap, scale)
+        }
+    }
+
+    pub(super) fn apply_tab_drag_reorder(
         &mut self,
         drag: &mut TabDragState,
         scale: f32,
@@ -232,6 +419,19 @@ impl VetraWindow {
             .iter()
             .map(|t| t.id)
             .collect();
+        if vertical
+            && is_pinned
+            && self.state.tabs[section_range.clone()]
+                .iter()
+                .any(vetra_core::Tab::is_pinned_icon_only)
+        {
+            return self.apply_vertical_pinned_2d_drag_reorder(
+                drag,
+                scale,
+                section_range,
+                &tab_ids,
+            );
+        }
         let bounds_list: Vec<(TabId, f32, f32)> = {
             let map = self.tab_strip.bounds.borrow();
             tab_ids
@@ -263,13 +463,7 @@ impl VetraWindow {
             .iter()
             .map(|t| t.id)
             .collect();
-        let raw_gap = self
-            .stylesheet
-            .resolve(Some("tab-bar"), &[])
-            .gap
-            .unwrap_or(if vertical { 4.0 } else { 6.0 })
-            .max(0.0);
-        let gap_px = snap_to_device_px(raw_gap, scale);
+        let gap_px = self.resolve_tab_drag_gap_px(scale, vertical);
         let predicted = predict_tab_slot_lefts(&next_order, &bounds_list, gap_px);
         if !predicted.is_empty() {
             let mut map = self.tab_strip.bounds.borrow_mut();
@@ -378,8 +572,12 @@ impl VetraWindow {
         };
         let vertical = self.is_tab_strip_vertical();
         let cur_axis = if vertical { cur_y } else { cur_x };
-        let pointer_moved = (cur_axis - drag.current_x).abs() > 0.25;
+        let pointer_moved = (cur_axis - drag.current_x).abs() > 0.25
+            || (cur_x - drag.pointer_x).abs() > 0.25
+            || (cur_y - drag.pointer_y).abs() > 0.25;
         drag.current_x = cur_axis;
+        drag.pointer_x = cur_x;
+        drag.pointer_y = cur_y;
 
         let mut became_dragging = false;
         if !drag.dragging {
@@ -463,25 +661,72 @@ impl VetraWindow {
             dirty = drag.dirty,
             "finish_tab_drag"
         );
-        if let Some(b) = self.tab_strip.bounds.borrow().get(&drag.tab_id) {
-            let slot_left = f32::from(b.origin.x);
-            let dragged_w = f32::from(b.size.width);
-            let (vp_left, vp_right) = (*self.tab_strip.viewport_bounds.borrow()).map_or(
-                (f32::NEG_INFINITY, f32::INFINITY),
-                |vp| {
+        let vertical = self.is_tab_strip_vertical();
+        let dragged_is_icon_only = self
+            .state
+            .tabs
+            .iter()
+            .find(|t| t.id == drag.tab_id)
+            .is_some_and(vetra_core::Tab::is_pinned_icon_only);
+        if let Some(b) = self.tab_strip.bounds.borrow().get(&drag.tab_id).copied() {
+            let vp = *self.tab_strip.viewport_bounds.borrow();
+            if vertical {
+                let slot_top = f32::from(b.origin.y);
+                let dragged_h = f32::from(b.size.height);
+                let (vp_top, vp_bottom) = vp.map_or((f32::NEG_INFINITY, f32::INFINITY), |vp| {
+                    let t = f32::from(vp.origin.y);
+                    (t, t + f32::from(vp.size.height))
+                });
+                let remaining_dy =
+                    compute_tab_drag_visual_dx(drag, slot_top, dragged_h, vp_top, vp_bottom);
+                if remaining_dy.abs() > 0.1 {
+                    self.tab_strip
+                        .slide_offsets
+                        .entry(drag.tab_id)
+                        .or_default()
+                        .set_exact(remaining_dy);
+                    self.tab_strip.slide_last_step = None;
+                }
+                if dragged_is_icon_only {
+                    let slot_left = f32::from(b.origin.x);
+                    let dragged_w = f32::from(b.size.width);
+                    let desired_left = drag.pointer_x - drag.grab_offset_2d_x;
+                    let visual_left = if let Some(vp) = vp {
+                        let strip_left = f32::from(vp.origin.x);
+                        let strip_right = strip_left + f32::from(vp.size.width);
+                        if strip_right > strip_left + dragged_w {
+                            desired_left.clamp(strip_left, strip_right - dragged_w)
+                        } else {
+                            strip_left
+                        }
+                    } else {
+                        desired_left
+                    };
+                    let horiz_offset_px = visual_left - slot_left;
+                    if horiz_offset_px.abs() > 0.1 {
+                        self.tab_strip
+                            .vertical_layout_reflow
+                            .borrow_mut()
+                            .set_offset_x(drag.tab_id, horiz_offset_px, Instant::now());
+                    }
+                }
+            } else {
+                let slot_left = f32::from(b.origin.x);
+                let dragged_w = f32::from(b.size.width);
+                let (vp_left, vp_right) = vp.map_or((f32::NEG_INFINITY, f32::INFINITY), |vp| {
                     let l = f32::from(vp.origin.x);
                     (l, l + f32::from(vp.size.width))
-                },
-            );
-            let remaining_dx =
-                compute_tab_drag_visual_dx(drag, slot_left, dragged_w, vp_left, vp_right);
-            if remaining_dx.abs() > 0.1 {
-                self.tab_strip
-                    .slide_offsets
-                    .entry(drag.tab_id)
-                    .or_default()
-                    .set_exact(remaining_dx);
-                self.tab_strip.slide_last_step = None;
+                });
+                let remaining_dx =
+                    compute_tab_drag_visual_dx(drag, slot_left, dragged_w, vp_left, vp_right);
+                if remaining_dx.abs() > 0.1 {
+                    self.tab_strip
+                        .slide_offsets
+                        .entry(drag.tab_id)
+                        .or_default()
+                        .set_exact(remaining_dx);
+                    self.tab_strip.slide_last_step = None;
+                }
             }
         }
         if drag.dirty {
@@ -538,6 +783,55 @@ impl VetraWindow {
         }
     }
 
+    pub(super) fn resolve_detached_tab_grab_metrics(
+        &self,
+        drag: TabDragState,
+    ) -> (f32, f32, f32, f32) {
+        let vertical = self.is_tab_strip_vertical();
+        let is_pinned_icon_only = self
+            .state
+            .tabs
+            .iter()
+            .find(|t| t.id == drag.tab_id)
+            .is_some_and(vetra_core::Tab::is_pinned_icon_only);
+        let source_tab_w = self
+            .tab_strip
+            .bounds
+            .borrow()
+            .get(&drag.tab_id)
+            .map_or_else(
+                || self.resolve_single_tab_target_width(),
+                |b| f32::from(b.size.width),
+            );
+        let target_tab_w = if vertical {
+            let is_auto_hide = self
+                .settings
+                .panels
+                .iter()
+                .any(|p| p.items.contains(&ToolbarItem::TabStrip) && p.auto_hide);
+            if is_auto_hide {
+                super::render_chrome::VERTICAL_TAB_ROW_HEIGHT_PX
+            } else {
+                (*self.tab_strip.viewport_bounds.borrow())
+                    .or_else(|| self.tab_strip.bar_bounds.get())
+                    .map_or(source_tab_w, |b| f32::from(b.size.width))
+                    .max(super::render_chrome::VERTICAL_TAB_ROW_HEIGHT_PX)
+            }
+        } else if is_pinned_icon_only {
+            self.resolve_pinned_icon_only_tab_width_px()
+        } else {
+            self.resolve_single_tab_target_width()
+        };
+        let source_grab_x = if vertical {
+            drag.grab_offset_2d_x
+        } else {
+            drag.grab_offset_x
+        };
+        let target_grab_x = compute_detached_tab_grab_x(source_grab_x, source_tab_w, target_tab_w);
+        let target_grab_y = drag.grab_offset_y.clamp(4.0, 28.0);
+        (source_tab_w, target_tab_w, target_grab_x, target_grab_y)
+    }
+
     fn start_single_tab_window_drag(
         &mut self,
         drag: TabDragState,
@@ -553,16 +847,14 @@ impl VetraWindow {
             self.window_scale_bits.load(Ordering::Relaxed),
         ));
         let origin_window_pos_px = get_window_outer_rect_px(hwnd_raw).map(|(l, t, _, _)| (l, t));
-        let source_tab_w = self
-            .tab_strip
-            .bounds
-            .borrow()
-            .get(&drag.tab_id)
-            .map_or_else(
-                || self.resolve_single_tab_target_width(),
-                |b| f32::from(b.size.width),
-            );
-        let max_tab_w = self.resolve_single_tab_target_width();
+        let vertical = self.is_tab_strip_vertical();
+        let source_grab_x = if vertical {
+            drag.grab_offset_2d_x
+        } else {
+            drag.grab_offset_x
+        };
+        let (source_tab_w, _, target_grab_x, target_grab_y) =
+            self.resolve_detached_tab_grab_metrics(drag);
         let (strip_x, strip_y) = self.tab_strip.bar_bounds.get().map_or((8.0, 4.0), |b| {
             (f32::from(b.origin.x), f32::from(b.origin.y))
         });
@@ -583,9 +875,6 @@ impl VetraWindow {
             .is_some_and(|p| p.maximized);
 
         let (anchor_left_px, anchor_top_px, grab_x, grab_y) = if is_maximized {
-            let target_grab_x =
-                compute_detached_tab_grab_x(drag.grab_offset_x, source_tab_w, max_tab_w);
-            let target_grab_y = drag.grab_offset_y.clamp(4.0, 28.0);
             let (client_offset_left, client_offset_top) =
                 get_window_client_origin_offset_px(hwnd_raw);
             let ax = client_offset_left
@@ -606,14 +895,14 @@ impl VetraWindow {
             (
                 sx - outer_l,
                 sy - outer_t,
-                drag.grab_offset_x,
+                source_grab_x,
                 drag.grab_offset_y,
             )
         } else {
             (
-                vetra_core::num::f32_to_i32(((strip_x + drag.grab_offset_x) * scale).round()),
+                vetra_core::num::f32_to_i32(((strip_x + source_grab_x) * scale).round()),
                 vetra_core::num::f32_to_i32(((strip_y + drag.grab_offset_y) * scale).round()),
-                drag.grab_offset_x,
+                source_grab_x,
                 drag.grab_offset_y,
             )
         };
@@ -646,22 +935,11 @@ impl VetraWindow {
         let scale = sanitize_scale_factor(f32::from_bits(
             self.window_scale_bits.load(Ordering::Relaxed),
         ));
-        let source_tab_w = self
-            .tab_strip
-            .bounds
-            .borrow()
-            .get(&drag.tab_id)
-            .map_or_else(
-                || self.resolve_single_tab_target_width(),
-                |b| f32::from(b.size.width),
-            );
-        let max_tab_w = self.resolve_single_tab_target_width();
+        let (_, target_tab_w, target_grab_x, target_grab_y) =
+            self.resolve_detached_tab_grab_metrics(drag);
         let (strip_x, strip_y) = self.tab_strip.bar_bounds.get().map_or((8.0, 4.0), |b| {
             (f32::from(b.origin.x), f32::from(b.origin.y))
         });
-        let target_grab_x =
-            compute_detached_tab_grab_x(drag.grab_offset_x, source_tab_w, max_tab_w);
-        let target_grab_y = drag.grab_offset_y.clamp(4.0, 28.0);
         let (client_offset_left, client_offset_top) =
             get_window_client_origin_offset_px(source_hwnd);
         let anchor_left_px = client_offset_left
@@ -740,7 +1018,7 @@ impl VetraWindow {
             tab_id,
             favicon_img,
             (strip_x, strip_y),
-            (target_grab_x, target_grab_y, max_tab_w, scale),
+            (target_grab_x, target_grab_y, target_tab_w, scale),
             (origin_host_id, origin_tab_index),
             cx,
         );
@@ -1209,7 +1487,7 @@ impl VetraWindow {
         .detach();
     }
 
-    fn compute_transferred_tab_insert_index(
+    pub(super) fn compute_transferred_tab_insert_index(
         &self,
         is_pinned: bool,
         explicit_index: Option<usize>,
@@ -1224,7 +1502,43 @@ impl VetraWindow {
         if let Some(idx) = explicit_index {
             return idx.clamp(min_idx, max_idx);
         }
-        if let Some((tx, _)) = cursor_logical {
+        if let Some((tx, ty)) = cursor_logical {
+            if self.is_tab_strip_vertical() {
+                if is_pinned && pinned_count > 0 {
+                    let pinned_rects: Vec<(TabId, f32, f32, f32, f32)> = {
+                        let map = self.tab_strip.bounds.borrow();
+                        self.state.tabs[..pinned_count]
+                            .iter()
+                            .filter_map(|t| {
+                                map.get(&t.id).map(|b| {
+                                    (
+                                        t.id,
+                                        f32::from(b.origin.x),
+                                        f32::from(b.origin.y),
+                                        f32::from(b.size.width),
+                                        f32::from(b.size.height),
+                                    )
+                                })
+                            })
+                            .collect()
+                    };
+                    return compute_vertical_pinned_dock_insert_index(tx, ty, &pinned_rects)
+                        .clamp(min_idx, max_idx);
+                }
+                let existing_y_bounds: Vec<(TabId, f32, f32)> = {
+                    let map = self.tab_strip.bounds.borrow();
+                    self.state
+                        .tabs
+                        .iter()
+                        .filter_map(|t| {
+                            map.get(&t.id)
+                                .map(|b| (t.id, f32::from(b.origin.y), f32::from(b.size.height)))
+                        })
+                        .collect()
+                };
+                return compute_tab_dock_insert_index(ty, &existing_y_bounds)
+                    .clamp(min_idx, max_idx);
+            }
             let existing_bounds: Vec<(TabId, f32, f32)> = {
                 let map = self.tab_strip.bounds.borrow();
                 self.state
@@ -1241,7 +1555,76 @@ impl VetraWindow {
         max_idx
     }
 
-    fn seed_resumed_transferred_tab_drag(
+    fn predict_vertical_tab_slot_bounds(
+        &self,
+        tab_id: TabId,
+        fallback_x: f32,
+        fallback_y: f32,
+    ) -> (f32, f32, f32, f32) {
+        let row_h = super::render_chrome::VERTICAL_TAB_ROW_HEIGHT_PX;
+        let vp =
+            (*self.tab_strip.viewport_bounds.borrow()).or_else(|| self.tab_strip.bar_bounds.get());
+        let Some(vp) = vp else {
+            return (fallback_x, fallback_y, row_h, row_h);
+        };
+        let scroll_y = f32::from(self.tab_strip.vertical_scroll.offset().y);
+        let (min_x, max_r) = {
+            let map = self.tab_strip.bounds.borrow();
+            let mut lo = f32::INFINITY;
+            let mut hi = f32::NEG_INFINITY;
+            for t in &self.state.tabs {
+                if t.id != tab_id
+                    && let Some(b) = map.get(&t.id)
+                {
+                    lo = lo.min(f32::from(b.origin.x));
+                    hi = hi.max(f32::from(b.origin.x + b.size.width));
+                }
+            }
+            (lo, hi)
+        };
+        let origin_x = if min_x.is_finite() {
+            min_x
+        } else {
+            f32::from(vp.origin.x)
+        };
+        let avail_w = if min_x.is_finite() && max_r > min_x {
+            max_r - min_x
+        } else {
+            f32::from(vp.size.width)
+        }
+        .max(1.0);
+        let origin_y = f32::from(vp.origin.y) + scroll_y;
+        let scale = sanitize_scale_factor(f32::from_bits(
+            self.window_scale_bits.load(Ordering::Relaxed),
+        ));
+        let gap_px = self.resolve_tab_drag_gap_px(scale, true);
+        let pinned_cols = vertical_pinned_grid_columns(avail_w, gap_px);
+        let pinned_count = self.state.pinned_tab_count();
+        let has_pinned_sep = pinned_count > 0 && pinned_count < self.state.tabs.len();
+        let pinned_sep_index = has_pinned_sep.then_some(pinned_count);
+        let sep_slot_h = if has_pinned_sep {
+            1.0 + gap_px * 2.0
+        } else {
+            0.0
+        };
+        let (rects, _) = super::render_chrome::compute_vertical_tab_resting_rects(
+            &self.state.tabs,
+            pinned_cols,
+            avail_w,
+            row_h,
+            gap_px,
+            pinned_sep_index,
+            sep_slot_h,
+        );
+        rects
+            .into_iter()
+            .find(|(id, _, _, _, _)| *id == tab_id)
+            .map_or((origin_x, fallback_y, avail_w, row_h), |(_, x, y, w, h)| {
+                (origin_x + x, origin_y + y, w, h)
+            })
+    }
+
+    pub(super) fn seed_resumed_transferred_tab_drag(
         &mut self,
         tab_id: TabId,
         detached_drag: DetachedTabDragState,
@@ -1249,6 +1632,48 @@ impl VetraWindow {
         tx: f32,
         ty: f32,
     ) -> u64 {
+        let generation = self.tab_strip.drag_generation.wrapping_add(1);
+        self.tab_strip.drag_generation = generation;
+        if self.is_tab_strip_vertical() {
+            let (slot_left, slot_top, slot_w, slot_h) = self.predict_vertical_tab_slot_bounds(
+                tab_id,
+                tx - detached_drag.grab_offset_x,
+                ty - detached_drag.grab_offset_y,
+            );
+            self.tab_strip.bounds.borrow_mut().insert(
+                tab_id,
+                bounds(
+                    point(px(slot_left), px(slot_top)),
+                    size(px(slot_w), px(slot_h)),
+                ),
+            );
+            let grab_x = compute_detached_tab_grab_x(
+                detached_drag.grab_offset_x,
+                detached_drag.tab_width_px,
+                slot_w,
+            );
+            let grab_y = detached_drag
+                .grab_offset_y
+                .clamp(4.0, (slot_h - 4.0).max(4.0));
+            self.tab_strip.drag = Some(TabDragState {
+                tab_id,
+                start_x: tx,
+                start_y: ty,
+                grab_offset_x: grab_y,
+                grab_offset_y: grab_y,
+                current_x: ty,
+                pointer_x: tx,
+                pointer_y: ty,
+                grab_offset_2d_x: grab_x,
+                turn_anchor_left: ty - grab_y,
+                move_dir: 0,
+                dragging: true,
+                dirty: true,
+                origin_host_id: detached_drag.origin_host_id,
+                origin_tab_index: detached_drag.origin_tab_index,
+            });
+            return generation;
+        }
         let (slot_left, slot_w) = new_slot.map_or(
             (tx - detached_drag.grab_offset_x, detached_drag.tab_width_px),
             |(_, x, w)| (x, w),
@@ -1275,8 +1700,6 @@ impl VetraWindow {
             detached_drag.tab_width_px,
             slot_w,
         );
-        let generation = self.tab_strip.drag_generation.wrapping_add(1);
-        self.tab_strip.drag_generation = generation;
         self.tab_strip.drag = Some(TabDragState {
             tab_id,
             start_x: tx,
@@ -1284,6 +1707,9 @@ impl VetraWindow {
             grab_offset_x: grab_x,
             grab_offset_y: detached_drag.grab_offset_y,
             current_x: tx,
+            pointer_x: tx,
+            pointer_y: ty,
+            grab_offset_2d_x: grab_x,
             turn_anchor_left: tx - grab_x,
             move_dir: 0,
             dragging: true,
@@ -1321,9 +1747,8 @@ impl VetraWindow {
                 .slide
                 .set_target(true, now, !self.settings.animations);
         }
-        let old_strip = self
-            .settings
-            .animations
+        let vertical = self.is_tab_strip_vertical();
+        let old_strip = (!vertical && self.settings.animations)
             .then(|| self.compute_settled_tab_strip_slots())
             .flatten();
 
@@ -1350,15 +1775,17 @@ impl VetraWindow {
         self.tab_strip.pending_reveal_tab.set(Some(tab_id));
         self.sync_active_tab_with_engine();
 
-        if self.settings.animations
+        if !vertical
+            && self.settings.animations
             && self.tab_strip.slide.should_render_panel()
             && let Some(ref old) = old_strip
         {
             self.apply_tab_strip_sync(old, Some(tab_id));
         }
 
-        let new_slot = self
-            .compute_settled_tab_strip_slots()
+        let new_slot = (!vertical)
+            .then(|| self.compute_settled_tab_strip_slots())
+            .flatten()
             .and_then(|s| s.slots.into_iter().find(|(id, _, _)| *id == tab_id));
 
         if let Some((detached_drag, _, _)) = resume_drag

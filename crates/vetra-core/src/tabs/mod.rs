@@ -39,6 +39,8 @@ pub struct Tab {
     pub url: String,
     pub lifecycle: TabLifecycle,
     pub pinned: bool,
+    #[serde(default)]
+    pub pinned_show_title: bool,
     pub parent: Option<TabId>,
     pub can_go_back: bool,
     pub can_go_forward: bool,
@@ -95,6 +97,7 @@ impl Tab {
             url,
             lifecycle: TabLifecycle::Unloaded,
             pinned: false,
+            pinned_show_title: false,
             parent: None,
             can_go_back: false,
             can_go_forward: false,
@@ -120,6 +123,12 @@ impl Tab {
     #[must_use]
     pub fn is_internal(&self) -> bool {
         self.internal_page().is_some()
+    }
+
+    /// Returns `true` when this tab is pinned and currently displayed in compact icon-only mode.
+    #[must_use]
+    pub const fn is_pinned_icon_only(&self) -> bool {
+        self.pinned && !self.pinned_show_title
     }
 
     /// Returns `true` when the tab should display its active audio/mute playback indicator
@@ -165,6 +174,7 @@ pub struct ClosedTab {
     pub title: String,
     pub index: usize,
     pub pinned: bool,
+    pub pinned_show_title: bool,
     pub parent: Option<TabId>,
     pub favicon_png: Option<Arc<[u8]>>,
     pub nav_entries: Vec<TabHistoryItem>,
@@ -507,6 +517,7 @@ impl BrowserState {
             title: tab.title.clone(),
             index,
             pinned: tab.pinned,
+            pinned_show_title: tab.pinned && tab.pinned_show_title,
             parent: tab.parent,
             favicon_png: tab.favicon_png.clone(),
             nav_entries: tab.nav_entries.clone(),
@@ -529,6 +540,7 @@ impl BrowserState {
         }
         tab.favicon_png = closed.favicon_png;
         tab.pinned = closed.pinned;
+        tab.pinned_show_title = closed.pinned && closed.pinned_show_title;
         tab.parent = closed.parent;
         tab.is_audio_muted = !is_internal && closed.is_audio_muted;
         if closed.nav_entries.is_empty() {
@@ -718,6 +730,7 @@ impl BrowserState {
         let pinned_before = self.pinned_tab_count();
         let mut tab = self.tabs.remove(from_idx);
         tab.pinned = pinned;
+        tab.pinned_show_title = false;
         tab.parent = None;
         let target_idx = if pinned {
             pinned_before.min(self.tabs.len())
@@ -734,6 +747,30 @@ impl BrowserState {
         let next_pinned = !self.tabs.iter().find(|t| t.id == id)?.pinned;
         let (from_idx, to_idx) = self.set_tab_pinned(id, next_pinned)?;
         Some((next_pinned, from_idx, to_idx))
+    }
+
+    /// Sets whether a pinned tab displays its title (`true`) or stays compact icon-only (`false`).
+    /// Returns `true` when the tab is pinned and the flag changed.
+    pub fn set_tab_pinned_show_title(&mut self, id: TabId, show_title: bool) -> bool {
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) else {
+            return false;
+        };
+        if !tab.pinned || tab.pinned_show_title == show_title {
+            return false;
+        }
+        tab.pinned_show_title = show_title;
+        true
+    }
+
+    /// Toggles whether a pinned tab displays its title.
+    /// Returns `Some(new_show_title)` when the tab exists and is pinned.
+    pub fn toggle_tab_pinned_show_title(&mut self, id: TabId) -> Option<bool> {
+        let tab = self.tabs.iter_mut().find(|t| t.id == id)?;
+        if !tab.pinned {
+            return None;
+        }
+        tab.pinned_show_title = !tab.pinned_show_title;
+        Some(tab.pinned_show_title)
     }
 
     #[must_use]
@@ -1541,5 +1578,46 @@ mod tests {
         assert_eq!(state.tabs[1].id, reopened);
         assert!(state.tabs[1].pinned);
         assert_eq!(state.tabs[1].url, "https://p2.test");
+    }
+
+    #[test]
+    fn pinned_tabs_default_to_icon_only_toggle_title_reset_on_unpin_and_reopen_preserves_flag() {
+        let mut state = BrowserState::default();
+        let t1 = state.open_tab("https://a.test", true);
+        let t2 = state.open_tab("https://b.test", false);
+
+        // Unpinned tabs ignore pinned_show_title toggles.
+        assert_eq!(state.toggle_tab_pinned_show_title(t1), None);
+        assert!(!state.tab_mut(t1).unwrap().is_pinned_icon_only());
+
+        // Pinning defaults to icon-only (`pinned_show_title == false`).
+        state.set_tab_pinned(t1, true);
+        assert!(state.tab_mut(t1).unwrap().is_pinned_icon_only());
+        assert!(!state.tab_mut(t1).unwrap().pinned_show_title);
+
+        // Toggle title on and verify `is_pinned_icon_only()` flips.
+        assert_eq!(state.toggle_tab_pinned_show_title(t1), Some(true));
+        assert!(state.tab_mut(t1).unwrap().pinned_show_title);
+        assert!(!state.tab_mut(t1).unwrap().is_pinned_icon_only());
+
+        // Closing and reopening preserves `pinned_show_title = true`.
+        state.close_tab(t1);
+        let reopened = state.reopen_closed_tab(true).expect("reopen pinned tab");
+        assert!(state.tab_mut(reopened).unwrap().pinned);
+        assert!(state.tab_mut(reopened).unwrap().pinned_show_title);
+        assert!(!state.tab_mut(reopened).unwrap().is_pinned_icon_only());
+
+        // Unpinning and re-pinning resets back to icon-only default.
+        state.set_tab_pinned(reopened, false);
+        assert!(!state.tab_mut(reopened).unwrap().pinned_show_title);
+        state.set_tab_pinned(reopened, true);
+        assert!(state.tab_mut(reopened).unwrap().is_pinned_icon_only());
+
+        // Duplicating a pinned tab with title creates an unpinned tab with default flag.
+        assert_eq!(state.toggle_tab_pinned_show_title(reopened), Some(true));
+        let dup = state.duplicate_tab(reopened, false).expect("duplicate");
+        assert!(!state.tab_mut(dup).unwrap().pinned);
+        assert!(!state.tab_mut(dup).unwrap().pinned_show_title);
+        assert!(state.tab_mut(t2).is_some());
     }
 }

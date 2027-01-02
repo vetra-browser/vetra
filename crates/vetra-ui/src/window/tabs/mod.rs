@@ -192,6 +192,7 @@ impl VetraWindow {
                 id,
                 title: tab.title.clone(),
                 is_pinned: tab.pinned,
+                is_pinned_icon_only: tab.is_pinned_icon_only(),
                 classes,
                 favicon_opacity,
                 leading,
@@ -233,7 +234,19 @@ impl VetraWindow {
         self.tab_strip.widths.borrow_mut().remove(&id);
     }
 
-    fn resolve_settled_tab_width_bounds(&self) -> (f32, f32, Vec<f32>) {
+    pub(in crate::window) fn resolve_pinned_icon_only_tab_width_px(&self) -> f32 {
+        let decl = self
+            .stylesheet
+            .resolve(None, &["tab", "pinned", "icon-only"]);
+        decl.width
+            .and_then(|len| match len {
+                vetra_core::style::Length::Px(v) if v >= 24.0 => Some(v),
+                _ => None,
+            })
+            .unwrap_or(PINNED_ICON_ONLY_TAB_WIDTH_PX)
+    }
+
+    fn resolve_settled_tab_width_bounds(&self) -> (f32, f32, Vec<TabWidthSpec>) {
         let theme_min_u16 = resolve_theme_min_tab_width_px(&self.stylesheet);
         let theme_min_tab_width_px = f32::from(theme_min_u16);
         let base_tab_decl = self.stylesheet.resolve(None, &["tab"]);
@@ -269,24 +282,35 @@ impl VetraWindow {
             .gap
             .unwrap_or(DEFAULT_TAB_INNER_GAP_PX)
             .max(0.0);
-        let per_tab_floors_px: Vec<f32> = self
+        let compact_pinned_w = self.resolve_pinned_icon_only_tab_width_px();
+        let per_tab_specs: Vec<TabWidthSpec> = self
             .state
             .tabs
             .iter()
             .map(|tab| {
-                if tab.shows_audio_indicator() {
-                    let three_icons_floor = base_tab_pad_border_x
+                if tab.is_pinned_icon_only() {
+                    TabWidthSpec::Fixed(compact_pinned_w)
+                } else if tab.shows_audio_indicator() {
+                    let close_extra = if tab.pinned {
+                        0.0
+                    } else {
+                        base_tab_gap_px + TAB_CONTROL_INNER_HEIGHT_PX
+                    };
+                    let icons_floor = base_tab_pad_border_x
                         + TAB_FAVICON_SIZE_PX
-                        + base_tab_gap_px
-                        + TAB_CONTROL_INNER_HEIGHT_PX
+                        + close_extra
                         + (TAB_CONTROL_INNER_HEIGHT_PX + base_tab_gap_px);
-                    min_tab_width_px.max(three_icons_floor)
+                    TabWidthSpec::Flex {
+                        floor_px: min_tab_width_px.max(icons_floor),
+                    }
                 } else {
-                    min_tab_width_px
+                    TabWidthSpec::Flex {
+                        floor_px: min_tab_width_px,
+                    }
                 }
             })
             .collect();
-        (min_tab_width_px, max_tab_width_px, per_tab_floors_px)
+        (min_tab_width_px, max_tab_width_px, per_tab_specs)
     }
 
     pub(in crate::window) fn compute_settled_tab_strip_slots(
@@ -323,7 +347,7 @@ impl VetraWindow {
             )
         };
 
-        let (min_tab_width_px, max_tab_width_px, per_tab_floors_px) =
+        let (min_tab_width_px, max_tab_width_px, per_tab_specs) =
             self.resolve_settled_tab_width_bounds();
         let live_tab_factors = vec![1.0_f32; self.state.tabs.len()];
         let arrows_phase = self.tab_strip.scroll_buttons.borrow().reveal_phase();
@@ -335,7 +359,7 @@ impl VetraWindow {
         } else {
             0.0
         };
-        let layout = compute_tab_bar_layout_with_floors_and_separator(
+        let layout = compute_tab_bar_layout_with_specs(
             TabBarLayoutInput {
                 bar_inner_width_px,
                 scale_factor,
@@ -348,7 +372,7 @@ impl VetraWindow {
                 scroll_btn_width_px: TAB_SCROLL_BTN_WIDTH_PX,
                 arrows_phase: Some(arrows_phase),
             },
-            &per_tab_floors_px,
+            &per_tab_specs,
             settled_sep_w,
             settled_sep_w,
         );
@@ -366,7 +390,7 @@ impl VetraWindow {
                     cursor += settled_sep_w;
                 }
             }
-            let w = layout.resolve_tab_width_with_floor_px(idx, per_tab_floors_px[idx]);
+            let w = layout.resolve_tab_width_with_spec_px(idx, per_tab_specs[idx]);
             slots.push((tab.id, strip_start_x - scroll_x + cursor, w));
             cursor += w;
         }
@@ -494,17 +518,37 @@ impl VetraWindow {
             .then(|| self.compute_settled_tab_strip_slots())
             .flatten();
         let fade_now = Instant::now();
+        let was_icon_only = self
+            .state
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .is_some_and(vetra_core::Tab::is_pinned_icon_only);
         let Some((pinned, from_idx, final_idx)) = self.state.toggle_tab_pinned(tab_id) else {
             return;
         };
+        let is_icon_only = self
+            .state
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .is_some_and(vetra_core::Tab::is_pinned_icon_only);
         if self.settings.animations {
             self.tab_strip
                 .tab_close_reveal
                 .borrow_mut()
                 .entry(tab_id)
                 .or_insert_with(|| CollapseMotionState::new_inline(pinned, fade_now));
+            if was_icon_only != is_icon_only {
+                self.tab_strip
+                    .tab_title_reveal
+                    .borrow_mut()
+                    .entry(tab_id)
+                    .or_insert_with(|| CollapseMotionState::new_inline(!was_icon_only, fade_now));
+            }
         } else {
             self.tab_strip.tab_close_reveal.borrow_mut().remove(&tab_id);
+            self.tab_strip.tab_title_reveal.borrow_mut().remove(&tab_id);
         }
         debug!(
             ?tab_id,
@@ -528,6 +572,40 @@ impl VetraWindow {
             }
             self.apply_tab_strip_sync(old, moved_jump);
         }
+        self.tab_strip.pending_reveal_tab.set(Some(tab_id));
+        self.stage_unsaved_session_snapshot(fade_now);
+        self.bump_animation_pacing();
+        cx.notify();
+    }
+
+    pub(in crate::window) fn toggle_tab_pinned_show_title(
+        &mut self,
+        tab_id: TabId,
+        cx: &mut Context<Self>,
+    ) {
+        let was_icon_only = self
+            .state
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .is_some_and(vetra_core::Tab::is_pinned_icon_only);
+        let fade_now = Instant::now();
+        let Some(show_title) = self.state.toggle_tab_pinned_show_title(tab_id) else {
+            return;
+        };
+        if self.settings.animations {
+            self.tab_strip
+                .tab_title_reveal
+                .borrow_mut()
+                .entry(tab_id)
+                .or_insert_with(|| CollapseMotionState::new_inline(!was_icon_only, fade_now));
+            if self.is_tab_strip_vertical() {
+                self.tab_strip.item_fade_in.insert(tab_id, fade_now);
+            }
+        } else {
+            self.tab_strip.tab_title_reveal.borrow_mut().remove(&tab_id);
+        }
+        debug!(?tab_id, show_title, "Toggled pinned tab title visibility");
         self.tab_strip.pending_reveal_tab.set(Some(tab_id));
         self.stage_unsaved_session_snapshot(fade_now);
         self.bump_animation_pacing();
@@ -1043,6 +1121,9 @@ impl VetraWindow {
             }
             TabContextAction::TogglePin => {
                 self.toggle_tab_pin(tab_id, cx);
+            }
+            TabContextAction::TogglePinnedTitle => {
+                self.toggle_tab_pinned_show_title(tab_id, cx);
             }
             TabContextAction::CopyAddress => {
                 self.copy_tab_address(tab_id, cx);

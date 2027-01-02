@@ -107,16 +107,19 @@ use crate::platform::{
     present_dimming_scrim_hwnd, present_dimming_scrim_hwnd_with_factor,
 };
 use crate::tab_layout::{
-    DetachedDragHoverRaise, TabBarLayout, TabBarLayoutInput, TabDragState, TabSwitchCtx,
+    DetachedDragHoverRaise, PINNED_ICON_ONLY_TAB_WIDTH_PX, TabBarLayout, TabBarLayoutInput,
+    TabDragState, TabSwitchCtx, TabWidthSpec, VERTICAL_PINNED_TILE_MIN_WIDTH_PX,
     compute_detached_tab_grab_x, compute_reveal_tab_scroll_target_for_widths,
-    compute_tab_bar_layout_with_floors_and_separator, compute_tab_dock_insert_index,
+    compute_tab_bar_layout_with_specs, compute_tab_dock_insert_index,
     compute_tab_drag_autoscroll_delta, compute_tab_drag_visual_dx, compute_tab_strip_sync_deltas,
-    configure_tab_motion, estimate_snapped_control_outer_width, exceeds_tab_drag_threshold,
-    gpui_round_half_toward_zero, gpui_round_to_device_px, is_point_in_tab_strip_dock_zone,
-    is_tab_already_active, nav_icon_slot, predict_tab_slot_lefts, render_static_tab_leading_visual,
-    resolve_tab_bar_fade_color, resolve_tab_compact_chrome_for_controls, sanitize_scale_factor,
-    should_detach_tab_from_strip, snap_stroke_to_device_px, snap_to_device_px,
-    step_tab_drag_reorder, sync_active_tab_to_engine, tab_icon_slot,
+    compute_vertical_pinned_dock_insert_index, configure_tab_motion,
+    estimate_snapped_control_outer_width, exceeds_tab_drag_threshold, gpui_round_half_toward_zero,
+    gpui_round_to_device_px, is_point_in_tab_strip_dock_zone, is_tab_already_active, nav_icon_slot,
+    predict_tab_slot_lefts, render_static_tab_leading_visual, resolve_tab_bar_fade_color,
+    resolve_tab_compact_chrome_for_controls, sanitize_scale_factor, should_detach_tab_from_strip,
+    snap_stroke_to_device_px, snap_to_device_px, step_tab_drag_reorder,
+    step_vertical_pinned_2d_drag_reorder, step_vertical_pinned_titled_drag_reorder,
+    sync_active_tab_to_engine, tab_icon_slot, vertical_pinned_grid_columns,
 };
 use crate::text_input::{TextInputController, TextInputKeyOutcome};
 use crate::toolbar_drag::{
@@ -560,6 +563,9 @@ fn tab_css_classes(
     }
     if tab.pinned {
         classes.push("pinned");
+        if tab.is_pinned_icon_only() {
+            classes.push("icon-only");
+        }
     }
     if is_active {
         classes.push("active");
@@ -1082,6 +1088,7 @@ pub(super) struct TabVisualSnapshot {
     pub(super) id: TabId,
     pub(super) title: String,
     pub(super) is_pinned: bool,
+    pub(super) is_pinned_icon_only: bool,
     pub(super) classes: Vec<&'static str>,
     pub(super) favicon_opacity: f32,
     pub(super) leading: TabLeadingVisual,
@@ -1959,6 +1966,21 @@ fn style_horizontal_pad_and_border(decl: &vetra_core::style::StyleDeclaration) -
         .or(decl.border)
         .map_or(0.0, |b| b.width.max(0.0));
     pad_x + border_l + border_r
+}
+
+fn style_vertical_pad_and_border(decl: &vetra_core::style::StyleDeclaration) -> f32 {
+    let pad_y = decl
+        .padding
+        .map_or(0.0, |p| p.top.max(0.0) + p.bottom.max(0.0));
+    let border_t = decl
+        .border_top
+        .or(decl.border)
+        .map_or(0.0, |b| b.width.max(0.0));
+    let border_b = decl
+        .border_bottom
+        .or(decl.border)
+        .map_or(0.0, |b| b.width.max(0.0));
+    pad_y + border_t + border_b
 }
 
 fn style_horizontal_pad_and_max_border(style: &ResolvedInteractiveStyle) -> f32 {

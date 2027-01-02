@@ -1,12 +1,18 @@
+use super::vertical_tab_motion::{
+    VerticalPinnedGlideInput, compute_vertical_pinned_glide_layout,
+    compute_vertical_tab_resting_rects, render_vertical_glide_container,
+};
 use super::*;
 use crate::widgets::{FLUENT_SCROLLBAR_THICKNESS_PX, VerticalScrollbar};
 
-const VERTICAL_TAB_ROW_HEIGHT_PX: f32 = 34.0;
+pub(in crate::window) const VERTICAL_TAB_ROW_HEIGHT_PX: f32 = 34.0;
 
 pub(in crate::window) struct VerticalTabStripRenderOptions<'a> {
     pub(in crate::window) panel_id: &'a str,
     pub(in crate::window) collapsed: bool,
     pub(in crate::window) expand_phase: f32,
+    pub(in crate::window) current_panel_width_px: f32,
+    pub(in crate::window) record_bounds: bool,
     pub(in crate::window) scale_factor: f32,
     pub(in crate::window) now: Instant,
     pub(in crate::window) reduce_motion: bool,
@@ -40,7 +46,13 @@ struct VerticalTabRenderCtx<'a> {
     window_ref: &'a VetraWindow,
     collapsed: bool,
     expand_phase: f32,
+    current_avail_w: f32,
+    record_bounds: bool,
+    gutter_px: f32,
     panel_horizontal_pad_px: f32,
+    gap_px: f32,
+    pinned_cols: usize,
+    sep_offset_y: f32,
     scale_factor: f32,
     now: Instant,
     reduce_motion: bool,
@@ -68,29 +80,87 @@ impl VerticalTabRenderCtx<'_> {
         op
     }
 
-    fn resolve_visual_dy(&self, tab_id: TabId) -> (bool, f32) {
+    fn resolve_visual_offset_2d(
+        &self,
+        tab_id: TabId,
+        allow_horizontal_drag: bool,
+    ) -> (bool, (f32, f32), f32, Option<f32>) {
         let is_dragged = self
             .window_ref
             .tab_strip
             .drag
             .is_some_and(|d| d.dragging && d.tab_id == tab_id);
-        let visual_dy = if let Some(drag) = self.window_ref.tab_strip.drag.filter(|_| is_dragged) {
-            let resting_top = self
+        if let Some(drag) = self.window_ref.tab_strip.drag.filter(|_| is_dragged) {
+            let (resting_left, resting_top, resting_w, resting_h) = self
                 .window_ref
                 .tab_strip
                 .bounds
                 .borrow()
                 .get(&tab_id)
-                .map_or(0.0, |b| f32::from(b.origin.y));
-            (drag.current_x - drag.grab_offset_x) - resting_top
+                .map_or((0.0, 0.0, 0.0, VERTICAL_TAB_ROW_HEIGHT_PX), |b| {
+                    (
+                        f32::from(b.origin.x),
+                        f32::from(b.origin.y),
+                        f32::from(b.size.width),
+                        f32::from(b.size.height),
+                    )
+                });
+            let vp = *self.window_ref.tab_strip.viewport_bounds.borrow();
+            let dx = if allow_horizontal_drag {
+                let desired_left = drag.pointer_x - drag.grab_offset_2d_x;
+                let visual_left = if let Some(vp) = vp {
+                    let strip_left = f32::from(vp.origin.x);
+                    let strip_right =
+                        strip_left + (f32::from(vp.size.width) - self.gutter_px).max(0.0);
+                    if strip_right > strip_left + resting_w {
+                        desired_left.clamp(strip_left, strip_right - resting_w)
+                    } else {
+                        strip_left
+                    }
+                } else {
+                    desired_left
+                };
+                visual_left - resting_left
+            } else {
+                0.0
+            };
+            let desired_top = drag.current_x - drag.grab_offset_x;
+            let visual_top = if let Some(vp) = vp {
+                let vp_top = f32::from(vp.origin.y);
+                let vp_bottom = vp_top + f32::from(vp.size.height);
+                if vp_bottom > vp_top + resting_h {
+                    desired_top.clamp(vp_top, vp_bottom - resting_h)
+                } else {
+                    desired_top
+                }
+            } else {
+                desired_top
+            };
+            let dy = visual_top - resting_top;
+            (true, (dx, dy), 0.0, None)
         } else {
-            self.window_ref
+            let slide_y = self
+                .window_ref
                 .tab_strip
                 .slide_offsets
                 .get(&tab_id)
-                .map_or(0.0, |s| s.x)
-        };
-        (is_dragged, visual_dy)
+                .map_or(0.0, |s| s.x);
+            let (reflow_x, reflow_y, reflow_w, resting_w) = if self.record_bounds {
+                self.window_ref
+                    .tab_strip
+                    .vertical_layout_reflow
+                    .borrow()
+                    .rect_offset_for(tab_id)
+            } else {
+                (0.0, 0.0, 0.0, None)
+            };
+            let dy = if slide_y.abs() > 0.01 {
+                slide_y
+            } else {
+                reflow_y
+            };
+            (false, (reflow_x, dy), reflow_w, resting_w)
+        }
     }
 
     fn render_close_button(
@@ -212,7 +282,7 @@ impl VerticalTabRenderCtx<'_> {
         tab_id: TabId,
         open_factor: f32,
         is_dragged: bool,
-        visual_dy: f32,
+        offset: (f32, f32),
         motion: InteractiveMotion,
     ) -> AnyElement {
         let rendered_h = if open_factor >= 0.999 {
@@ -237,7 +307,8 @@ impl VerticalTabRenderCtx<'_> {
             .h(px(rendered_h))
             .flex_shrink_0()
             .relative()
-            .top(px(visual_dy))
+            .left(px(offset.0))
+            .top(px(offset.1))
             .overflow_hidden()
             .opacity(opacity)
             .child(motion);
@@ -248,18 +319,154 @@ impl VerticalTabRenderCtx<'_> {
         wrapper.into_any_element()
     }
 
-    fn make_tab_bounds_probe(&self, tab_id: TabId, visual_dy: f32) -> gpui::Canvas<()> {
+    fn attach_tab_bounds_probe_2d(
+        &self,
+        motion: InteractiveMotion,
+        tab_id: TabId,
+        offset: (f32, f32),
+        width_offset: f32,
+    ) -> InteractiveMotion {
+        if !self.record_bounds {
+            return motion;
+        }
         let bounds_map = self.window_ref.tab_strip.bounds.clone();
-        canvas(
-            move |bounds, _window, _cx| {
-                let resting_y = px(f32::from(bounds.origin.y) - visual_dy);
-                let resting = Bounds::new(point(bounds.origin.x, resting_y), bounds.size);
-                bounds_map.borrow_mut().insert(tab_id, resting);
-            },
-            |_bounds, (), _window, _cx| {},
-        )
-        .absolute()
-        .inset_0()
+        motion.on_bounds(move |bounds| {
+            let resting_x = px(f32::from(bounds.origin.x) - offset.0);
+            let resting_y = px(f32::from(bounds.origin.y) - offset.1);
+            let resting_w = px((f32::from(bounds.size.width) - width_offset).max(1.0));
+            let resting = Bounds::new(
+                point(resting_x, resting_y),
+                size(resting_w, bounds.size.height),
+            );
+            bounds_map.borrow_mut().insert(tab_id, resting);
+        })
+    }
+
+    fn resolve_tab_styles(
+        &self,
+        tab: &vetra_core::Tab,
+    ) -> (
+        ResolvedInteractiveStyle,
+        ResolvedInteractiveStyle,
+        Option<gpui::SpringConfig>,
+        Option<gpui::SpringConfig>,
+    ) {
+        let inactive_classes = tab_css_classes(tab, false, self.window_ref.is_anonymous);
+        let active_classes = tab_css_classes(tab, true, self.window_ref.is_anonymous);
+        let inactive_style =
+            resolve_interactive_style(&self.window_ref.stylesheet, None, &inactive_classes);
+        let active_style =
+            resolve_interactive_style(&self.window_ref.stylesheet, None, &active_classes);
+        let (hover_spring, active_spring) = resolve_css_motion_springs(&inactive_style.base);
+        (inactive_style, active_style, hover_spring, active_spring)
+    }
+
+    fn render_pinned_icon_tile(
+        &self,
+        tab: &vetra_core::Tab,
+        open_factor: f32,
+        audio_state: (f32, f32, bool),
+        any_favicon_animating: &mut bool,
+        cx: &mut Context<VetraWindow>,
+    ) -> AnyElement {
+        let is_active = self.window_ref.state.active_tab == Some(tab.id);
+        let is_unloaded = tab.lifecycle == TabLifecycle::Unloaded;
+        let (inactive_style, active_style, hover_spring, active_spring) =
+            self.resolve_tab_styles(tab);
+        let tab_id = tab.id;
+        let favicon_opacity =
+            self.step_favicon_opacity(tab_id, is_unloaded, active_spring, any_favicon_animating);
+        let leading_el = self.window_ref.render_tab_favicon(tab, favicon_opacity);
+        let (is_dragged, offset, width_offset, resting_w) =
+            self.resolve_visual_offset_2d(tab_id, true);
+        let audio_badge =
+            self.window_ref
+                .render_tab_audio_badge(tab_id, tab.is_audio_muted, audio_state, cx);
+        let handlers = super::tab_strip::build_tab_mouse_handlers_for(tab_id, cx);
+        let morph_width = !is_dragged && width_offset.abs() > 0.25 && resting_w.is_some();
+
+        let motion = self.attach_tab_bounds_probe_2d(
+            InteractiveMotion::new(("vtab", tab_id.0), move |frame| {
+                let mut tile = apply_animated_interactive_style(
+                    div()
+                        .id(("vtab", tab_id.0))
+                        .debug_selector(move || format!("vtab-{}", tab_id.0))
+                        .relative()
+                        .w_full()
+                        .h(px(VERTICAL_TAB_ROW_HEIGHT_PX))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .px(px(0.0))
+                        .gap(px(0.0))
+                        .overflow_hidden(),
+                    &inactive_style,
+                    Some(&active_style),
+                    frame,
+                )
+                .on_mouse_down(gpui::MouseButton::Left, handlers.activate)
+                .on_mouse_down(gpui::MouseButton::Middle, handlers.middle_down)
+                .on_mouse_up(gpui::MouseButton::Middle, handlers.middle_up)
+                .on_mouse_down(gpui::MouseButton::Right, handlers.right_down)
+                .on_mouse_up(gpui::MouseButton::Right, handlers.right_up)
+                .child(leading_el);
+                if let Some(badge) = audio_badge {
+                    tile = tile.child(badge);
+                }
+                tile
+            })
+            .active(is_active)
+            .pressable(false)
+            .hover_spring(hover_spring)
+            .active_spring(active_spring),
+            tab_id,
+            offset,
+            if morph_width { width_offset } else { 0.0 },
+        );
+
+        let fade_in = self
+            .window_ref
+            .tab_strip
+            .item_fade_in
+            .get(&tab_id)
+            .map_or(1.0, |&started| {
+                toolbar_crossfade_progress(started, self.now, self.reduce_motion)
+            });
+        let opacity = (open_factor * fade_in).clamp(0.0, 1.0);
+        if morph_width && let Some(base_w) = resting_w {
+            let animated_w = (base_w + width_offset).max(1.0);
+            return div()
+                .flex_1()
+                .min_w_0()
+                .h(px(VERTICAL_TAB_ROW_HEIGHT_PX))
+                .relative()
+                .opacity(opacity)
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(offset.0))
+                        .top(px(offset.1))
+                        .w(px(animated_w))
+                        .h(px(VERTICAL_TAB_ROW_HEIGHT_PX))
+                        .child(motion),
+                )
+                .into_any_element();
+        }
+        let mut wrapper = div()
+            .flex_1()
+            .min_w_0()
+            .h(px(VERTICAL_TAB_ROW_HEIGHT_PX))
+            .relative()
+            .left(px(offset.0))
+            .top(px(offset.1))
+            .opacity(opacity)
+            .child(motion);
+        if is_dragged {
+            wrapper = wrapper.cursor_grabbing();
+            return gpui::deferred(wrapper).with_priority(10).into_any_element();
+        }
+        wrapper.into_any_element()
     }
 
     fn render_tab_row(
@@ -273,13 +480,8 @@ impl VerticalTabRenderCtx<'_> {
     ) -> AnyElement {
         let is_active = self.window_ref.state.active_tab == Some(tab.id);
         let is_unloaded = tab.lifecycle == TabLifecycle::Unloaded;
-        let inactive_classes = tab_css_classes(tab, false, self.window_ref.is_anonymous);
-        let active_classes = tab_css_classes(tab, true, self.window_ref.is_anonymous);
-        let inactive_style =
-            resolve_interactive_style(&self.window_ref.stylesheet, None, &inactive_classes);
-        let active_style =
-            resolve_interactive_style(&self.window_ref.stylesheet, None, &active_classes);
-        let (hover_spring, active_spring) = resolve_css_motion_springs(&inactive_style.base);
+        let (inactive_style, active_style, hover_spring, active_spring) =
+            self.resolve_tab_styles(tab);
         let tab_id = tab.id;
         let tab_gap_px = inactive_style
             .base
@@ -289,16 +491,22 @@ impl VerticalTabRenderCtx<'_> {
         let favicon_opacity =
             self.step_favicon_opacity(tab_id, is_unloaded, active_spring, any_favicon_animating);
         let leading_el = self.window_ref.render_tab_favicon(tab, favicon_opacity);
-        let (is_dragged, visual_dy) = self.resolve_visual_dy(tab_id);
+        let (is_dragged, offset, _, _) = self.resolve_visual_offset_2d(tab_id, false);
         let close_wrapper = self.render_close_button(tab_id, close_state, cx);
         let mut audio_wrapper =
             self.render_audio_button(tab_id, tab.is_audio_muted, audio_state, cx);
+        let collapsed_audio_badge = self
+            .collapsed
+            .then(|| {
+                self.window_ref
+                    .render_tab_audio_badge(tab_id, tab.is_audio_muted, audio_state, cx)
+            })
+            .flatten();
         let handlers = super::tab_strip::build_tab_mouse_handlers_for(tab_id, cx);
         let tab_title = SharedString::from(tab.title.clone());
         let audio_icon_pos = self.window_ref.settings.tab_audio_icon_position;
         let collapsed = self.collapsed;
         let expand_phase = self.expand_phase;
-        let tab_bounds_probe = self.make_tab_bounds_probe(tab_id, visual_dy);
 
         let (_, border_right, _, border_left) = style_border_widths(&inactive_style.base);
         let leading_pad_left = vertical_tab_leading_pad_left_px(
@@ -306,67 +514,222 @@ impl VerticalTabRenderCtx<'_> {
             border_left + border_right,
             self.scale_factor,
         );
-        let motion = InteractiveMotion::new(("vtab", tab_id.0), move |frame| {
-            let mut row = style_vertical_tab_row(
-                apply_animated_interactive_style(
-                    div()
-                        .id(("vtab", tab_id.0))
-                        .debug_selector(move || format!("vtab-{}", tab_id.0))
-                        .relative()
-                        .w_full()
-                        .h(px(VERTICAL_TAB_ROW_HEIGHT_PX))
-                        .flex_shrink_0()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(tab_gap_px))
-                        .overflow_hidden(),
-                    &inactive_style,
-                    Some(&active_style),
-                    frame,
-                ),
-                collapsed,
-                leading_pad_left,
-            )
-            .on_mouse_down(gpui::MouseButton::Left, handlers.activate)
-            .on_mouse_down(gpui::MouseButton::Middle, handlers.middle_down)
-            .on_mouse_up(gpui::MouseButton::Middle, handlers.middle_up)
-            .on_mouse_down(gpui::MouseButton::Right, handlers.right_down)
-            .on_mouse_up(gpui::MouseButton::Right, handlers.right_up)
-            .child(tab_bounds_probe)
-            .child(leading_el);
+        let motion = self.attach_tab_bounds_probe_2d(
+            InteractiveMotion::new(("vtab", tab_id.0), move |frame| {
+                let mut row = style_vertical_tab_row(
+                    apply_animated_interactive_style(
+                        div()
+                            .id(("vtab", tab_id.0))
+                            .debug_selector(move || format!("vtab-{}", tab_id.0))
+                            .relative()
+                            .w_full()
+                            .h(px(VERTICAL_TAB_ROW_HEIGHT_PX))
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(tab_gap_px))
+                            .overflow_hidden(),
+                        &inactive_style,
+                        Some(&active_style),
+                        frame,
+                    ),
+                    collapsed,
+                    leading_pad_left,
+                )
+                .on_mouse_down(gpui::MouseButton::Left, handlers.activate)
+                .on_mouse_down(gpui::MouseButton::Middle, handlers.middle_down)
+                .on_mouse_up(gpui::MouseButton::Middle, handlers.middle_up)
+                .on_mouse_down(gpui::MouseButton::Right, handlers.right_down)
+                .on_mouse_up(gpui::MouseButton::Right, handlers.right_up)
+                .child(leading_el);
 
-            if !collapsed {
-                if audio_icon_pos == TabAudioIconPosition::RightOfSiteIcon
-                    && let Some(audio) = audio_wrapper.take()
-                {
-                    row = row.child(audio);
+                if !collapsed {
+                    if audio_icon_pos == TabAudioIconPosition::RightOfSiteIcon
+                        && let Some(audio) = audio_wrapper.take()
+                    {
+                        row = row.child(audio);
+                    }
+                    row = row.child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .opacity(expand_phase)
+                            .child(tab_title),
+                    );
+                    if audio_icon_pos == TabAudioIconPosition::LeftOfCloseButton
+                        && let Some(audio) = audio_wrapper.take()
+                    {
+                        row = row.child(audio);
+                    }
+                    if let Some(close) = close_wrapper {
+                        row = row.child(close);
+                    }
+                } else if let Some(badge) = collapsed_audio_badge {
+                    row = row.child(badge);
                 }
-                row = row.child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .opacity(expand_phase)
-                        .child(tab_title),
+                row
+            })
+            .active(is_active)
+            .pressable(false)
+            .hover_spring(hover_spring)
+            .active_spring(active_spring),
+            tab_id,
+            offset,
+            0.0,
+        );
+
+        self.wrap_tab_motion(tab_id, open_factor, is_dragged, offset, motion)
+    }
+
+    fn flush_pinned_icon_run(
+        &self,
+        pending_run: &mut Vec<usize>,
+        live_tab_factors: &[f32],
+        audio_states: &[(f32, f32, bool)],
+        tab_rows: &mut Vec<AnyElement>,
+        any_favicon_animating: &mut bool,
+        cx: &mut Context<VetraWindow>,
+    ) {
+        if pending_run.is_empty() {
+            return;
+        }
+        let chunk_size = self.pinned_cols.max(1);
+        if self.expand_phase > 0.001
+            && self.expand_phase < 0.999
+            && pending_run.len() > 1
+            && chunk_size > 1
+        {
+            let glide = compute_vertical_pinned_glide_layout(VerticalPinnedGlideInput {
+                count: pending_run.len(),
+                cols: chunk_size,
+                avail_w: self.current_avail_w,
+                row_h: VERTICAL_TAB_ROW_HEIGHT_PX,
+                gap_px: self.gap_px,
+                expand_phase: self.expand_phase,
+                scale_factor: self.scale_factor,
+            });
+            let mut positioned_tiles = Vec::with_capacity(pending_run.len());
+            for (&idx, &slot) in pending_run.iter().zip(glide.tiles.iter()) {
+                let tab = &self.window_ref.state.tabs[idx];
+                let tile = self.render_pinned_icon_tile(
+                    tab,
+                    live_tab_factors[idx],
+                    audio_states[idx],
+                    any_favicon_animating,
+                    cx,
                 );
-                if audio_icon_pos == TabAudioIconPosition::LeftOfCloseButton
-                    && let Some(audio) = audio_wrapper.take()
-                {
-                    row = row.child(audio);
-                }
-                if let Some(close) = close_wrapper {
-                    row = row.child(close);
-                }
+                positioned_tiles.push((slot, tile));
             }
-            row
-        })
-        .active(is_active)
-        .pressable(false)
-        .hover_spring(hover_spring)
-        .active_spring(active_spring);
+            tab_rows.push(render_vertical_glide_container(
+                glide.container_height_px,
+                VERTICAL_TAB_ROW_HEIGHT_PX,
+                positioned_tiles,
+            ));
+            pending_run.clear();
+            return;
+        }
+        for chunk in pending_run.chunks(chunk_size) {
+            let mut row_tiles = Vec::with_capacity(chunk.len());
+            for &idx in chunk {
+                let tab = &self.window_ref.state.tabs[idx];
+                row_tiles.push(self.render_pinned_icon_tile(
+                    tab,
+                    live_tab_factors[idx],
+                    audio_states[idx],
+                    any_favicon_animating,
+                    cx,
+                ));
+            }
+            let row_el = div()
+                .w_full()
+                .h(px(VERTICAL_TAB_ROW_HEIGHT_PX))
+                .flex_shrink_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(self.gap_px))
+                .children(row_tiles)
+                .into_any_element();
+            tab_rows.push(row_el);
+        }
+        pending_run.clear();
+    }
 
-        self.wrap_tab_motion(tab_id, open_factor, is_dragged, visual_dy, motion)
+    fn build_vertical_tab_rows(
+        &self,
+        live_tab_factors: &[f32],
+        audio_states: &[(f32, f32, bool)],
+        close_states: &[(f32, f32, bool)],
+        pinned_sep: super::tab_strip::PinnedSeparatorStepResult,
+        sep_full_h: f32,
+        cx: &mut Context<VetraWindow>,
+    ) -> (Vec<AnyElement>, bool) {
+        let mut any_favicon_animating = false;
+        let mut tab_rows: Vec<AnyElement> =
+            Vec::with_capacity(self.window_ref.state.tabs.len() + 1);
+        let mut sep_inserted = false;
+        let mut pending_icon_run: Vec<usize> = Vec::new();
+        for (idx, tab) in self.window_ref.state.tabs.iter().enumerate() {
+            if pinned_sep.should_render && !sep_inserted && idx == pinned_sep.insert_index {
+                self.flush_pinned_icon_run(
+                    &mut pending_icon_run,
+                    live_tab_factors,
+                    audio_states,
+                    &mut tab_rows,
+                    &mut any_favicon_animating,
+                    cx,
+                );
+                tab_rows.push(self.window_ref.render_vertical_pinned_separator(
+                    pinned_sep,
+                    sep_full_h,
+                    self.gap_px,
+                    self.sep_offset_y,
+                    self.scale_factor,
+                ));
+                sep_inserted = true;
+            }
+            if self.expand_phase > 0.001 && tab.is_pinned_icon_only() {
+                pending_icon_run.push(idx);
+            } else {
+                self.flush_pinned_icon_run(
+                    &mut pending_icon_run,
+                    live_tab_factors,
+                    audio_states,
+                    &mut tab_rows,
+                    &mut any_favicon_animating,
+                    cx,
+                );
+                tab_rows.push(self.render_tab_row(
+                    tab,
+                    live_tab_factors[idx],
+                    audio_states[idx],
+                    close_states[idx],
+                    &mut any_favicon_animating,
+                    cx,
+                ));
+            }
+        }
+        self.flush_pinned_icon_run(
+            &mut pending_icon_run,
+            live_tab_factors,
+            audio_states,
+            &mut tab_rows,
+            &mut any_favicon_animating,
+            cx,
+        );
+        if pinned_sep.should_render && !sep_inserted && !tab_rows.is_empty() {
+            tab_rows.push(self.window_ref.render_vertical_pinned_separator(
+                pinned_sep,
+                sep_full_h,
+                self.gap_px,
+                self.sep_offset_y,
+                self.scale_factor,
+            ));
+        }
+        self.insert_closing_ghosts(&mut tab_rows);
+        (tab_rows, any_favicon_animating)
     }
 
     fn insert_closing_ghosts(&self, tab_rows: &mut Vec<AnyElement>) {
@@ -479,6 +842,7 @@ impl VetraWindow {
         pinned_sep: super::tab_strip::PinnedSeparatorStepResult,
         sep_full_h: f32,
         gap_px: f32,
+        offset_y: f32,
         scale_factor: f32,
     ) -> AnyElement {
         let sf = sanitize_scale_factor(scale_factor);
@@ -490,6 +854,8 @@ impl VetraWindow {
         div()
             .id("vtab-pinned-separator")
             .debug_selector(|| "vtab-pinned-separator".to_string())
+            .relative()
+            .top(px(offset_y))
             .w_full()
             .h(px(box_h))
             .mb(px(neg_mb))
@@ -503,32 +869,51 @@ impl VetraWindow {
             .into_any_element()
     }
 
-    fn wrap_vertical_tab_scroll_host(
+    fn vertical_tab_strip_scrollbar_state(
         &self,
-        tab_rows: Vec<AnyElement>,
-        gap_px: f32,
-        collapsed: bool,
-    ) -> gpui::Div {
-        let scroll_handle = self.tab_strip.vertical_scroll.clone();
-        let smooth_scroll = self.tab_strip.vertical_smooth_scroll.clone();
-        let has_overflow = f32::from(scroll_handle.max_offset().y) > 0.5;
-        let gutter_px = if has_overflow && !collapsed {
+        options: &VerticalTabStripRenderOptions<'_>,
+    ) -> (bool, f32) {
+        let show_scrollbar =
+            options.record_bounds && !options.collapsed && options.expand_phase >= 0.999;
+        let has_overflow =
+            show_scrollbar && f32::from(self.tab_strip.vertical_scroll.max_offset().y) > 0.5;
+        let gutter_px = if has_overflow {
             FLUENT_SCROLLBAR_THICKNESS_PX
         } else {
             0.0
         };
+        (show_scrollbar, gutter_px)
+    }
+
+    fn wrap_vertical_tab_scroll_host(
+        &self,
+        tab_rows: Vec<AnyElement>,
+        gap_px: f32,
+        record_bounds: bool,
+        show_scrollbar: bool,
+        gutter_px: f32,
+    ) -> gpui::Div {
+        let scroll_handle = self.tab_strip.vertical_scroll.clone();
+        let smooth_scroll = self.tab_strip.vertical_smooth_scroll.clone();
+        let content_wrap = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(gap_px))
+            .children(tab_rows);
         let scroll_list = div()
             .id("vertical-tab-strip-scroll")
             .w_full()
             .min_h_0()
             .flex_shrink_1()
-            .overflow_y_scroll()
-            .track_scroll(&scroll_handle)
+            .when(record_bounds, |el| {
+                el.overflow_y_scroll().track_scroll(&scroll_handle)
+            })
+            .when(!record_bounds, gpui::Styled::overflow_hidden)
             .pr(px(gutter_px))
             .flex()
             .flex_col()
-            .gap(px(gap_px))
-            .children(tab_rows);
+            .child(content_wrap);
         let mut list_host = div()
             .relative()
             .w_full()
@@ -537,7 +922,7 @@ impl VetraWindow {
             .flex()
             .flex_col()
             .child(scroll_list);
-        if !collapsed {
+        if show_scrollbar {
             list_host = list_host.child(
                 VerticalScrollbar::new("vertical-tab-strip-scrollbar", scroll_handle)
                     .palette(self.ui_palette())
@@ -545,6 +930,62 @@ impl VetraWindow {
             );
         }
         list_host
+    }
+
+    fn resolve_vertical_strip_avail_width_px(
+        &self,
+        panel_id: &str,
+        panel_horizontal_pad_px: f32,
+        gutter_px: f32,
+    ) -> f32 {
+        let panel_w = self.settings.panel_by_id(panel_id).map_or(
+            f32::from(vetra_core::SIDE_PANEL_DEFAULT_WIDTH_PX),
+            |(_, p)| f32::from(p.resolved_width_px()),
+        );
+        (panel_w - panel_horizontal_pad_px - gutter_px).max(VERTICAL_PINNED_TILE_MIN_WIDTH_PX)
+    }
+
+    fn step_vertical_tab_reflow(
+        &self,
+        options: &VerticalTabStripRenderOptions<'_>,
+        pinned_cols: usize,
+        avail_w: f32,
+        gap_px: f32,
+        pinned_sep: super::tab_strip::PinnedSeparatorStepResult,
+        sep_full_h: f32,
+    ) -> (bool, f32) {
+        if !options.record_bounds {
+            return (false, 0.0);
+        }
+        let sep_live_slot_h = snap_to_device_px(
+            (sep_full_h + gap_px) * pinned_sep.phase,
+            sanitize_scale_factor(options.scale_factor),
+        );
+        let sep_idx = pinned_sep.should_render.then_some(pinned_sep.insert_index);
+        let (rects, sep_y) = compute_vertical_tab_resting_rects(
+            &self.state.tabs,
+            pinned_cols,
+            avail_w,
+            VERTICAL_TAB_ROW_HEIGHT_PX,
+            gap_px,
+            sep_idx,
+            sep_live_slot_h,
+        );
+        let regular_vertical_drag_active = self
+            .tab_strip
+            .drag
+            .filter(|d| d.dragging)
+            .and_then(|d| self.state.tabs.iter().find(|t| t.id == d.tab_id))
+            .is_some_and(|t| !t.pinned);
+        let mut reflow = self.tab_strip.vertical_layout_reflow.borrow_mut();
+        let animating = reflow.update_and_step(
+            &rects,
+            sep_y,
+            options.expand_phase >= 0.999 && !regular_vertical_drag_active,
+            options.now,
+            options.reduce_motion,
+        );
+        (animating, reflow.separator_offset_y())
     }
 
     pub(in crate::window) fn render_vertical_tab_strip_widget(
@@ -568,61 +1009,77 @@ impl VetraWindow {
         let close_step = self.step_tab_close_reveals(now, reduce_motion);
         let sep_full_h = 9.0_f32;
         let pinned_sep = self.step_pinned_separator_reveal(sep_full_h + gap_px, now, reduce_motion);
+        let (show_scrollbar, gutter_px) = self.vertical_tab_strip_scrollbar_state(options);
+        let avail_w = self.resolve_vertical_strip_avail_width_px(
+            options.panel_id,
+            panel_horizontal_pad_px,
+            gutter_px,
+        );
+        let current_avail_w =
+            (options.current_panel_width_px - panel_horizontal_pad_px - gutter_px).max(1.0);
+        let pinned_cols = vertical_pinned_grid_columns(avail_w, gap_px);
+        let (reflow_animating, sep_offset_y) = self.step_vertical_tab_reflow(
+            options,
+            pinned_cols,
+            avail_w,
+            gap_px,
+            pinned_sep,
+            sep_full_h,
+        );
         let render_ctx = VerticalTabRenderCtx {
             window_ref: self,
             collapsed,
             expand_phase,
+            current_avail_w,
+            record_bounds: options.record_bounds,
+            gutter_px,
             panel_horizontal_pad_px,
+            gap_px,
+            pinned_cols,
+            sep_offset_y,
             scale_factor,
             now,
             reduce_motion,
         };
-        let mut any_favicon_animating = false;
-        let mut tab_rows: Vec<AnyElement> = self
-            .state
-            .tabs
-            .iter()
-            .enumerate()
-            .map(|(idx, tab)| {
-                render_ctx.render_tab_row(
-                    tab,
-                    live_tab_factors[idx],
-                    audio_step.states[idx],
-                    close_step.states[idx],
-                    &mut any_favicon_animating,
-                    cx,
-                )
-            })
-            .collect();
-        if pinned_sep.should_render && !tab_rows.is_empty() {
-            let sep_el =
-                self.render_vertical_pinned_separator(pinned_sep, sep_full_h, gap_px, scale_factor);
-            let sep_idx = pinned_sep.insert_index.min(tab_rows.len());
-            tab_rows.insert(sep_idx, sep_el);
-        }
-        render_ctx.insert_closing_ghosts(&mut tab_rows);
+        let (tab_rows, any_favicon_animating) = render_ctx.build_vertical_tab_rows(
+            &live_tab_factors,
+            &audio_step.states,
+            &close_step.states,
+            pinned_sep,
+            sep_full_h,
+            cx,
+        );
 
         if any_favicon_animating
             || audio_step.any_animating
             || close_step.any_animating
             || pinned_sep.any_animating
+            || reflow_animating
         {
             window.request_animation_frame();
         }
 
-        let bar_bounds_slot = self.tab_strip.bar_bounds.clone();
-        let vp_bounds_slot = self.tab_strip.viewport_bounds.clone();
-        let bounds_probe = canvas(
-            move |bounds, _window, _cx| {
-                bar_bounds_slot.set(Some(bounds));
-                *vp_bounds_slot.borrow_mut() = Some(bounds);
-            },
-            |_bounds, (), _window, _cx| {},
-        )
-        .absolute()
-        .inset_0();
+        let bounds_probe = options.record_bounds.then(|| {
+            let bar_bounds_slot = self.tab_strip.bar_bounds.clone();
+            let vp_bounds_slot = self.tab_strip.viewport_bounds.clone();
+            canvas(
+                move |bounds, _window, _cx| {
+                    bar_bounds_slot.set(Some(bounds));
+                    *vp_bounds_slot.borrow_mut() = Some(bounds);
+                },
+                |_bounds, (), _window, _cx| {},
+            )
+            .absolute()
+            .inset_0()
+        });
 
-        let list_host = self.wrap_vertical_tab_scroll_host(tab_rows, gap_px, collapsed);
+        let list_host = self.wrap_vertical_tab_scroll_host(
+            tab_rows,
+            gap_px,
+            options.record_bounds,
+            show_scrollbar,
+            gutter_px,
+        );
 
         div()
             .id("tab-strip")
@@ -632,7 +1089,7 @@ impl VetraWindow {
             .flex()
             .flex_col()
             .gap(px(gap_px))
-            .child(bounds_probe)
+            .when_some(bounds_probe, gpui::ParentElement::child)
             .child(list_host)
             .child(self.render_vertical_new_tab_button(&new_tab_style, collapsed, cx))
             .into_any_element()

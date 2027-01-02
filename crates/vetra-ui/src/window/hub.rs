@@ -1059,6 +1059,45 @@ type PumpWindowTarget = (
     Vec<usize>,
 );
 
+pub(super) fn collect_active_popup_paint_hwnds(view: &VetraWindow) -> Vec<usize> {
+    let mut popups = Vec::with_capacity(view.close_confirm.active_popup_hwnds.len() + 12);
+    for h in [
+        if view.chrome_metrics.left_overlay.visible {
+            view.chrome_metrics.left_overlay.hwnd
+        } else {
+            0
+        },
+        if view.chrome_metrics.right_overlay.visible {
+            view.chrome_metrics.right_overlay.hwnd
+        } else {
+            0
+        },
+        view.toolbar.bar_hwnd,
+        view.toolbar.closing_bar_hwnd,
+        view.toolbar.drag_ghost_hwnd,
+        view.close_confirm.hwnd,
+        view.close_confirm.closing_hwnd,
+        view.js_dialogs.hwnd,
+        view.js_dialogs.closing_hwnd,
+        view.find_bar.closing_hwnd,
+        view.bookmark_popup.closing_hwnd,
+        view.page_context_menu.closing_hwnd,
+        view.page_context_menu.closing_submenu_hwnd,
+    ] {
+        if h != 0 {
+            popups.push(h);
+        }
+    }
+    popups.extend(
+        view.close_confirm
+            .active_popup_hwnds
+            .iter()
+            .copied()
+            .filter(|&h| h != 0),
+    );
+    popups
+}
+
 fn collect_pump_window_targets(
     app: &App,
     hub: &Rc<RefCell<WindowHub>>,
@@ -1090,32 +1129,7 @@ fn collect_pump_window_targets(
                     {
                         any_batch = true;
                     }
-                    let mut popups =
-                        Vec::with_capacity(view.close_confirm.active_popup_hwnds.len() + 8);
-                    for h in [
-                        view.toolbar.bar_hwnd,
-                        view.toolbar.closing_bar_hwnd,
-                        view.toolbar.drag_ghost_hwnd,
-                        view.close_confirm.hwnd,
-                        view.close_confirm.closing_hwnd,
-                        view.js_dialogs.hwnd,
-                        view.js_dialogs.closing_hwnd,
-                        view.find_bar.closing_hwnd,
-                        view.bookmark_popup.closing_hwnd,
-                        view.page_context_menu.closing_hwnd,
-                        view.page_context_menu.closing_submenu_hwnd,
-                    ] {
-                        if h != 0 {
-                            popups.push(h);
-                        }
-                    }
-                    popups.extend(
-                        view.close_confirm
-                            .active_popup_hwnds
-                            .iter()
-                            .copied()
-                            .filter(|&h| h != 0),
-                    );
+                    let popups = collect_active_popup_paint_hwnds(view);
                     (
                         entry.handle,
                         view.window_hwnd.load(Ordering::Relaxed),

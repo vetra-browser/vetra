@@ -279,6 +279,10 @@ impl VetraWindow {
         }
     }
 
+    pub(in crate::window) fn is_side_panel_overlay_visible(&self, edge: PanelEdge) -> bool {
+        edge.is_vertical() && self.side_panel_overlay_slot(edge).visible
+    }
+
     fn side_panel_overlay_slot_mut(&mut self, edge: PanelEdge) -> &mut state::SidePanelOverlaySlot {
         if edge == PanelEdge::Left {
             &mut self.chrome_metrics.left_overlay
@@ -766,6 +770,8 @@ impl VetraWindow {
                         panel_id: &panel_cfg.id,
                         collapsed: side_collapsed,
                         expand_phase: phase,
+                        current_panel_width_px: current_w,
+                        record_bounds: true,
                         scale_factor: metrics.scale_factor,
                         now: metrics.now,
                         reduce_motion: metrics.reduce_motion,
@@ -779,6 +785,7 @@ impl VetraWindow {
                 panel_settled: settled,
                 side_panel_width_px: Some(current_w),
                 side_collapsed,
+                side_expand_phase: phase,
                 scale_factor: metrics.scale_factor,
                 now: metrics.now,
                 reduce_motion: metrics.reduce_motion,
@@ -867,6 +874,30 @@ impl VetraWindow {
         panel_box.into_any_element()
     }
 
+    fn is_side_panel_overlay_animating(
+        &self,
+        panel_indices: &[usize],
+        reduce_motion: bool,
+    ) -> bool {
+        !reduce_motion
+            && (panel_indices.iter().any(|&idx| {
+                self.settings.panels.get(idx).is_some_and(|p| {
+                    self.chrome_metrics
+                        .panel_slides
+                        .get(&p.id)
+                        .is_some_and(|s| !s.is_settled())
+                })
+            }) || !self.tab_strip.slide_offsets.is_empty()
+                || self
+                    .tab_strip
+                    .vertical_layout_reflow
+                    .borrow()
+                    .is_animating()
+                || self.tab_strip.drag.is_some_and(|d| d.dragging)
+                || self.tab_strip.vertical_smooth_scroll.borrow().active
+                || self.bookmarks_bar.vertical_smooth_scroll.borrow().active)
+    }
+
     fn render_side_panel_overlay_content(
         &mut self,
         edge: PanelEdge,
@@ -894,6 +925,9 @@ impl VetraWindow {
         let side_style = self.resolve_chrome_style(Some(css_id), &[]);
         let built =
             self.build_side_panel_overlay_panels(edge, &plan.panel_indices, metrics, window, cx);
+        if self.is_side_panel_overlay_animating(&plan.panel_indices, metrics.reduce_motion) {
+            window.request_animation_frame();
+        }
         let total_current_w = built.total_current_w;
         let max_phase = built.max_phase;
         let frame_clip = self.side_panel_overlay_slot(edge).frame_clip;
@@ -962,6 +996,10 @@ impl VetraWindow {
                 }),
             )
             .child(frame_clipped)
+            .when_some(
+                self.render_tab_drag_shield("side-overlay-tab-drag-shield"),
+                gpui::ParentElement::child,
+            )
             .into_any_element()
     }
 }

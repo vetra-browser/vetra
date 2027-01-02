@@ -509,6 +509,7 @@ impl VetraWindow {
         &self,
         panel_cfg: &vetra_core::ChromePanelConfig,
         is_vertical: bool,
+        side_panel_width_px: Option<f32>,
         side_collapsed: bool,
         expand_phase: f32,
         metrics: ChromeFrameMetrics,
@@ -517,11 +518,17 @@ impl VetraWindow {
     ) -> Option<AnyElement> {
         panel_cfg.items.contains(&ToolbarItem::TabStrip).then(|| {
             if is_vertical {
+                let record_bounds =
+                    !(panel_cfg.auto_hide && self.is_side_panel_overlay_visible(panel_cfg.edge));
+                let current_panel_width_px =
+                    side_panel_width_px.unwrap_or_else(|| f32::from(panel_cfg.resolved_width_px()));
                 self.render_vertical_tab_strip_widget(
                     &VerticalTabStripRenderOptions {
                         panel_id: &panel_cfg.id,
                         collapsed: side_collapsed,
                         expand_phase,
+                        current_panel_width_px,
+                        record_bounds,
                         scale_factor: metrics.scale_factor,
                         now: metrics.now,
                         reduce_motion: metrics.reduce_motion,
@@ -584,6 +591,7 @@ impl VetraWindow {
         let tab_strip_el = self.render_edge_panel_tab_strip(
             &panel_cfg,
             is_vertical,
+            side_panel_width_px,
             side_collapsed,
             expand_phase,
             metrics,
@@ -595,6 +603,7 @@ impl VetraWindow {
             panel_settled: settled,
             side_panel_width_px,
             side_collapsed,
+            side_expand_phase: expand_phase,
             scale_factor: metrics.scale_factor,
             now: metrics.now,
             reduce_motion: metrics.reduce_motion,
@@ -841,16 +850,8 @@ impl VetraWindow {
         if let Some(seam_overlay) = self.render_panel_seam_overlay(PanelEdge::Top, 0.0, metrics) {
             chrome = chrome.child(seam_overlay);
         }
-        if self.tab_strip.drag.is_some_and(|d| d.dragging) || self.tab_strip.detached_drag.is_some()
-        {
-            chrome = chrome.child(
-                div()
-                    .id("chrome-tab-drag-shield")
-                    .absolute()
-                    .inset_0()
-                    .occlude()
-                    .cursor_grabbing(),
-            );
+        if let Some(shield) = self.render_tab_drag_shield("chrome-tab-drag-shield") {
+            chrome = chrome.child(shield);
         }
         if !self.tab_strip.scroll_buttons.borrow().is_settled() {
             window.request_animation_frame();
@@ -921,6 +922,25 @@ impl VetraWindow {
         {
             chrome_bottom = chrome_bottom.child(seam_overlay);
         }
+        if let Some(shield) = self.render_tab_drag_shield("chrome-bottom-tab-drag-shield") {
+            chrome_bottom = chrome_bottom.child(shield);
+        }
         Some(chrome_bottom.into_any_element())
+    }
+
+    pub(super) fn render_tab_drag_shield(
+        &self,
+        id: &'static str,
+    ) -> Option<gpui::Stateful<gpui::Div>> {
+        (self.tab_strip.drag.is_some_and(|d| d.dragging) || self.tab_strip.detached_drag.is_some())
+            .then(|| {
+                div()
+                    .id(id)
+                    .debug_selector(move || id.to_string())
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .cursor_grabbing()
+            })
     }
 }

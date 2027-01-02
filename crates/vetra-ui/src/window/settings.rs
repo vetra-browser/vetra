@@ -210,11 +210,29 @@ impl VetraWindow {
                 || !self.toolbar.item_fade_in.is_empty()
                 || self.toolbar.slide_last_step.is_some()
                 || self.tab_strip.slide_last_step.is_some()
+                || self.tab_strip.drag.is_some_and(|d| d.dragging)
+                || self
+                    .tab_strip
+                    .vertical_layout_reflow
+                    .borrow()
+                    .is_animating()
+                || self
+                    .chrome_metrics
+                    .panel_slides
+                    .values()
+                    .any(|s| !s.is_settled())
+                || self
+                    .chrome_metrics
+                    .panel_rail_slides
+                    .values()
+                    .any(|s| !s.is_settled())
                 || self.internal_pages.bookmarks.row_slide_last_step.is_some()
                 || self.fullscreen_ui.chrome_reveal_started_at.is_some()
                 || !self.tab_strip.slide.is_settled()
                 || !self.tab_strip.scroll_buttons.borrow().is_settled()
                 || self.tab_strip.smooth_scroll.borrow().active
+                || self.tab_strip.vertical_smooth_scroll.borrow().active
+                || self.bookmarks_bar.vertical_smooth_scroll.borrow().active
                 || self
                     .active_settings_state()
                     .is_some_and(|st| st.is_animating(now))

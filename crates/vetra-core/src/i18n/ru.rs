@@ -256,6 +256,8 @@ pub(super) const RU_STRINGS: UiStrings = UiStrings {
     tab_menu_mute: "Отключить звук вкладки",
     tab_menu_pin: "Закрепить вкладку",
     tab_menu_unpin: "Открепить вкладку",
+    tab_menu_show_title: "Показать заголовок",
+    tab_menu_hide_title: "Скрыть заголовок",
     tab_menu_new_tab_left: "Новая вкладка слева",
     tab_menu_new_tab_right: "Новая вкладка справа",
     tab_menu_new_tab_above: "Новая вкладка выше",

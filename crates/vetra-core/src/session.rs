@@ -11,6 +11,8 @@ pub struct SavedTab {
     pub title: String,
     pub pinned: bool,
     #[serde(default)]
+    pub pinned_show_title: bool,
+    #[serde(default)]
     pub unloaded: bool,
     #[serde(default)]
     pub history: Vec<TabHistoryItem>,
@@ -24,6 +26,7 @@ impl SavedTab {
             url: url.into(),
             title: title.into(),
             pinned,
+            pinned_show_title: false,
             unloaded: false,
             history: Vec::new(),
             history_index: 0,
@@ -138,6 +141,7 @@ impl SavedWindowSession {
                     url: tab.url.clone(),
                     title: tab.title.clone(),
                     pinned: tab.pinned,
+                    pinned_show_title: tab.pinned && tab.pinned_show_title,
                     unloaded: !tab.is_internal()
                         && !tab.url.is_empty()
                         && tab.lifecycle == TabLifecycle::Unloaded,
@@ -214,6 +218,9 @@ impl SavedWindowSession {
             let url = escape_field(&tab.url);
             let title = escape_field(&tab.title);
             let _ = writeln!(out, "tab = {pinned}\t{url}\t{title}");
+            if tab.pinned && tab.pinned_show_title {
+                out.push_str("tab_pinned_show_title = 1\n");
+            }
             if tab.unloaded {
                 out.push_str("tab_unloaded = 1\n");
             }
@@ -301,6 +308,13 @@ impl SessionParser {
                 }
             }
             "tab" => self.parse_tab_line(raw_val),
+            "tab_pinned_show_title" => {
+                if let Some(last_tab) = self.tabs.last_mut()
+                    && let Some(flag) = Self::parse_bool_flag(raw_val)
+                {
+                    last_tab.pinned_show_title = last_tab.pinned && flag;
+                }
+            }
             "tab_unloaded" => {
                 if let Some(last_tab) = self.tabs.last_mut()
                     && let Some(flag) = Self::parse_bool_flag(raw_val)
@@ -334,6 +348,7 @@ impl SessionParser {
             url: unescape_field(url_raw),
             title: unescape_field(title_raw),
             pinned,
+            pinned_show_title: false,
             unloaded: false,
             history: Vec::new(),
             history_index: 0,
@@ -519,6 +534,7 @@ impl SavedSession {
             };
             let mut tab = Tab::new_localized(id, restored_url, state.language);
             tab.pinned = saved.pinned;
+            tab.pinned_show_title = saved.pinned && saved.pinned_show_title;
             if tab.internal_page().is_none() {
                 let is_blank_default = tab.url.is_empty()
                     && (saved.title.is_empty()
@@ -1091,5 +1107,38 @@ mod tests {
             restored.active_tab().map(|t| t.url.as_str()),
             Some("https://u2.test")
         );
+    }
+
+    #[test]
+    fn session_roundtrips_pinned_show_title_and_ignores_it_for_unpinned_tabs() {
+        let mut state = BrowserState::default();
+        let p_icon = state.open_tab("https://icon.test", true);
+        let p_title = state.open_tab("https://title.test", false);
+        let u_tab = state.open_tab("https://normal.test", false);
+        state.set_tab_pinned(p_icon, true);
+        state.set_tab_pinned(p_title, true);
+        assert!(state.set_tab_pinned_show_title(p_title, true));
+        assert!(state.tab_mut(u_tab).is_some());
+
+        let saved = SavedSession::from_browser_state(&state);
+        let serialized = saved.serialize();
+        assert!(serialized.contains("tab_pinned_show_title = 1"));
+        let parsed = SavedSession::parse(&serialized);
+        assert_eq!(parsed, saved);
+
+        let mut restored = BrowserState::default();
+        assert!(parsed.restore_into(&mut restored));
+        assert!(restored.tabs[0].is_pinned_icon_only());
+        assert!(restored.tabs[1].pinned && restored.tabs[1].pinned_show_title);
+        assert!(!restored.tabs[1].is_pinned_icon_only());
+        assert!(!restored.tabs[2].pinned && !restored.tabs[2].pinned_show_title);
+
+        // Stray `tab_pinned_show_title = 1` on an unpinned tab is ignored on parse.
+        let malformed = SavedSession::parse(
+            "active_index = 0\n\
+             tab = 0\thttps://u.test\tU\n\
+             tab_pinned_show_title = 1\n",
+        );
+        assert!(!malformed.tabs[0].pinned_show_title);
     }
 }

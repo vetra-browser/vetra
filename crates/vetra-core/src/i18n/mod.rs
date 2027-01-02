@@ -267,6 +267,8 @@ pub struct UiStrings {
     pub tab_menu_mute: &'static str,
     pub tab_menu_pin: &'static str,
     pub tab_menu_unpin: &'static str,
+    pub tab_menu_show_title: &'static str,
+    pub tab_menu_hide_title: &'static str,
     pub tab_menu_new_tab_left: &'static str,
     pub tab_menu_new_tab_right: &'static str,
     pub tab_menu_new_tab_above: &'static str,
@@ -1341,6 +1343,8 @@ mod tests {
             s.settings_unload_bg_tabs_on_startup_description,
             s.tab_menu_pin,
             s.tab_menu_unpin,
+            s.tab_menu_show_title,
+            s.tab_menu_hide_title,
         ]);
     }
 

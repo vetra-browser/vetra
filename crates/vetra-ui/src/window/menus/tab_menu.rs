@@ -242,7 +242,7 @@ impl VetraWindow {
 
         let entries = self.build_tab_move_submenu_entries(tab_id, flags, main_handle, cx);
         let row_top_px = vetra_core::num::i32_to_f32(p_top)
-            + tab_context_menu_move_row_top_y(flags.show_mute_tab) * sf;
+            + tab_context_menu_move_row_top_y(flags.show_mute_tab, flags.is_pinned) * sf;
         let submenu_h = submenu_popup_height(&entries);
         let approx_w = 240.0_f32;
         let area_px = ScreenAreaPx {
@@ -553,7 +553,7 @@ impl VetraWindow {
         let customizing_toolbar = self.toolbar.customize_active;
         let popup_w =
             measure_tab_context_menu_width(language, flags, &hints, customizing_toolbar, window);
-        let popup_h = tab_context_menu_height(flags.show_mute_tab);
+        let popup_h = tab_context_menu_height(flags.show_mute_tab, flags.is_pinned);
         let (clamped_x, clamped_y) = clamp_context_menu_origin(
             f32::from(parent_bounds.origin.x + cursor_pos.x),
             f32::from(parent_bounds.origin.y + cursor_pos.y),

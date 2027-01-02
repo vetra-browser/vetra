@@ -22,17 +22,14 @@ type MenuPopupCallback = PopupAppCallback;
 #[cfg(test)]
 pub const TAB_CONTEXT_MENU_WIDTH: f32 = 308.0;
 
-pub const fn tab_context_menu_height(show_mute_tab: bool) -> f32 {
-    if show_mute_tab {
-        menu_popup_height(17, 4)
-    } else {
-        menu_popup_height(16, 4)
-    }
+pub const fn tab_context_menu_height(show_mute_tab: bool, is_pinned: bool) -> f32 {
+    let items = 16 + show_mute_tab as usize + is_pinned as usize;
+    menu_popup_height(items, 4)
 }
 
 /// Logical Y offset (from the top of the tab context menu popup) of the "Move" row.
-pub const fn tab_context_menu_move_row_top_y(show_mute_tab: bool) -> f32 {
-    let rows_above = if show_mute_tab { 5 } else { 4 };
+pub const fn tab_context_menu_move_row_top_y(show_mute_tab: bool, is_pinned: bool) -> f32 {
+    let rows_above = 4 + show_mute_tab as i32 + is_pinned as i32;
     MENU_POPUP_BORDER_PX
         + MENU_POPUP_PADDING_PX
         + vetra_core::num::i32_to_f32(rows_above) * MENU_ITEM_HEIGHT_PX
@@ -51,7 +48,7 @@ pub fn measure_tab_context_menu_width(
     } else {
         strings.menu_customize_toolbar
     };
-    let mut rows = Vec::with_capacity(17);
+    let mut rows = Vec::with_capacity(18);
     if flags.show_mute_tab {
         rows.push((strings.tab_menu_mute, hints.mute_tab.as_deref()));
     }
@@ -60,6 +57,14 @@ pub fn measure_tab_context_menu_width(
     } else {
         strings.tab_menu_pin
     };
+    if flags.is_pinned {
+        let title_label = if flags.pinned_show_title {
+            strings.tab_menu_hide_title
+        } else {
+            strings.tab_menu_show_title
+        };
+        rows.push((title_label, None));
+    }
     rows.extend_from_slice(&[
         (strings.tab_menu_reload, hints.reload.as_deref()),
         (strings.tab_menu_duplicate, hints.duplicate.as_deref()),
@@ -123,6 +128,7 @@ pub enum TabContextAction {
     Reload,
     Duplicate,
     TogglePin,
+    TogglePinnedTitle,
     CopyAddress,
     MoveLeft,
     MoveRight,
@@ -393,6 +399,7 @@ pub struct TabContextMenuFlags {
     pub show_mute_tab: bool,
     pub is_audio_muted: bool,
     pub is_pinned: bool,
+    pub pinned_show_title: bool,
     pub can_reload: bool,
     pub can_copy_address: bool,
     pub can_move_left: bool,
@@ -439,6 +446,7 @@ pub fn resolve_tab_context_menu_flags(
         show_mute_tab,
         is_audio_muted: show_mute_tab && tab.is_audio_muted,
         is_pinned: tab.pinned,
+        pinned_show_title: tab.pinned && tab.pinned_show_title,
         can_reload: !is_internal,
         can_copy_address: !tab.url.trim().is_empty(),
         can_move_left,
@@ -772,7 +780,7 @@ impl TabContextMenuView {
                 .checked(flags.is_audio_muted),
             );
         }
-        shell
+        shell = shell
             .item(self.build_context_item(
                 "tab-ctx-reload",
                 strings.tab_menu_reload,
@@ -800,7 +808,22 @@ impl TabContextMenuView {
                 true,
                 TabContextAction::TogglePin,
                 cx,
-            ))
+            ));
+        if flags.is_pinned {
+            shell = shell.item(self.build_context_item(
+                "tab-ctx-toggle-pinned-title",
+                if flags.pinned_show_title {
+                    strings.tab_menu_hide_title
+                } else {
+                    strings.tab_menu_show_title
+                },
+                None,
+                true,
+                TabContextAction::TogglePinnedTitle,
+                cx,
+            ));
+        }
+        shell
             .item(self.build_context_item(
                 "tab-ctx-copy-url",
                 strings.tab_menu_copy_url,

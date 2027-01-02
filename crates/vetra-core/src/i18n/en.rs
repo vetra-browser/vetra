@@ -256,6 +256,8 @@ pub(super) const EN_STRINGS: UiStrings = UiStrings {
     tab_menu_mute: "Mute tab",
     tab_menu_pin: "Pin tab",
     tab_menu_unpin: "Unpin tab",
+    tab_menu_show_title: "Show title",
+    tab_menu_hide_title: "Hide title",
     tab_menu_new_tab_left: "New tab to the left",
     tab_menu_new_tab_right: "New tab to the right",
     tab_menu_new_tab_above: "New tab above",

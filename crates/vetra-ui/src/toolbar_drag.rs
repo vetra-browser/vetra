@@ -253,6 +253,18 @@ pub(crate) fn compute_toolbar_insert_index_by_key(
     items.len()
 }
 
+fn item_shares_vertical_row(
+    key: ToolbarItemKey,
+    top: f32,
+    height: f32,
+    bounds: &[(ToolbarItemKey, f32, f32, f32, f32)],
+) -> bool {
+    let mid_y = top + height * 0.5;
+    bounds.iter().any(|&(other_key, _, o_top, _, o_height)| {
+        other_key != key && mid_y >= o_top && mid_y <= o_top + o_height
+    })
+}
+
 /// Computes the insertion index inside a vertical side panel where items are arranged
 /// in stacked rows (with buttons/address bar possibly sharing a horizontal row).
 /// Each bounds tuple is `(key, left, top, width, height)`.
@@ -262,9 +274,9 @@ pub(crate) fn compute_vertical_toolbar_insert_index_by_key(
     cur_y: f32,
     bounds: &[(ToolbarItemKey, f32, f32, f32, f32)],
 ) -> usize {
-    for (idx, key) in items.iter().enumerate() {
+    for (idx, &key) in items.iter().enumerate() {
         let Some(&(_, left, top, width, height)) =
-            bounds.iter().find(|(b_key, _, _, _, _)| b_key == key)
+            bounds.iter().find(|(b_key, _, _, _, _)| *b_key == key)
         else {
             continue;
         };
@@ -272,8 +284,15 @@ pub(crate) fn compute_vertical_toolbar_insert_index_by_key(
         if cur_y < top {
             return idx;
         }
-        if cur_y <= bottom && cur_x < left + width * 0.5 {
-            return idx;
+        if cur_y <= bottom {
+            let before = if item_shares_vertical_row(key, top, height, bounds) {
+                cur_x < left + width * 0.5
+            } else {
+                cur_y < top + height * 0.5
+            };
+            if before {
+                return idx;
+            }
         }
     }
     items.len()
@@ -291,28 +310,38 @@ pub(crate) fn compute_vertical_toolbar_reorder_by_key(
     }
     let dragged_key = items[dragged_idx];
     let mut target_idx = dragged_idx;
-    for (idx, key) in items.iter().enumerate() {
+    for (idx, &key) in items.iter().enumerate() {
         if idx == dragged_idx {
             continue;
         }
         let Some(&(_, left, top, width, height)) =
-            bounds.iter().find(|(b_key, _, _, _, _)| b_key == key)
+            bounds.iter().find(|(b_key, _, _, _, _)| *b_key == key)
         else {
             continue;
         };
         let mid_x = left + width * 0.5;
         let mid_y = top + height * 0.5;
         let same_row = cur_y >= top && cur_y <= top + height;
+        let shares_row = item_shares_vertical_row(key, top, height, bounds);
         if idx < dragged_idx {
-            if cur_y < top || (same_row && cur_x < mid_x) || (!same_row && cur_y < mid_y) {
+            let before = if same_row && shares_row {
+                cur_x < mid_x
+            } else {
+                cur_y < mid_y
+            };
+            if cur_y < top || before {
                 target_idx = idx;
                 break;
             }
-        } else if cur_y > top + height
-            || (same_row && cur_x > mid_x)
-            || (!same_row && cur_y > mid_y)
-        {
-            target_idx = idx;
+        } else {
+            let after = if same_row && shares_row {
+                cur_x > mid_x
+            } else {
+                cur_y > mid_y
+            };
+            if cur_y > top + height || after {
+                target_idx = idx;
+            }
         }
     }
     if target_idx == dragged_idx {

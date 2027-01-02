@@ -18,6 +18,8 @@ use crate::{
 };
 
 pub(crate) const TAB_DRAG_THRESHOLD_PX: f32 = 4.0;
+pub(crate) const PINNED_ICON_ONLY_TAB_WIDTH_PX: f32 = 36.0;
+pub(crate) const VERTICAL_PINNED_TILE_MIN_WIDTH_PX: f32 = 34.0;
 pub(crate) const TAB_DETACH_THRESHOLD_DOWN_PX: f32 = 34.0;
 pub(crate) const TAB_DETACH_THRESHOLD_UP_PX: f32 = 28.0;
 pub(crate) const TAB_DRAG_HOVER_RAISE_DELAY: Duration = Duration::from_millis(350);
@@ -43,8 +45,14 @@ pub(crate) struct TabDragState {
     pub(crate) grab_offset_x: f32,
     /// Cursor distance from the tab's visual top edge when drag was armed.
     pub(crate) grab_offset_y: f32,
-    /// Current pointer X in window-logical coordinates.
+    /// Current pointer X in window-logical coordinates (or Y for 1D vertical drag).
     pub(crate) current_x: f32,
+    /// Full window-logical pointer X (used for 2D pinned-grid drag in vertical tab strips).
+    pub(crate) pointer_x: f32,
+    /// Full window-logical pointer Y (used for 2D pinned-grid drag in vertical tab strips).
+    pub(crate) pointer_y: f32,
+    /// Cursor distance from the tab's visual left edge when drag was armed (X axis, even in vertical strips).
+    pub(crate) grab_offset_2d_x: f32,
     /// Furthest visual left X reached in the active `move_dir` (turning-point anchor).
     pub(crate) turn_anchor_left: f32,
     /// Active drag movement direction: `+1` right, `-1` left, `0` not yet established.
@@ -99,6 +107,22 @@ pub(crate) fn compute_tab_dock_insert_index(
         }
     }
     tab_bounds.len()
+}
+
+pub(crate) fn compute_vertical_pinned_dock_insert_index(
+    cursor_x: f32,
+    cursor_y: f32,
+    pinned_rects: &[(TabId, f32, f32, f32, f32)],
+) -> usize {
+    for (idx, &(_, rx, ry, rw, rh)) in pinned_rects.iter().enumerate() {
+        if cursor_y < ry {
+            return idx;
+        }
+        if cursor_y <= ry + rh && cursor_x < rx + rw * 0.5 {
+            return idx;
+        }
+    }
+    pinned_rects.len()
 }
 
 pub(crate) fn compute_detached_tab_grab_x(
@@ -472,6 +496,114 @@ pub(crate) struct TabBarLayout {
     pub(crate) settled_max_scroll_px: f32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum TabWidthSpec {
+    Flex { floor_px: f32 },
+    Fixed(f32),
+}
+
+pub(crate) fn vertical_pinned_grid_columns(avail_width_px: f32, gap_px: f32) -> usize {
+    let gap = gap_px.max(0.0);
+    let denom = (VERTICAL_PINNED_TILE_MIN_WIDTH_PX + gap).max(1.0);
+    vetra_core::num::f32_to_usize(((avail_width_px.max(0.0) + gap) / denom).floor()).max(1)
+}
+
+/// Computes the target index within the vertical pinned section when dragging a pinned tab
+/// across a mixed 2D grid (icon-only tile rows + full-width titled pinned rows).
+pub(crate) fn step_vertical_pinned_2d_drag_reorder(
+    dragged_id: TabId,
+    pointer_x: f32,
+    pointer_y: f32,
+    tab_ids: &[TabId],
+    rects: &[(TabId, f32, f32, f32, f32)],
+) -> Option<usize> {
+    let cur_idx = tab_ids.iter().position(|&id| id == dragged_id)?;
+    let mut best_target: Option<usize> = None;
+    for (idx, &id) in tab_ids.iter().enumerate() {
+        let Some(&(_, rx, ry, rw, rh)) = rects.iter().find(|(r_id, _, _, _, _)| *r_id == id) else {
+            continue;
+        };
+        if pointer_x >= rx && pointer_x <= rx + rw && pointer_y >= ry && pointer_y <= ry + rh {
+            best_target = Some(idx);
+            break;
+        }
+    }
+    let target_idx = best_target?;
+    (target_idx != cur_idx).then_some(target_idx)
+}
+
+/// Computes the target index within the vertical pinned section when dragging a full-width
+/// titled pinned tab vertically. Treats each packed icon-only row as a single visual row unit
+/// so dragging a titled pinned tab up or down moves symmetrically by whole rows without
+/// splitting an icon-only row in half.
+pub(crate) fn step_vertical_pinned_titled_drag_reorder(
+    drag: &TabDragState,
+    tabs: &[vetra_core::Tab],
+    rects: &[(TabId, f32, f32, f32, f32)],
+    pinned_cols: usize,
+) -> Option<usize> {
+    let cols = pinned_cols.max(1);
+    let mut rows: Vec<(usize, usize, f32, f32)> = Vec::new();
+    let mut idx = 0;
+    while idx < tabs.len() {
+        let start = idx;
+        if tabs[idx].is_pinned_icon_only() {
+            let mut count = 0;
+            while idx < tabs.len() && tabs[idx].is_pinned_icon_only() && count < cols {
+                idx += 1;
+                count += 1;
+            }
+        } else {
+            idx += 1;
+        }
+        let mut min_y = f32::INFINITY;
+        let mut max_bottom = f32::NEG_INFINITY;
+        for tab in &tabs[start..idx] {
+            if let Some(&(_, _, ry, _, rh)) = rects.iter().find(|(id, _, _, _, _)| *id == tab.id) {
+                min_y = min_y.min(ry);
+                max_bottom = max_bottom.max(ry + rh);
+            }
+        }
+        if min_y.is_finite() && max_bottom > min_y {
+            rows.push((start, idx, min_y, max_bottom - min_y));
+        }
+    }
+
+    let cur_idx = tabs.iter().position(|t| t.id == drag.tab_id)?;
+    let cur_row_idx = rows
+        .iter()
+        .position(|&(start, end, _, _)| cur_idx >= start && cur_idx < end)?;
+    let (_, _, _, cur_h) = rows[cur_row_idx];
+    let visual_top = drag.current_x - drag.grab_offset_x;
+    let visual_bottom = visual_top + cur_h;
+
+    if let Some(&(_, end, _, _)) = rows
+        .iter()
+        .enumerate()
+        .filter(|&(r_idx, &(_, _, ry, rh))| {
+            r_idx > cur_row_idx && visual_bottom > ry + rh * TAB_DRAG_SWAP_OVERLAP_FRAC
+        })
+        .map(|(_, row)| row)
+        .next_back()
+    {
+        let target_idx = end.saturating_sub(1);
+        return (target_idx != cur_idx).then_some(target_idx);
+    }
+
+    if let Some(&(start, _, _, _)) = rows
+        .iter()
+        .enumerate()
+        .find(|&(r_idx, &(_, _, ry, rh))| {
+            r_idx < cur_row_idx && visual_top < (ry + rh) - rh * TAB_DRAG_SWAP_OVERLAP_FRAC
+        })
+        .map(|(_, row)| row)
+    {
+        return (start != cur_idx).then_some(start);
+    }
+
+    None
+}
+
 impl TabBarLayout {
     #[cfg(test)]
     pub(crate) fn tab_width_plus_one_dp(&self) -> f32 {
@@ -485,6 +617,16 @@ impl TabBarLayout {
             self.tab_width_plus_one_dp()
         } else {
             self.base_tab_width_px
+        }
+    }
+
+    pub(crate) fn resolve_tab_width_with_spec_px(&self, idx: usize, spec: TabWidthSpec) -> f32 {
+        match spec {
+            TabWidthSpec::Fixed(w) => {
+                let sf = sanitize_scale_factor(self.scale_factor);
+                gpui_round_to_device_px(w.max(24.0), sf) / sf
+            }
+            TabWidthSpec::Flex { floor_px } => self.resolve_tab_width_with_floor_px(idx, floor_px),
         }
     }
 
@@ -539,6 +681,7 @@ struct TabBarLayoutSolver<'a> {
     min_w_dp: f32,
     min_w: f32,
     max_w_dp: f32,
+    fixed_dps: Vec<Option<f32>>,
     floor_dps: Vec<f32>,
     settled_live_gaps_dp: f32,
     live_gaps_dp: f32,
@@ -611,31 +754,40 @@ fn compute_arrow_slot_metrics(
     )
 }
 
-fn compute_tab_floor_dps(
+fn compute_tab_spec_dps(
     count: usize,
-    per_tab_min_widths_px: &[f32],
+    specs: &[TabWidthSpec],
     min_tab_width_px: f32,
     sf: f32,
     min_w_dp: f32,
     max_w_dp: f32,
-) -> Vec<f32> {
-    (0..count)
-        .map(|i| {
-            let raw = per_tab_min_widths_px
-                .get(i)
-                .copied()
-                .unwrap_or(min_tab_width_px)
-                .max(min_tab_width_px)
-                .max(24.0);
-            (raw * sf - 1e-4).ceil().max(min_w_dp).min(max_w_dp)
-        })
-        .collect()
+) -> (Vec<Option<f32>>, Vec<f32>) {
+    let mut fixed_dps = Vec::with_capacity(count);
+    let mut floor_dps = Vec::with_capacity(count);
+    for i in 0..count {
+        match specs.get(i).copied().unwrap_or(TabWidthSpec::Flex {
+            floor_px: min_tab_width_px,
+        }) {
+            TabWidthSpec::Fixed(w) => {
+                let fixed_dp = gpui_round_to_device_px(w.max(24.0), sf).max(1.0);
+                fixed_dps.push(Some(fixed_dp));
+                floor_dps.push(fixed_dp);
+            }
+            TabWidthSpec::Flex { floor_px } => {
+                let raw = floor_px.max(min_tab_width_px).max(24.0);
+                let fl = (raw * sf - 1e-4).ceil().max(min_w_dp).min(max_w_dp);
+                fixed_dps.push(None);
+                floor_dps.push(fl);
+            }
+        }
+    }
+    (fixed_dps, floor_dps)
 }
 
 impl<'a> TabBarLayoutSolver<'a> {
     fn new(
         input: TabBarLayoutInput<'a>,
-        per_tab_min_widths_px: &[f32],
+        specs: &[TabWidthSpec],
         pinned_separator_width_px: f32,
         settled_pinned_separator_width_px: f32,
     ) -> Self {
@@ -655,14 +807,8 @@ impl<'a> TabBarLayoutSolver<'a> {
             gpui_round_to_device_px(input.scroll_btn_width_px.max(0.0), sf).max(0.0);
         let avail_without_arrows_dp = (bar_dp - new_tab_dp - gap_dp).max(0.0);
         let n = input.live_tab_factors.len();
-        let floor_dps = compute_tab_floor_dps(
-            n,
-            per_tab_min_widths_px,
-            input.min_tab_width_px,
-            sf,
-            min_w_dp,
-            max_w_dp,
-        );
+        let (fixed_dps, floor_dps) =
+            compute_tab_spec_dps(n, specs, input.min_tab_width_px, sf, min_w_dp, max_w_dp);
 
         let opening_gap_discount_dp: f32 = if n > 1 {
             input
@@ -726,6 +872,7 @@ impl<'a> TabBarLayoutSolver<'a> {
             min_w_dp,
             min_w,
             max_w_dp,
+            fixed_dps,
             floor_dps,
             settled_live_gaps_dp,
             live_gaps_dp,
@@ -797,57 +944,68 @@ impl<'a> TabBarLayoutSolver<'a> {
             .map(|&fl| vetra_core::num::f32_to_i32(fl))
             .collect();
 
-        let (base_i32, extra_tabs, extra_mask, total_tabs_i32) =
-            if n_i32 * max_i32 <= avail_tabs_i32 {
-                (max_i32, 0usize, 0u128, n_i32 * max_i32)
-            } else {
-                let mut clamped = vec![false; n];
-                let mut rem_avail = avail_tabs_i32;
-                let mut rem_count = n_i32;
-                let mut clamped_sum = 0i32;
-                while rem_count > 0 {
-                    let avg = (rem_avail / rem_count).clamp(min_i32, max_i32);
-                    let mut changed = false;
-                    for i in 0..n {
-                        if !clamped[i] && floor_i32[i] > avg {
-                            clamped[i] = true;
-                            rem_avail -= floor_i32[i];
-                            clamped_sum += floor_i32[i];
-                            rem_count -= 1;
-                            changed = true;
-                        }
-                    }
-                    if !changed {
-                        break;
+        let mut clamped = vec![false; n];
+        let mut rem_avail = avail_tabs_i32;
+        let mut rem_count = n_i32;
+        let mut clamped_sum = 0i32;
+        for (i, fixed_opt) in self.fixed_dps.iter().enumerate() {
+            if let Some(fixed_dp) = fixed_opt {
+                let fixed_i32 = vetra_core::num::f32_to_i32(*fixed_dp);
+                clamped[i] = true;
+                rem_avail -= fixed_i32;
+                clamped_sum += fixed_i32;
+                rem_count -= 1;
+            }
+        }
+
+        let (base_i32, extra_tabs, extra_mask, total_tabs_i32) = if rem_count <= 0 {
+            (min_i32, 0usize, 0u128, clamped_sum)
+        } else if rem_count * max_i32 <= rem_avail {
+            (max_i32, 0usize, 0u128, clamped_sum + rem_count * max_i32)
+        } else {
+            while rem_count > 0 {
+                let avg = (rem_avail / rem_count).clamp(min_i32, max_i32);
+                let mut changed = false;
+                for i in 0..n {
+                    if !clamped[i] && floor_i32[i] > avg {
+                        clamped[i] = true;
+                        rem_avail -= floor_i32[i];
+                        clamped_sum += floor_i32[i];
+                        rem_count -= 1;
+                        changed = true;
                     }
                 }
-                let (base, extra) = if rem_count > 0 {
-                    let b = (rem_avail / rem_count).clamp(min_i32, max_i32);
-                    let r = if b < max_i32 {
-                        vetra_core::num::i32_to_usize(
-                            (rem_avail - rem_count * b).clamp(0, rem_count - 1),
-                        )
-                    } else {
-                        0
-                    };
-                    (b, r)
+                if !changed {
+                    break;
+                }
+            }
+            let (base, extra) = if rem_count > 0 {
+                let b = (rem_avail / rem_count).clamp(min_i32, max_i32);
+                let r = if b < max_i32 {
+                    vetra_core::num::i32_to_usize(
+                        (rem_avail - rem_count * b).clamp(0, rem_count - 1),
+                    )
                 } else {
-                    (min_i32, 0)
+                    0
                 };
-                let mut mask = 0u128;
-                let mut left_extra = extra;
-                for (i, &is_clamped) in clamped.iter().enumerate() {
-                    if !is_clamped && left_extra > 0 {
-                        left_extra -= 1;
-                        if i < 128 {
-                            mask |= 1u128 << i;
-                        }
+                (b, r)
+            } else {
+                (min_i32, 0)
+            };
+            let mut mask = 0u128;
+            let mut left_extra = extra;
+            for (i, &is_clamped) in clamped.iter().enumerate() {
+                if !is_clamped && left_extra > 0 {
+                    left_extra -= 1;
+                    if i < 128 {
+                        mask |= 1u128 << i;
                     }
                 }
-                let total =
-                    clamped_sum + rem_count.max(0) * base + vetra_core::num::usize_to_i32(extra);
-                (base, extra, mask, total)
-            };
+            }
+            let total =
+                clamped_sum + rem_count.max(0) * base + vetra_core::num::usize_to_i32(extra);
+            (base, extra, mask, total)
+        };
         let content_dp = vetra_core::num::i32_to_f32(total_tabs_i32)
             + self.settled_live_gaps_dp
             + self.closing_dp
@@ -870,7 +1028,8 @@ impl<'a> TabBarLayoutSolver<'a> {
         let mut total = 0.0_f32;
         for (i, &raw_f) in self.factors.iter().enumerate() {
             let f = raw_f.clamp(0.0, 1.0);
-            let target_dp = candidate_base_dp.max(self.floor_dps[i]);
+            let target_dp =
+                self.fixed_dps[i].unwrap_or_else(|| candidate_base_dp.max(self.floor_dps[i]));
             if f >= 0.999 {
                 total += target_dp;
             } else {
@@ -887,12 +1046,24 @@ impl<'a> TabBarLayoutSolver<'a> {
     }
 
     fn solve_animated_fitting(&self) -> TabBarLayout {
-        let n_eff: f32 = self.factors.iter().map(|f| f.clamp(0.0, 1.0)).sum();
-        let avail_tabs_dp =
-            (self.avail_for_strip_dp - self.live_gaps_dp - self.closing_dp - self.pinned_sep_dp)
-                .max(0.0);
-        let mut base_dp = if n_eff > 1e-3 {
-            (avail_tabs_dp / n_eff)
+        let mut fixed_eff_dp = 0.0_f32;
+        let mut flex_eff = 0.0_f32;
+        for (i, &raw_f) in self.factors.iter().enumerate() {
+            let f = raw_f.clamp(0.0, 1.0);
+            if let Some(fixed_dp) = self.fixed_dps[i] {
+                fixed_eff_dp += fixed_dp * f;
+            } else {
+                flex_eff += f;
+            }
+        }
+        let avail_tabs_dp = (self.avail_for_strip_dp
+            - self.live_gaps_dp
+            - self.closing_dp
+            - self.pinned_sep_dp
+            - fixed_eff_dp)
+            .max(0.0);
+        let mut base_dp = if flex_eff > 1e-3 {
+            (avail_tabs_dp / flex_eff)
                 .floor()
                 .clamp(self.min_w_dp, self.max_w_dp)
         } else {
@@ -931,7 +1102,10 @@ impl<'a> TabBarLayoutSolver<'a> {
             .factors
             .iter()
             .enumerate()
-            .filter_map(|(i, &f)| (f >= 0.999 && self.floor_dps[i] <= base_dp + 0.5).then_some(i))
+            .filter_map(|(i, &f)| {
+                (f >= 0.999 && self.fixed_dps[i].is_none() && self.floor_dps[i] <= base_dp + 0.5)
+                    .then_some(i)
+            })
             .collect();
         let extra_tabs = if base_dp < self.max_w_dp && !eligible_indices.is_empty() {
             vetra_core::num::f32_to_usize(
@@ -994,9 +1168,32 @@ pub(crate) fn compute_tab_bar_layout_with_floors(
     compute_tab_bar_layout_with_floors_and_separator(input, per_tab_min_widths_px, 0.0, 0.0)
 }
 
+#[cfg(test)]
 pub(crate) fn compute_tab_bar_layout_with_floors_and_separator(
     input: TabBarLayoutInput<'_>,
     per_tab_min_widths_px: &[f32],
+    pinned_separator_width_px: f32,
+    settled_pinned_separator_width_px: f32,
+) -> TabBarLayout {
+    let specs: Vec<TabWidthSpec> = (0..input.live_tab_factors.len())
+        .map(|i| TabWidthSpec::Flex {
+            floor_px: per_tab_min_widths_px
+                .get(i)
+                .copied()
+                .unwrap_or(input.min_tab_width_px),
+        })
+        .collect();
+    compute_tab_bar_layout_with_specs(
+        input,
+        &specs,
+        pinned_separator_width_px,
+        settled_pinned_separator_width_px,
+    )
+}
+
+pub(crate) fn compute_tab_bar_layout_with_specs(
+    input: TabBarLayoutInput<'_>,
+    specs: &[TabWidthSpec],
     pinned_separator_width_px: f32,
     settled_pinned_separator_width_px: f32,
 ) -> TabBarLayout {
@@ -1030,7 +1227,7 @@ pub(crate) fn compute_tab_bar_layout_with_floors_and_separator(
     }
     TabBarLayoutSolver::new(
         input,
-        per_tab_min_widths_px,
+        specs,
         pinned_separator_width_px,
         settled_pinned_separator_width_px,
     )

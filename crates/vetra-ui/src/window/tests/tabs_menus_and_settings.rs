@@ -70,17 +70,34 @@ fn unloaded_tabs_use_unloaded_css_class_have_no_snowflake_glyph_and_hydrate_cach
 }
 
 #[test]
-fn tab_context_menu_flags_cover_all_tab_states() {
-    use crate::dialogs::{
-        TabContextMenuFlags, resolve_tab_context_menu_flags, tab_context_menu_height,
-    };
+fn tab_context_menu_height_accounts_for_mute_and_pinned_rows() {
+    use crate::dialogs::tab_context_menu_height;
     use crate::widgets::menu_popup_height;
+
+    assert_eq!(
+        tab_context_menu_height(false, false),
+        menu_popup_height(16, 4)
+    );
+    assert_eq!(
+        tab_context_menu_height(true, false),
+        menu_popup_height(17, 4)
+    );
+    assert_eq!(
+        tab_context_menu_height(false, true),
+        menu_popup_height(17, 4)
+    );
+    assert_eq!(
+        tab_context_menu_height(true, true),
+        menu_popup_height(18, 4)
+    );
+}
+
+#[test]
+fn tab_context_menu_flags_cover_all_tab_states() {
+    use crate::dialogs::{TabContextMenuFlags, resolve_tab_context_menu_flags};
 
     let mut state = BrowserState::default();
     let t1 = state.open_tab("https://one.test", true);
-
-    assert_eq!(tab_context_menu_height(false), menu_popup_height(16, 4));
-    assert_eq!(tab_context_menu_height(true), menu_popup_height(17, 4));
 
     let single_flags = resolve_tab_context_menu_flags(&state, t1).expect("flags for t1");
     assert_eq!(
@@ -89,6 +106,7 @@ fn tab_context_menu_flags_cover_all_tab_states() {
             show_mute_tab: false,
             is_audio_muted: false,
             is_pinned: false,
+            pinned_show_title: false,
             can_reload: true,
             can_copy_address: true,
             can_move_left: false,
@@ -135,6 +153,7 @@ fn tab_context_menu_flags_cover_all_tab_states() {
             show_mute_tab: false,
             is_audio_muted: false,
             is_pinned: false,
+            pinned_show_title: false,
             can_reload: true,
             can_copy_address: true,
             can_move_left: true,
@@ -157,6 +176,7 @@ fn tab_context_menu_flags_cover_all_tab_states() {
             show_mute_tab: false,
             is_audio_muted: false,
             is_pinned: false,
+            pinned_show_title: false,
             can_reload: false,
             can_copy_address: true,
             can_move_left: true,
@@ -191,8 +211,16 @@ fn tab_context_menu_flags_respect_pinned_tab_boundaries() {
     state.set_tab_pinned(t1, true);
     let pinned_t1_flags = resolve_tab_context_menu_flags(&state, t1).expect("pinned t1 flags");
     assert!(pinned_t1_flags.is_pinned);
+    assert!(!pinned_t1_flags.pinned_show_title);
     assert!(!pinned_t1_flags.can_move_left);
     assert!(!pinned_t1_flags.can_move_right);
+
+    state.toggle_tab_pinned_show_title(t1);
+    let pinned_t1_title_flags =
+        resolve_tab_context_menu_flags(&state, t1).expect("pinned t1 with title flags");
+    assert!(pinned_t1_title_flags.is_pinned);
+    assert!(pinned_t1_title_flags.pinned_show_title);
+    state.toggle_tab_pinned_show_title(t1);
     assert!(pinned_t1_flags.can_close_others);
     assert!(pinned_t1_flags.can_close_right);
 
@@ -219,7 +247,7 @@ fn tab_context_menu_origin_clamps_to_viewport_edges() {
         TAB_CONTEXT_MENU_WIDTH, clamp_context_menu_origin, tab_context_menu_height,
     };
 
-    let h_silent = tab_context_menu_height(false);
+    let h_silent = tab_context_menu_height(false, false);
     assert_eq!(
         clamp_context_menu_origin(
             120.0,

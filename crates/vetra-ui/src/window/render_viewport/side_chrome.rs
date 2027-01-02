@@ -495,6 +495,9 @@ impl VetraWindow {
         {
             container = container.child(seam_overlay);
         }
+        if let Some(shield) = self.render_tab_drag_shield("chrome-side-tab-drag-shield") {
+            container = container.child(shield);
+        }
         Some(container.into_any_element())
     }
 

@@ -452,8 +452,10 @@ pub(super) struct TabStripUiState {
     pub(super) opening_tabs: HashMap<TabId, Option<Instant>>,
     pub(super) closing_tabs: Vec<ClosingTabVisual>,
     pub(super) tab_close_reveal: RefCell<HashMap<TabId, CollapseMotionState>>,
+    pub(super) tab_title_reveal: RefCell<HashMap<TabId, CollapseMotionState>>,
     pub(super) pinned_separator_reveal: RefCell<Option<CollapseMotionState>>,
     pub(super) pinned_separator_last_index: Cell<usize>,
+    pub(super) vertical_layout_reflow: RefCell<super::render_chrome::VerticalTabReflowState>,
     pub(super) external_file_drop: RefCell<ExternalFileDropState>,
 }
 
@@ -484,8 +486,12 @@ impl TabStripUiState {
             opening_tabs: HashMap::new(),
             closing_tabs: Vec::new(),
             tab_close_reveal: RefCell::new(HashMap::new()),
+            tab_title_reveal: RefCell::new(HashMap::new()),
             pinned_separator_reveal: RefCell::new(None),
             pinned_separator_last_index: Cell::new(0),
+            vertical_layout_reflow: RefCell::new(
+                super::render_chrome::VerticalTabReflowState::default(),
+            ),
             external_file_drop: RefCell::new(ExternalFileDropState::default()),
         }
     }
