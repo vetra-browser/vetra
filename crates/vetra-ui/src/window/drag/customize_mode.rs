@@ -590,6 +590,7 @@ impl VetraWindow {
             },
             ToolbarItem::Reload
             | ToolbarItem::AddressBar
+            | ToolbarItem::Extensions
             | ToolbarItem::History
             | ToolbarItem::WindowControls
             | ToolbarItem::Separator

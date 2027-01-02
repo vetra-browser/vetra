@@ -29,6 +29,12 @@ impl VetraWindow {
         if let Some(dl) = self.downloads_popup.window {
             let _ = dl.update(cx, |view, _win, cx| view.set_palette(&palette, cx));
         }
+        if let Some(ext) = self.extensions.popup.window {
+            let _ = ext.update(cx, |view, _win, cx| view.set_palette(&palette, cx));
+        }
+        if let Some(ext_act) = self.extensions.action_popup.window {
+            let _ = ext_act.update(cx, |view, _win, cx| view.set_palette(&palette, cx));
+        }
         if let Some(tab_menu) = self.tab_context_menu.window {
             let _ = tab_menu.update(cx, |view, _win, cx| view.set_palette(&palette, cx));
         }
@@ -460,6 +466,7 @@ impl VetraWindow {
         self.address.focused
             || self.internal_pages.history_search.focused
             || self.internal_pages.downloads_search.focused
+            || self.internal_pages.extensions_search.focused
             || self.internal_pages.bookmarks.any_input_focused()
             || self.active_settings_state().is_some_and(|st| {
                 st.settings_search.focused
@@ -770,6 +777,7 @@ impl VetraWindow {
                     | InternalPage::Bookmarks(_)
                     | InternalPage::History
                     | InternalPage::Downloads
+                    | InternalPage::Extensions
             )
         {
             self.address.blur();
@@ -786,8 +794,15 @@ impl VetraWindow {
             } else if page == InternalPage::Downloads {
                 self.blur_active_settings_inputs();
                 self.internal_pages.history_search.blur();
+                self.internal_pages.extensions_search.blur();
                 self.internal_pages.bookmarks.blur_inputs();
                 self.internal_pages.downloads_search.focus_select_all(now);
+            } else if page == InternalPage::Extensions {
+                self.blur_active_settings_inputs();
+                self.internal_pages.history_search.blur();
+                self.internal_pages.downloads_search.blur();
+                self.internal_pages.bookmarks.blur_inputs();
+                self.internal_pages.extensions_search.focus_select_all(now);
             } else if page.is_bookmarks() {
                 self.blur_active_settings_inputs();
                 self.internal_pages.history_search.blur();
@@ -1358,6 +1373,31 @@ impl VetraWindow {
             }
         }
 
+        if self.internal_pages.extensions_search.focused {
+            match self
+                .internal_pages
+                .extensions_search
+                .handle_key_down(event, key_canonical, cx)
+            {
+                TextInputKeyOutcome::Escaped => {
+                    if self.internal_pages.extensions_search.input.is_empty() {
+                        self.internal_pages.extensions_search.blur();
+                    } else {
+                        self.internal_pages.extensions_search.input.set_text("");
+                    }
+                    cx.notify();
+                    return true;
+                }
+                TextInputKeyOutcome::TextChanged
+                | TextInputKeyOutcome::Handled
+                | TextInputKeyOutcome::Submitted => {
+                    cx.notify();
+                    return true;
+                }
+                TextInputKeyOutcome::Ignored => {}
+            }
+        }
+
         if self.internal_pages.history_search.focused {
             let ks = &event.keystroke;
             let ctrl = ks.modifiers.control || ks.modifiers.platform;
@@ -1479,6 +1519,10 @@ impl VetraWindow {
                 &self.internal_pages.downloads_scroll,
                 &self.internal_pages.downloads_smooth_scroll,
             )),
+            InternalPage::Extensions => Some((
+                &self.internal_pages.extensions_scroll,
+                &self.internal_pages.extensions_smooth_scroll,
+            )),
             InternalPage::Settings(_) => self
                 .active_settings_state()
                 .map(|st| (&st.settings_scroll, &st.settings_smooth_scroll)),
@@ -1537,6 +1581,7 @@ impl VetraWindow {
             })
             || self.internal_pages.history_search.is_dragging()
             || self.internal_pages.downloads_search.is_dragging()
+            || self.internal_pages.extensions_search.is_dragging()
             || self.internal_pages.bookmarks.any_text_dragging()
     }
 
@@ -1549,6 +1594,7 @@ impl VetraWindow {
         }
         changed |= self.internal_pages.history_search.stop_dragging();
         changed |= self.internal_pages.downloads_search.stop_dragging();
+        changed |= self.internal_pages.extensions_search.stop_dragging();
         changed |= self.internal_pages.bookmarks.stop_text_drags();
         changed
     }
@@ -1570,6 +1616,10 @@ impl VetraWindow {
             || self
                 .internal_pages
                 .downloads_search
+                .handle_drag_move(drag_x, drag_now)
+            || self
+                .internal_pages
+                .extensions_search
                 .handle_drag_move(drag_x, drag_now)
             || self
                 .internal_pages

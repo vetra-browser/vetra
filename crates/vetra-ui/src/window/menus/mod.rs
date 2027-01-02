@@ -163,6 +163,8 @@ impl VetraWindow {
     pub(in crate::window) fn is_any_popup_menu_open(&self, cx: &App) -> bool {
         self.is_menu_popup_open(cx)
             || self.is_downloads_popup_open(cx)
+            || self.is_extensions_popup_open(cx)
+            || self.is_extension_action_popup_open(cx)
             || self.is_tab_context_menu_open(cx)
             || self.is_tab_submenu_open(cx)
             || self.is_page_context_menu_open(cx)
@@ -494,6 +496,8 @@ impl VetraWindow {
         self.close_confirm.active_popup_hwnds.clear();
         self.close_menu_popup(immediate, cx);
         self.close_downloads_popup(immediate, cx);
+        self.close_extensions_popup(immediate, cx);
+        self.close_extension_action_popup(immediate, cx);
         self.close_tab_context_menu(immediate, cx);
         self.close_page_context_menu(!immediate, cx);
         self.close_nav_history_menu(immediate, cx);
@@ -519,6 +523,12 @@ impl VetraWindow {
         }
         if self.is_downloads_popup_open(cx) {
             self.downloads_popup.closed_at = Some(now);
+        }
+        if self.is_extensions_popup_open(cx) {
+            self.extensions.popup.closed_at = Some(now);
+        }
+        if self.is_extension_action_popup_open(cx) {
+            self.extensions.action_popup.closed_at = Some(now);
         }
         if let Some((_, dir)) = self.nav_history.context
             && self.is_nav_history_menu_open(cx)

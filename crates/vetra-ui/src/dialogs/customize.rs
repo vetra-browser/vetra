@@ -407,6 +407,7 @@ pub(crate) fn toolbar_item_label(item: ToolbarItem, language: Language) -> &'sta
         ToolbarItem::Reload => s.toolbar_item_reload,
         ToolbarItem::AddressBar => s.toolbar_item_address_bar,
         ToolbarItem::BookmarksBar => s.toolbar_item_bookmarks_bar,
+        ToolbarItem::Extensions => s.toolbar_item_extensions,
         ToolbarItem::History => s.toolbar_item_history,
         ToolbarItem::Downloads => s.toolbar_item_downloads,
         ToolbarItem::Menu => s.toolbar_item_menu,
@@ -425,6 +426,7 @@ pub(crate) fn toolbar_item_icon(item: ToolbarItem) -> IconGlyph {
         ToolbarItem::Reload => IconGlyph::RotateCw,
         ToolbarItem::AddressBar => IconGlyph::Search,
         ToolbarItem::BookmarksBar => IconGlyph::Bookmark,
+        ToolbarItem::Extensions => IconGlyph::Puzzle,
         ToolbarItem::History => IconGlyph::History,
         ToolbarItem::Downloads => IconGlyph::Download,
         ToolbarItem::Menu => IconGlyph::Menu,
@@ -1195,6 +1197,7 @@ pub fn toolbar_drag_ghost_size_for(
         ToolbarItem::Back
         | ToolbarItem::Forward
         | ToolbarItem::Reload
+        | ToolbarItem::Extensions
         | ToolbarItem::History
         | ToolbarItem::Downloads
         | ToolbarItem::Menu => (34.0, 30.0),
@@ -1267,6 +1270,7 @@ impl Render for ToolbarDragGhostView {
             ToolbarItem::Back
             | ToolbarItem::Forward
             | ToolbarItem::Reload
+            | ToolbarItem::Extensions
             | ToolbarItem::History
             | ToolbarItem::Downloads
             | ToolbarItem::Menu => div()

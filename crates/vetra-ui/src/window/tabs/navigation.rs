@@ -86,6 +86,9 @@ impl VetraWindow {
             }
         }
 
+        if is_selected {
+            self.refresh_extension_actions_for_active_tab();
+        }
         if is_selected
             && !self.address.focused
             && let Some(tab) = self.state.active_tab()
@@ -198,6 +201,9 @@ impl VetraWindow {
             }
         }
 
+        if is_selected {
+            self.refresh_extension_actions_for_active_tab();
+        }
         if is_selected
             && !self.address.focused
             && let Some(tab) = self.state.active_tab()

@@ -91,6 +91,7 @@ pub fn toolbar_widget_popover_width(item: ToolbarItem) -> f32 {
         ToolbarItem::TabStrip => TAB_STRIP_POPOVER_WIDTH_PX,
         ToolbarItem::Reload
         | ToolbarItem::AddressBar
+        | ToolbarItem::Extensions
         | ToolbarItem::History
         | ToolbarItem::WindowControls
         | ToolbarItem::Separator

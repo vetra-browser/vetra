@@ -148,6 +148,7 @@ impl VetraWindow {
                         | InternalPage::Bookmarks(_)
                         | InternalPage::History
                         | InternalPage::Downloads
+                        | InternalPage::Extensions
                 )
             })
     }
@@ -179,6 +180,7 @@ impl VetraWindow {
                     | InternalPage::Bookmarks(_)
                     | InternalPage::History
                     | InternalPage::Downloads
+                    | InternalPage::Extensions
             )
         {
             self.focus_active_internal_page_search(window, cx);

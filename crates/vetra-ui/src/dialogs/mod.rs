@@ -6,6 +6,8 @@ mod certificate_modal;
 mod customize;
 mod downloads_popup;
 mod edge_hints;
+mod extension_action_popup;
+mod extensions_popup;
 mod find_bar;
 mod js_dialog;
 mod menus;
@@ -63,6 +65,15 @@ pub use downloads_popup::{
     DownloadsPopupCallbacks, DownloadsPopupView, downloads_popup_height, format_download_subtitle,
 };
 pub use edge_hints::{EmptyEdgeHintSnapshot, EmptyEdgeHintsOverlayView};
+pub use extension_action_popup::{
+    EXTENSION_ACTION_POPUP_GAP_BELOW_BAR_PX, EXTENSION_ACTION_POPUP_HEIGHT_PX,
+    EXTENSION_ACTION_POPUP_SLIDE_OFFSET_PX, EXTENSION_ACTION_POPUP_WIDTH_PX,
+    ExtensionActionPopupView,
+};
+pub use extensions_popup::{
+    EXTENSIONS_POPUP_GAP_BELOW_BAR_PX, EXTENSIONS_POPUP_SLIDE_OFFSET_PX, EXTENSIONS_POPUP_WIDTH_PX,
+    ExtensionsPopupCallbacks, ExtensionsPopupView, argb_to_hsla, extensions_popup_height,
+};
 pub use find_bar::{
     FIND_BAR_HEIGHT_PX, FIND_BAR_LEFT_MARGIN_PX, FIND_BAR_RIGHT_MARGIN_PX,
     FIND_BAR_SLIDE_OFFSET_PX, FIND_BAR_TOP_MARGIN_PX, FIND_BAR_WIDTH_PX, FindBarCallbacks,

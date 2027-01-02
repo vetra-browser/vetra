@@ -661,10 +661,10 @@ fn palette_drag_retains_dragged_unique_item_until_drop_preventing_mid_drag_row_j
         full_height: false,
     }];
     let before = available_palette_items_with_active_drag(&panels, true, None);
-    assert_eq!(before.len(), 7);
+    assert_eq!(before.len(), 8);
 
     // Mid-drag: user drags `Menu` onto `#url-bar` (`placed = Some`), temporarily inserting `Menu`
-    // into `panels[0].items` for live toolbar preview. Palette item list MUST remain 7 items
+    // into `panels[0].items` for live toolbar preview. Palette item list MUST remain 8 items
     // (keeping `Menu` in its slot) so the palette window does not shift mid-drag.
     panels[0].items.push(ToolbarItem::Menu);
     let during_drag =
@@ -673,7 +673,7 @@ fn palette_drag_retains_dragged_unique_item_until_drop_preventing_mid_drag_row_j
 
     // Once mouse button is released (`active_palette_drag_item = None`), `Menu` leaves the palette.
     let after_drop = available_palette_items_with_active_drag(&panels, true, None);
-    assert_eq!(after_drop.len(), 6);
+    assert_eq!(after_drop.len(), 7);
     assert!(!after_drop.contains(&ToolbarItem::Menu));
 }
 

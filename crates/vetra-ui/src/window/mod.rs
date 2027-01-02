@@ -4,6 +4,7 @@ mod bookmarks_bar;
 mod customize;
 mod downloads;
 mod drag;
+mod extensions;
 mod find_bar;
 mod hub;
 mod input;
@@ -285,6 +286,7 @@ const fn internal_page_icon(page: InternalPage) -> IconGlyph {
         InternalPage::Bookmarks(_) => IconGlyph::Bookmark,
         InternalPage::History => IconGlyph::History,
         InternalPage::Downloads => IconGlyph::Download,
+        InternalPage::Extensions => IconGlyph::Puzzle,
         InternalPage::Settings(_) => IconGlyph::Settings,
         InternalPage::About => IconGlyph::Info,
         InternalPage::Credits => IconGlyph::FileText,
@@ -526,6 +528,7 @@ fn resolve_tab_leading_visual(
         Some(InternalPage::Bookmarks(_)) => TabLeadingVisual::Internal(IconGlyph::Bookmark),
         Some(InternalPage::History) => TabLeadingVisual::Internal(IconGlyph::History),
         Some(InternalPage::Downloads) => TabLeadingVisual::Internal(IconGlyph::Download),
+        Some(InternalPage::Extensions) => TabLeadingVisual::Internal(IconGlyph::Puzzle),
         Some(InternalPage::Settings(_)) => TabLeadingVisual::Internal(IconGlyph::Settings),
         Some(InternalPage::About) => TabLeadingVisual::Internal(IconGlyph::Info),
         Some(InternalPage::Credits) => TabLeadingVisual::Internal(IconGlyph::FileText),
@@ -1168,6 +1171,7 @@ struct VetraWindow {
     pending_close_window: bool,
     main_menu: MainMenuPopupState,
     downloads_popup: DownloadsPopupState,
+    extensions: extensions::ExtensionsUiState,
     close_confirm: CloseConfirmState,
     tab_context_menu: TabContextMenuState,
     page_context_menu: PageContextMenuState,
@@ -1314,6 +1318,7 @@ impl VetraWindow {
             state: init.state,
             stylesheet: init.stylesheet,
             script_engine: init.script_engine,
+            extensions: extensions::ExtensionsUiState::new(engine_rc.extensions_bridge_available()),
             engine: engine_rc,
             host_attached: Rc::new(RefCell::new(false)),
             last_viewport: Rc::new(RefCell::new(ViewportRect::default())),

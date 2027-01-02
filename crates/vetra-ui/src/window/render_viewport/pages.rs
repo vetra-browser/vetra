@@ -115,6 +115,10 @@ fn attach_engine_host_on_first_paint(
             warn!(%err, "set_active_tab failed");
         }
     }
+    let _ = ctx.engine_rc.refresh_extensions();
+    let _ = ctx
+        .engine_rc
+        .refresh_extension_actions(ctx.active_tab.as_ref().map(|t| t.id));
 }
 
 pub(in crate::window) fn compute_cef_tab_bar_reserve_logical(
@@ -532,6 +536,7 @@ impl VetraWindow {
                     .into_any_element(),
                 ),
                 InternalPage::Downloads => Some(self.render_downloads_internal_page(cx)),
+                InternalPage::Extensions => Some(self.render_extensions_internal_page(cx)),
                 InternalPage::Bookmarks(folder_id) => {
                     Some(self.render_bookmarks_internal_page(folder_id, cx))
                 }

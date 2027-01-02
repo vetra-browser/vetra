@@ -1,4 +1,5 @@
 mod downloads_and_bookmarks;
+mod extensions;
 mod info_and_history;
 mod settings_and_search;
 mod settings_interactive;

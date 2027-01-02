@@ -395,6 +395,7 @@ impl<'a> ChromePanelRenderCtx<'a> {
             ToolbarItem::TabStrip
             | ToolbarItem::Reload
             | ToolbarItem::AddressBar
+            | ToolbarItem::Extensions
             | ToolbarItem::History
             | ToolbarItem::Menu
             | ToolbarItem::Separator
@@ -730,6 +731,7 @@ impl ChromePanelRenderCtx<'_> {
                 Some(self.render_reload_button(item_state, frame.is_stop, frame.reload_anim, cx))
             }
             ToolbarItem::History => Some(self.render_history_button(item_state, cx)),
+            ToolbarItem::Extensions => Some(self.render_extensions_widget(item_state, cx)),
             ToolbarItem::Downloads => Some(self.render_downloads_button(item_state, cx)),
             ToolbarItem::Menu => Some(self.render_menu_button(item_state, cx)),
             ToolbarItem::AddressBar => Some(self.render_address_bar_item(item_state, window, cx)),

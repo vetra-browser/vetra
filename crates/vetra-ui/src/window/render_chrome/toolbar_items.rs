@@ -531,14 +531,6 @@ impl ChromePanelRenderCtx<'_> {
         cx: &mut Context<VetraWindow>,
     ) -> AnyElement {
         let inactive_st = self.menu_inactive_style.clone();
-        let active_st = self.menu_active_style.clone();
-        let is_history_active = !self.customizing
-            && self
-                .window_ref
-                .state
-                .active_tab()
-                .and_then(vetra_core::Tab::internal_page)
-                == Some(InternalPage::History);
         let bounds_probe = self.make_bounds_probe(item_state.key, item_state.visual_dx, None);
         let handlers = self.make_toolbar_drag_handlers(item_state.item_idx, cx);
         let on_click = Rc::new(cx.listener(|this, _, _, cx| {
@@ -574,7 +566,7 @@ impl ChromePanelRenderCtx<'_> {
                     .items_center()
                     .justify_center(),
                 &inactive_st,
-                Some(&active_st),
+                None,
                 frame,
             )
             .relative();
@@ -608,7 +600,6 @@ impl ChromePanelRenderCtx<'_> {
                     )
                 })
         })
-        .active(is_history_active)
         .hover_spring(self.btn_hover_spring)
         .active_spring(self.btn_active_spring)
         .on_bounds(move |b| {
@@ -675,14 +666,7 @@ impl ChromePanelRenderCtx<'_> {
     }
 
     fn is_downloads_button_active(&self, cx: &Context<VetraWindow>) -> bool {
-        !self.customizing
-            && (self.window_ref.is_downloads_popup_open(cx)
-                || self
-                    .window_ref
-                    .state
-                    .active_tab()
-                    .and_then(vetra_core::Tab::internal_page)
-                    == Some(InternalPage::Downloads))
+        !self.customizing && self.window_ref.is_downloads_popup_open(cx)
     }
 
     fn wrap_reveal_or_fill_button(
@@ -708,6 +692,212 @@ impl ChromePanelRenderCtx<'_> {
                 ToolbarSlotFlex::Fixed,
             )
         }
+    }
+
+    fn render_pinned_extension_button(
+        &self,
+        ext: &vetra_core::ExtensionInfo,
+        action: Option<&vetra_core::ExtensionActionState>,
+        palette: &UiPalette,
+        cx: &mut Context<VetraWindow>,
+    ) -> impl IntoElement {
+        let ext_id = ext.id.clone();
+        let badge_text = action.map_or_default(|a| a.badge_text.trim().to_string());
+        let badge_fill = action
+            .and_then(|a| a.badge_bg_color)
+            .map_or(palette.accent_bg, crate::dialogs::argb_to_hsla);
+        let badge_text_color = action
+            .and_then(|a| a.badge_text_color)
+            .map_or(gpui::white(), crate::dialogs::argb_to_hsla);
+        let icon_img = self.window_ref.extensions.icons.get(&ext_id).cloned();
+        let ext_inactive = self.menu_inactive_style.clone();
+        let ext_active = self.menu_active_style.clone();
+        let click_id = ext_id.clone();
+        let on_ext_click = Rc::new(cx.listener(move |this, _, _, cx| {
+            this.click_extension_action_ui(&click_id, cx);
+        }));
+
+        InteractiveMotion::new(
+            SharedString::from(format!("nav-ext-btn-{ext_id}")),
+            move |frame| {
+                let on_click_cb = on_ext_click.clone();
+                let icon_img = icon_img.clone();
+                let badge_text = badge_text.clone();
+                apply_animated_interactive_style(
+                    div()
+                        .id(SharedString::from(format!("nav-ext-btn-{ext_id}")))
+                        .relative()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(move |ev, win, cx| on_click_cb(ev, win, cx))
+                        .child(if let Some(render_img) = icon_img {
+                            gpui::img(render_img)
+                                .w(px(16.0))
+                                .h(px(16.0))
+                                .into_any_element()
+                        } else {
+                            nav_icon_slot(IconGlyph::Puzzle).into_any_element()
+                        })
+                        .when(!badge_text.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .absolute()
+                                    .right(px(1.0))
+                                    .bottom(px(1.0))
+                                    .px(px(3.0))
+                                    .rounded(px(3.0))
+                                    .bg(badge_fill)
+                                    .text_size(px(9.0))
+                                    .line_height(px(11.0))
+                                    .text_color(badge_text_color)
+                                    .child(SharedString::from(badge_text)),
+                            )
+                        }),
+                    &ext_inactive,
+                    Some(&ext_active),
+                    frame,
+                )
+            },
+        )
+        .hover_spring(self.btn_hover_spring)
+        .active_spring(self.btn_active_spring)
+    }
+
+    fn render_extensions_puzzle_button(
+        &self,
+        item_state: &ToolbarItemRenderState,
+        palette: &UiPalette,
+        cx: &mut Context<VetraWindow>,
+    ) -> InteractiveMotion {
+        let inactive_st = self.menu_inactive_style.clone();
+        let active_st = self.menu_active_style.clone();
+        let is_extensions_active =
+            !self.customizing && self.window_ref.is_extensions_popup_open(cx);
+        let bounds_probe = self.make_bounds_probe(item_state.key, item_state.visual_dx, None);
+        let handlers = self.make_toolbar_drag_handlers(item_state.item_idx, cx);
+        let on_puzzle_click = Rc::new(cx.listener(|this, _, window, cx| {
+            this.toggle_extensions_popup(window, cx);
+        }));
+        let border_insets = style_border_widths(&inactive_st.base);
+        let radius = inactive_st.base.border_radius.unwrap_or(6.0);
+        let badge_bg = palette.window_bg;
+        let tip_bounds = Rc::new(RefCell::new(None));
+        let tip_bounds_probe = tip_bounds.clone();
+        let on_puzzle_hover = VetraWindow::chrome_tooltip_hover_listener(
+            "nav-extensions",
+            self.window_ref
+                .settings
+                .language
+                .strings()
+                .extensions_tooltip,
+            None,
+            tip_bounds,
+            cx,
+        );
+        let customizing = self.customizing;
+        let is_dragged = item_state.is_dragged;
+        let customize_border = self.customize_border;
+        let item_customize_border = item_state.item_customize_border;
+        let fill_width = item_state.fill_width;
+
+        InteractiveMotion::new("nav-extensions", move |frame| {
+            let on_click_cb = on_puzzle_click.clone();
+            let mut el = apply_animated_interactive_style(
+                div()
+                    .id("nav-extensions")
+                    .when(fill_width, gpui::Styled::w_full)
+                    .when(!fill_width, gpui::Styled::flex_shrink_0)
+                    .flex()
+                    .items_center()
+                    .justify_center(),
+                &inactive_st,
+                Some(&active_st),
+                frame,
+            )
+            .relative();
+            if customizing {
+                el = ChromePanelRenderCtx::<'static>::apply_customizing_button_chrome(
+                    el,
+                    is_dragged,
+                    customize_border,
+                    handlers,
+                );
+            } else {
+                el = el
+                    .on_hover(on_puzzle_hover)
+                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(gpui::MouseButton::Right, handlers.right_down)
+                    .on_mouse_up(gpui::MouseButton::Right, handlers.right_up)
+                    .on_click(move |ev, win, cx| on_click_cb(ev, win, cx));
+            }
+            el = el
+                .child(bounds_probe)
+                .child(nav_icon_slot(IconGlyph::Puzzle));
+            el.when(customizing, |el| {
+                ChromePanelRenderCtx::<'static>::apply_customizing_button_overlays(
+                    el,
+                    border_insets,
+                    radius,
+                    item_customize_border,
+                    is_dragged,
+                    Some(badge_bg),
+                )
+            })
+        })
+        .active(is_extensions_active)
+        .hover_spring(self.btn_hover_spring)
+        .active_spring(self.btn_active_spring)
+        .on_bounds(move |b| *tip_bounds_probe.borrow_mut() = Some(b))
+    }
+
+    pub(super) fn render_extensions_widget(
+        &self,
+        item_state: &ToolbarItemRenderState,
+        cx: &mut Context<VetraWindow>,
+    ) -> AnyElement {
+        let palette = self.window_ref.ui_palette();
+        let puzzle_btn = self.render_extensions_puzzle_button(item_state, &palette, cx);
+
+        if self.customizing || item_state.fill_width {
+            return self.wrap_reveal_or_fill_button(
+                item_state,
+                "toolbar-reveal-extensions",
+                puzzle_btn,
+            );
+        }
+
+        let pinned = self.window_ref.pinned_toolbar_extensions();
+        if pinned.is_empty() {
+            return self.wrap_reveal_or_fill_button(
+                item_state,
+                "toolbar-reveal-extensions",
+                puzzle_btn,
+            );
+        }
+
+        let actions_map = self.window_ref.actions_map_for_active_tab();
+        let mut row = div()
+            .id("nav-extensions-strip")
+            .flex_shrink_0()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(2.0));
+        for ext in &pinned {
+            row = row.child(self.render_pinned_extension_button(
+                ext,
+                actions_map.get(&ext.id),
+                &palette,
+                cx,
+            ));
+        }
+        row = row.child(puzzle_btn);
+        self.wrap_toolbar_item(item_state, row.into_any_element(), ToolbarSlotFlex::Fixed)
     }
 
     pub(super) fn render_downloads_button(

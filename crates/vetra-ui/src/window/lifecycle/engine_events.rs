@@ -195,6 +195,44 @@ impl VetraWindow {
                 self.handle_download_updated(&ev, window, cx);
                 true
             }
+            other => self.handle_engine_extension_event(other, window, cx),
+        }
+    }
+
+    fn handle_engine_extension_event(
+        &mut self,
+        ev: EngineEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match ev {
+            EngineEvent::ExtensionsListUpdated {
+                extensions,
+                bridge_available,
+            } => {
+                self.handle_extensions_list_updated(extensions, bridge_available, cx);
+                true
+            }
+            EngineEvent::ExtensionActionsUpdated { tab_id, actions } => {
+                self.handle_extension_actions_updated(tab_id, actions, cx);
+                true
+            }
+            EngineEvent::ExtensionIconUpdated {
+                extension_id,
+                tab_id: _,
+                png_bytes,
+            } => {
+                self.handle_extension_icon_updated(&extension_id, &png_bytes, cx);
+                true
+            }
+            EngineEvent::ExtensionActionPopupRequested { popup_url, .. } => {
+                self.handle_extension_action_popup_requested(popup_url, window, cx);
+                true
+            }
+            EngineEvent::ExtensionInstallCompleted { ok, error, .. } => {
+                self.handle_extension_install_completed(ok, error, cx);
+                true
+            }
             other => self.handle_engine_site_info_event(other, window, cx),
         }
     }
