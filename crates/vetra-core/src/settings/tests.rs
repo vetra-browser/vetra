@@ -804,6 +804,7 @@ fn shortcut_actions_group_cleanly_into_tabs_pages_navigation_and_window() {
             ShortcutAction::MoveTabToEnd,
             ShortcutAction::MoveTabToNewWindow,
             ShortcutAction::MuteTab,
+            ShortcutAction::PinTab,
             ShortcutAction::DuplicateTab,
             ShortcutAction::CopyTabAddress,
             ShortcutAction::UnloadTab,

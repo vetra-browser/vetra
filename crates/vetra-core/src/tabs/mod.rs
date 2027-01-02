@@ -164,6 +164,7 @@ pub struct ClosedTab {
     pub url: String,
     pub title: String,
     pub index: usize,
+    pub pinned: bool,
     pub parent: Option<TabId>,
     pub favicon_png: Option<Arc<[u8]>>,
     pub nav_entries: Vec<TabHistoryItem>,
@@ -270,8 +271,10 @@ impl BrowserState {
         } else {
             tab.lifecycle = TabLifecycle::Unloaded;
         }
+        let pinned_count = self.pinned_tab_count();
         if let Some(idx) = insert_at {
-            self.tabs.insert(idx.min(self.tabs.len()), tab);
+            self.tabs
+                .insert(idx.clamp(pinned_count, self.tabs.len()), tab);
         } else {
             self.tabs.push(tab);
         }
@@ -284,9 +287,10 @@ impl BrowserState {
     fn child_insertion_index(&self, parent_id: Option<TabId>) -> Option<usize> {
         let anchor = parent_id?;
         let anchor_idx = self.tabs.iter().position(|t| t.id == anchor)?;
+        let pinned_count = self.pinned_tab_count();
         let mut group = HashSet::new();
         group.insert(anchor);
-        let mut idx = anchor_idx + 1;
+        let mut idx = (anchor_idx + 1).max(pinned_count);
         while idx < self.tabs.len() {
             if let Some(p) = self.tabs[idx].parent
                 && group.contains(&p)
@@ -363,9 +367,11 @@ impl BrowserState {
         url: impl Into<String>,
         activate: bool,
     ) {
+        let pinned_count = self.pinned_tab_count();
         let insert_at = self
             .child_insertion_index(after_id)
-            .unwrap_or(self.tabs.len());
+            .unwrap_or(self.tabs.len())
+            .clamp(pinned_count, self.tabs.len());
         let mut tab = Tab::new_localized(id, url, self.language);
         tab.parent = after_id;
         tab.last_active_awake = self.awake_elapsed;
@@ -415,7 +421,8 @@ impl BrowserState {
         } else {
             dup.lifecycle = TabLifecycle::Unloaded;
         }
-        self.tabs.insert(idx + 1, dup);
+        let insert_idx = (idx + 1).max(self.pinned_tab_count());
+        self.tabs.insert(insert_idx, dup);
         if activate {
             self.activate_tab(new_id);
         }
@@ -499,6 +506,7 @@ impl BrowserState {
             url: tab.url.clone(),
             title: tab.title.clone(),
             index,
+            pinned: tab.pinned,
             parent: tab.parent,
             favicon_png: tab.favicon_png.clone(),
             nav_entries: tab.nav_entries.clone(),
@@ -520,6 +528,7 @@ impl BrowserState {
             tab.title = closed.title;
         }
         tab.favicon_png = closed.favicon_png;
+        tab.pinned = closed.pinned;
         tab.parent = closed.parent;
         tab.is_audio_muted = !is_internal && closed.is_audio_muted;
         if closed.nav_entries.is_empty() {
@@ -536,7 +545,12 @@ impl BrowserState {
         } else {
             tab.lifecycle = TabLifecycle::Unloaded;
         }
-        let insert_idx = closed.index.min(self.tabs.len());
+        let pinned_count = self.pinned_tab_count();
+        let insert_idx = if closed.pinned {
+            closed.index.min(pinned_count)
+        } else {
+            closed.index.clamp(pinned_count, self.tabs.len())
+        };
         self.tabs.insert(insert_idx, tab);
         if activate {
             self.activate_tab(new_id);
@@ -632,7 +646,7 @@ impl BrowserState {
             .tabs
             .iter()
             .enumerate()
-            .filter(|(_, t)| t.id != keep_id)
+            .filter(|(_, t)| t.id != keep_id && !t.pinned)
             .map(|(idx, t)| (idx, t.clone()))
             .collect();
         if removed.is_empty() {
@@ -642,9 +656,12 @@ impl BrowserState {
         for (idx, tab) in &removed {
             self.record_closed_tab(*idx, tab);
         }
-        self.tabs.retain(|t| t.id == keep_id);
-        self.activation_history.retain(|&id| id == keep_id);
-        if self.active_tab != Some(keep_id) {
+        self.tabs.retain(|t| t.id == keep_id || t.pinned);
+        self.activation_history.retain(|id| !closed.contains(id));
+        if self
+            .active_tab
+            .is_some_and(|active| closed.contains(&active))
+        {
             self.activate_tab_with_policy(keep_id, auto_load_unloaded);
         }
         closed
@@ -657,12 +674,26 @@ impl BrowserState {
         if idx + 1 >= self.tabs.len() {
             return Vec::new();
         }
-        let removed: Vec<Tab> = self.tabs.drain((idx + 1)..).collect();
-        let closed: Vec<TabId> = removed.iter().map(|t| t.id).collect();
-        self.activation_history.retain(|id| !closed.contains(id));
-        for (offset, tab) in removed.iter().enumerate() {
-            self.record_closed_tab(idx + 1 + offset, tab);
+        let removed: Vec<(usize, Tab)> = self.tabs[(idx + 1)..]
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| !t.pinned)
+            .map(|(offset, t)| (idx + 1 + offset, t.clone()))
+            .collect();
+        if removed.is_empty() {
+            return Vec::new();
         }
+        let closed: Vec<TabId> = removed.iter().map(|(_, t)| t.id).collect();
+        for (orig_idx, tab) in &removed {
+            self.record_closed_tab(*orig_idx, tab);
+        }
+        let mut keep_idx = 0usize;
+        self.tabs.retain(|t| {
+            let cur = keep_idx;
+            keep_idx += 1;
+            cur <= idx || t.pinned
+        });
+        self.activation_history.retain(|id| !closed.contains(id));
         if self
             .active_tab
             .is_some_and(|active| closed.contains(&active))
@@ -670,6 +701,39 @@ impl BrowserState {
             self.activate_tab_with_policy(id, auto_load_unloaded);
         }
         closed
+    }
+
+    #[must_use]
+    pub fn pinned_tab_count(&self) -> usize {
+        self.tabs.iter().filter(|t| t.pinned).count()
+    }
+
+    /// Pins or unpins `id`, keeping all pinned tabs contiguously at the start of `self.tabs`.
+    /// Returns `Some((from_index, final_index))` when the tab's pinned state changed.
+    pub fn set_tab_pinned(&mut self, id: TabId, pinned: bool) -> Option<(usize, usize)> {
+        let from_idx = self.tabs.iter().position(|t| t.id == id)?;
+        if self.tabs[from_idx].pinned == pinned {
+            return None;
+        }
+        let pinned_before = self.pinned_tab_count();
+        let mut tab = self.tabs.remove(from_idx);
+        tab.pinned = pinned;
+        tab.parent = None;
+        let target_idx = if pinned {
+            pinned_before.min(self.tabs.len())
+        } else {
+            pinned_before.saturating_sub(1).min(self.tabs.len())
+        };
+        self.tabs.insert(target_idx, tab);
+        Some((from_idx, target_idx))
+    }
+
+    /// Toggles the pinned state of `id`.
+    /// Returns `Some((new_pinned, from_index, final_index))` if the tab exists.
+    pub fn toggle_tab_pinned(&mut self, id: TabId) -> Option<(bool, usize, usize)> {
+        let next_pinned = !self.tabs.iter().find(|t| t.id == id)?.pinned;
+        let (from_idx, to_idx) = self.set_tab_pinned(id, next_pinned)?;
+        Some((next_pinned, from_idx, to_idx))
     }
 
     #[must_use]
@@ -682,14 +746,22 @@ impl BrowserState {
         self.tabs.iter_mut().find(|t| t.id == id)
     }
 
-    /// Moves the tab with `id` to `to_index` (clamped to the valid range).
+    /// Moves the tab with `id` to `to_index`, clamped within its own section
+    /// (`0..pinned_count` for pinned tabs, `pinned_count..len` for unpinned tabs).
     /// Returns `Some((from_index, final_index))` if the tab order changed.
     pub fn move_tab(&mut self, id: TabId, to_index: usize) -> Option<(usize, usize)> {
         if self.tabs.len() <= 1 {
             return None;
         }
         let from_idx = self.tabs.iter().position(|t| t.id == id)?;
-        let clamped_to = to_index.min(self.tabs.len() - 1);
+        let is_pinned = self.tabs[from_idx].pinned;
+        let pinned_count = self.pinned_tab_count();
+        let (min_idx, max_idx) = if is_pinned {
+            (0, pinned_count.saturating_sub(1))
+        } else {
+            (pinned_count, self.tabs.len().saturating_sub(1))
+        };
+        let clamped_to = to_index.clamp(min_idx, max_idx);
         if from_idx == clamped_to {
             return None;
         }
@@ -1356,5 +1428,118 @@ mod tests {
         // When `a` has no other child tabs, closing `settings` returns directly to `a`.
         state.close_tab(c1);
         assert_eq!(state.close_tab(settings), Some(a));
+    }
+
+    #[test]
+    fn pinning_and_unpinning_enforces_pinned_first_order_and_move_bounds() {
+        let mut state = BrowserState::default();
+        let a = state.open_tab("https://a.test", true);
+        let b = state.open_tab("https://b.test", false);
+        let c = state.open_tab("https://c.test", false);
+        let d = state.open_tab("https://d.test", false);
+        let ids = |s: &BrowserState| s.tabs.iter().map(|t| t.id).collect::<Vec<_>>();
+
+        assert_eq!(state.pinned_tab_count(), 0);
+
+        // Pin `c` -> moves to index 0 (start of strip).
+        assert_eq!(state.set_tab_pinned(c, true), Some((2, 0)));
+        assert_eq!(state.pinned_tab_count(), 1);
+        assert!(state.tabs[0].pinned);
+        assert_eq!(ids(&state), vec![c, a, b, d]);
+        // Re-pinning an already-pinned tab is a no-op.
+        assert_eq!(state.set_tab_pinned(c, true), None);
+
+        // Pin `d` -> moves to end of pinned section (index 1).
+        assert_eq!(state.set_tab_pinned(d, true), Some((3, 1)));
+        assert_eq!(state.pinned_tab_count(), 2);
+        assert_eq!(ids(&state), vec![c, d, a, b]);
+
+        // Pinned tabs can reorder among themselves, but cannot move into unpinned section.
+        assert_eq!(state.move_tab(c, 3), Some((0, 1)));
+        assert_eq!(ids(&state), vec![d, c, a, b]);
+        assert_eq!(state.move_tab(c, 3), None);
+
+        // Unpinned tabs can reorder among themselves, but cannot move into pinned section.
+        assert_eq!(state.move_tab(b, 0), Some((3, 2)));
+        assert_eq!(ids(&state), vec![d, c, b, a]);
+        assert_eq!(state.move_tab(b, 0), None);
+
+        // Unpin `d` (index 0) -> moves to index 1 (start of unpinned section, after `c`).
+        assert_eq!(state.set_tab_pinned(d, false), Some((0, 1)));
+        assert_eq!(state.pinned_tab_count(), 1);
+        assert!(!state.tabs[1].pinned);
+        assert_eq!(ids(&state), vec![c, d, b, a]);
+
+        // Toggle pin on `c` unpins it in place (index 0 -> index 0).
+        assert_eq!(state.toggle_tab_pinned(c), Some((false, 0, 0)));
+        assert_eq!(state.pinned_tab_count(), 0);
+        assert_eq!(ids(&state), vec![c, d, b, a]);
+    }
+
+    #[test]
+    fn opening_and_duplicating_from_pinned_tab_inserts_into_unpinned_section() {
+        let mut state = BrowserState::default();
+        let p1 = state.open_tab("https://p1.test", true);
+        let p2 = state.open_tab("https://p2.test", false);
+        let u1 = state.open_tab("https://u1.test", false);
+        state.set_tab_pinned(p1, true);
+        state.set_tab_pinned(p2, true);
+        let ids = |s: &BrowserState| s.tabs.iter().map(|t| t.id).collect::<Vec<_>>();
+        assert_eq!(ids(&state), vec![p1, p2, u1]);
+
+        // Opening before/after a pinned tab clamps to the start of the unpinned section.
+        let before = state.open_tab_before(Some(p1), "https://before.test", false);
+        assert_eq!(ids(&state), vec![p1, p2, before, u1]);
+        assert!(!state.tab_mut(before).unwrap().pinned);
+
+        let after = state.open_tab_after(Some(p1), "https://after.test", false);
+        assert_eq!(ids(&state), vec![p1, p2, after, before, u1]);
+
+        // Child tabs opened from `p1` stay in click order right after the pinned section.
+        let c1 = state.open_child_tab_after(Some(p1), "https://c1.test", false);
+        let c2 = state.open_child_tab_after(Some(p1), "https://c2.test", false);
+        assert_eq!(ids(&state), vec![p1, p2, c1, c2, after, before, u1]);
+
+        // Duplicating a pinned tab creates an unpinned copy at the start of the unpinned section.
+        let dup = state.duplicate_tab(p1, false).expect("duplicate p1");
+        assert!(!state.tab_mut(dup).unwrap().pinned);
+        assert_eq!(ids(&state), vec![p1, p2, dup, c1, c2, after, before, u1]);
+    }
+
+    #[test]
+    fn bulk_close_skips_pinned_and_reopen_restores_pinned_at_original_index() {
+        let mut state = BrowserState::default();
+        let p1 = state.open_tab("https://p1.test", true);
+        let p2 = state.open_tab("https://p2.test", false);
+        let p3 = state.open_tab("https://p3.test", false);
+        let u1 = state.open_tab("https://u1.test", false);
+        let u2 = state.open_tab("https://u2.test", false);
+        state.set_tab_pinned(p1, true);
+        state.set_tab_pinned(p2, true);
+        state.set_tab_pinned(p3, true);
+        let ids = |s: &BrowserState| s.tabs.iter().map(|t| t.id).collect::<Vec<_>>();
+
+        // Close tabs to the right of `p1` only closes unpinned tabs (`u1`, `u2`).
+        let closed_right = state.close_tabs_to_right(p1, true);
+        assert_eq!(closed_right, vec![u1, u2]);
+        assert_eq!(ids(&state), vec![p1, p2, p3]);
+
+        // Re-add unpinned tabs and test `close_other_tabs` keeping `u3`: pinned tabs survive.
+        let u3 = state.open_tab("https://u3.test", false);
+        let u4 = state.open_tab("https://u4.test", false);
+        let closed_others = state.close_other_tabs(u3, true);
+        assert_eq!(closed_others, vec![u4]);
+        assert_eq!(ids(&state), vec![p1, p2, p3, u3]);
+
+        // Closing a pinned tab (`p2` at index 1) and reopening restores it pinned at index 1.
+        state.close_tab(p2);
+        assert_eq!(ids(&state), vec![p1, p3, u3]);
+        assert_eq!(state.pinned_tab_count(), 2);
+
+        let reopened = state.reopen_closed_tab(true).expect("reopen p2");
+        assert_eq!(state.pinned_tab_count(), 3);
+        assert_eq!(state.tabs[1].id, reopened);
+        assert!(state.tabs[1].pinned);
+        assert_eq!(state.tabs[1].url, "https://p2.test");
     }
 }

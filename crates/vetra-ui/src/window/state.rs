@@ -451,6 +451,9 @@ pub(super) struct TabStripUiState {
     pub(super) item_fade_in: HashMap<TabId, Instant>,
     pub(super) opening_tabs: HashMap<TabId, Option<Instant>>,
     pub(super) closing_tabs: Vec<ClosingTabVisual>,
+    pub(super) tab_close_reveal: RefCell<HashMap<TabId, CollapseMotionState>>,
+    pub(super) pinned_separator_reveal: RefCell<Option<CollapseMotionState>>,
+    pub(super) pinned_separator_last_index: Cell<usize>,
     pub(super) external_file_drop: RefCell<ExternalFileDropState>,
 }
 
@@ -480,6 +483,9 @@ impl TabStripUiState {
             item_fade_in: HashMap::new(),
             opening_tabs: HashMap::new(),
             closing_tabs: Vec::new(),
+            tab_close_reveal: RefCell::new(HashMap::new()),
+            pinned_separator_reveal: RefCell::new(None),
+            pinned_separator_last_index: Cell::new(0),
             external_file_drop: RefCell::new(ExternalFileDropState::default()),
         }
     }

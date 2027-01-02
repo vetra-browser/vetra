@@ -79,8 +79,8 @@ fn tab_context_menu_flags_cover_all_tab_states() {
     let mut state = BrowserState::default();
     let t1 = state.open_tab("https://one.test", true);
 
-    assert_eq!(tab_context_menu_height(false), menu_popup_height(15, 4));
-    assert_eq!(tab_context_menu_height(true), menu_popup_height(16, 4));
+    assert_eq!(tab_context_menu_height(false), menu_popup_height(16, 4));
+    assert_eq!(tab_context_menu_height(true), menu_popup_height(17, 4));
 
     let single_flags = resolve_tab_context_menu_flags(&state, t1).expect("flags for t1");
     assert_eq!(
@@ -88,6 +88,7 @@ fn tab_context_menu_flags_cover_all_tab_states() {
         TabContextMenuFlags {
             show_mute_tab: false,
             is_audio_muted: false,
+            is_pinned: false,
             can_reload: true,
             can_copy_address: true,
             can_move_left: false,
@@ -133,6 +134,7 @@ fn tab_context_menu_flags_cover_all_tab_states() {
         TabContextMenuFlags {
             show_mute_tab: false,
             is_audio_muted: false,
+            is_pinned: false,
             can_reload: true,
             can_copy_address: true,
             can_move_left: true,
@@ -154,6 +156,7 @@ fn tab_context_menu_flags_cover_all_tab_states() {
         Some(TabContextMenuFlags {
             show_mute_tab: false,
             is_audio_muted: false,
+            is_pinned: false,
             can_reload: false,
             can_copy_address: true,
             can_move_left: true,
@@ -174,6 +177,40 @@ fn tab_context_menu_flags_cover_all_tab_states() {
         resolve_tab_context_menu_flags(&state, t3_settings).map(|f| f.can_reopen_closed),
         Some(true)
     );
+}
+
+#[test]
+fn tab_context_menu_flags_respect_pinned_tab_boundaries() {
+    use crate::dialogs::resolve_tab_context_menu_flags;
+
+    let mut state = BrowserState::default();
+    let t1 = state.open_tab("https://one.test", true);
+    let t2 = state.open_tab("https://two.test", false);
+    let t3 = state.open_tab("https://three.test", false);
+
+    state.set_tab_pinned(t1, true);
+    let pinned_t1_flags = resolve_tab_context_menu_flags(&state, t1).expect("pinned t1 flags");
+    assert!(pinned_t1_flags.is_pinned);
+    assert!(!pinned_t1_flags.can_move_left);
+    assert!(!pinned_t1_flags.can_move_right);
+    assert!(pinned_t1_flags.can_close_others);
+    assert!(pinned_t1_flags.can_close_right);
+
+    let first_unpinned_flags =
+        resolve_tab_context_menu_flags(&state, t2).expect("first unpinned t2 flags");
+    assert!(!first_unpinned_flags.is_pinned);
+    assert!(!first_unpinned_flags.can_move_left);
+    assert!(first_unpinned_flags.can_move_right);
+    assert!(first_unpinned_flags.can_close_others);
+    assert!(first_unpinned_flags.can_close_right);
+
+    let last_unpinned_flags =
+        resolve_tab_context_menu_flags(&state, t3).expect("last unpinned t3 flags");
+    assert!(!last_unpinned_flags.is_pinned);
+    assert!(last_unpinned_flags.can_move_left);
+    assert!(!last_unpinned_flags.can_move_right);
+    assert!(last_unpinned_flags.can_close_others);
+    assert!(!last_unpinned_flags.can_close_right);
 }
 
 #[test]

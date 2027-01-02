@@ -277,6 +277,7 @@ impl VetraWindow {
             self.favicons.tab_favicons.remove(id);
             self.favicons.tab_favicon_opacity.borrow_mut().remove(id);
             self.favicons.tab_audio_reveal.borrow_mut().remove(id);
+            self.tab_strip.tab_close_reveal.borrow_mut().remove(id);
             self.tab_strip.bounds.borrow_mut().remove(id);
             self.tab_strip.slide_offsets.remove(id);
             if self.tab_strip.drag.is_some_and(|d| d.tab_id == *id) {
@@ -306,7 +307,7 @@ impl VetraWindow {
             .state
             .tabs
             .iter()
-            .filter(|t| t.id != keep_id)
+            .filter(|t| t.id != keep_id && !t.pinned)
             .map(|t| t.id)
             .collect();
         self.begin_close_batch(victims, CloseBatchKind::TabsOnly, cx);
@@ -320,7 +321,11 @@ impl VetraWindow {
         let Some(idx) = self.state.tabs.iter().position(|t| t.id == anchor_id) else {
             return;
         };
-        let victims: Vec<TabId> = self.state.tabs[(idx + 1)..].iter().map(|t| t.id).collect();
+        let victims: Vec<TabId> = self.state.tabs[(idx + 1)..]
+            .iter()
+            .filter(|t| !t.pinned)
+            .map(|t| t.id)
+            .collect();
         self.begin_close_batch(victims, CloseBatchKind::TabsOnly, cx);
     }
 
@@ -411,6 +416,7 @@ impl VetraWindow {
             .borrow_mut()
             .remove(&tab_id);
         self.favicons.tab_audio_reveal.borrow_mut().remove(&tab_id);
+        self.tab_strip.tab_close_reveal.borrow_mut().remove(&tab_id);
         self.tab_strip.bounds.borrow_mut().remove(&tab_id);
         self.tab_strip.slide_offsets.remove(&tab_id);
         if self.tab_strip.drag.is_some_and(|d| d.tab_id == tab_id) {
@@ -509,7 +515,12 @@ impl VetraWindow {
                     target_tab_id,
                     TabFaviconOpacityState::new_settled(is_unloaded, now),
                 );
-                target.state.tabs.push(tab);
+                let insert_idx = if tab.pinned {
+                    target.state.pinned_tab_count()
+                } else {
+                    target.state.tabs.len()
+                };
+                target.state.tabs.insert(insert_idx, tab);
                 target.state.activate_tab(target_tab_id);
                 target.tab_strip.pending_reveal_tab.set(Some(target_tab_id));
                 target.sync_active_tab_with_engine();
@@ -612,6 +623,7 @@ impl VetraWindow {
         self.favicons.tab_favicons.remove(&id);
         self.favicons.tab_favicon_opacity.borrow_mut().remove(&id);
         self.favicons.tab_audio_reveal.borrow_mut().remove(&id);
+        self.tab_strip.tab_close_reveal.borrow_mut().remove(&id);
         self.tab_strip.bounds.borrow_mut().remove(&id);
         self.tab_strip.slide_offsets.remove(&id);
         if self.tab_strip.drag.is_some_and(|d| d.tab_id == id) {

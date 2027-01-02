@@ -24,15 +24,15 @@ pub const TAB_CONTEXT_MENU_WIDTH: f32 = 308.0;
 
 pub const fn tab_context_menu_height(show_mute_tab: bool) -> f32 {
     if show_mute_tab {
-        menu_popup_height(16, 4)
+        menu_popup_height(17, 4)
     } else {
-        menu_popup_height(15, 4)
+        menu_popup_height(16, 4)
     }
 }
 
 /// Logical Y offset (from the top of the tab context menu popup) of the "Move" row.
 pub const fn tab_context_menu_move_row_top_y(show_mute_tab: bool) -> f32 {
-    let rows_above = if show_mute_tab { 4 } else { 3 };
+    let rows_above = if show_mute_tab { 5 } else { 4 };
     MENU_POPUP_BORDER_PX
         + MENU_POPUP_PADDING_PX
         + vetra_core::num::i32_to_f32(rows_above) * MENU_ITEM_HEIGHT_PX
@@ -51,13 +51,19 @@ pub fn measure_tab_context_menu_width(
     } else {
         strings.menu_customize_toolbar
     };
-    let mut rows = Vec::with_capacity(15);
+    let mut rows = Vec::with_capacity(17);
     if flags.show_mute_tab {
         rows.push((strings.tab_menu_mute, hints.mute_tab.as_deref()));
     }
+    let pin_label = if flags.is_pinned {
+        strings.tab_menu_unpin
+    } else {
+        strings.tab_menu_pin
+    };
     rows.extend_from_slice(&[
         (strings.tab_menu_reload, hints.reload.as_deref()),
         (strings.tab_menu_duplicate, hints.duplicate.as_deref()),
+        (pin_label, hints.pin_tab.as_deref()),
         (strings.tab_menu_copy_url, hints.copy_address.as_deref()),
         (strings.tab_menu_move, None),
         (strings.tab_menu_unload, hints.unload_tab.as_deref()),
@@ -116,6 +122,7 @@ pub enum TabContextAction {
     ToggleMute,
     Reload,
     Duplicate,
+    TogglePin,
     CopyAddress,
     MoveLeft,
     MoveRight,
@@ -385,6 +392,7 @@ impl Render for SubmenuPopupView {
 pub struct TabContextMenuFlags {
     pub show_mute_tab: bool,
     pub is_audio_muted: bool,
+    pub is_pinned: bool,
     pub can_reload: bool,
     pub can_copy_address: bool,
     pub can_move_left: bool,
@@ -416,19 +424,31 @@ pub fn resolve_tab_context_menu_flags(
     let tab = &state.tabs[idx];
     let is_internal = tab.is_internal();
     let show_mute_tab = tab.shows_audio_indicator();
+    let pinned_count = state.pinned_tab_count();
+    let can_move_left = if tab.pinned {
+        idx > 0
+    } else {
+        idx > pinned_count
+    };
+    let can_move_right = if tab.pinned {
+        idx + 1 < pinned_count
+    } else {
+        idx + 1 < state.tabs.len()
+    };
     Some(TabContextMenuFlags {
         show_mute_tab,
         is_audio_muted: show_mute_tab && tab.is_audio_muted,
+        is_pinned: tab.pinned,
         can_reload: !is_internal,
         can_copy_address: !tab.url.trim().is_empty(),
-        can_move_left: idx > 0,
-        can_move_right: idx + 1 < state.tabs.len(),
+        can_move_left,
+        can_move_right,
         can_move_to_new_window: state.tabs.len() > 1,
         has_other_windows: false,
         can_unload_tab: !is_internal && tab.lifecycle != TabLifecycle::Unloaded,
         can_unload_others: state.can_unload_other_tabs(tab_id),
-        can_close_others: state.tabs.len() > 1,
-        can_close_right: idx + 1 < state.tabs.len(),
+        can_close_others: state.tabs.iter().any(|t| t.id != tab_id && !t.pinned),
+        can_close_right: state.tabs[(idx + 1)..].iter().any(|t| !t.pinned),
         can_reopen_closed: state.can_reopen_closed_tab(),
         is_vertical_tabs: false,
     })
@@ -503,6 +523,7 @@ pub struct TabContextMenuHints {
     pub mute_tab: Option<SharedString>,
     pub reload: Option<SharedString>,
     pub duplicate: Option<SharedString>,
+    pub pin_tab: Option<SharedString>,
     pub copy_address: Option<SharedString>,
     pub unload_tab: Option<SharedString>,
     pub unload_others: Option<SharedString>,
@@ -526,6 +547,9 @@ pub fn resolve_tab_context_menu_hints(shortcuts: &ShortcutBindings) -> TabContex
             .map(SharedString::from),
         duplicate: shortcuts
             .primary_display(ShortcutAction::DuplicateTab)
+            .map(SharedString::from),
+        pin_tab: shortcuts
+            .primary_display(ShortcutAction::PinTab)
             .map(SharedString::from),
         copy_address: shortcuts
             .primary_display(ShortcutAction::CopyTabAddress)
@@ -763,6 +787,18 @@ impl TabContextMenuView {
                 hints.duplicate.clone(),
                 true,
                 TabContextAction::Duplicate,
+                cx,
+            ))
+            .item(self.build_context_item(
+                "tab-ctx-pin",
+                if flags.is_pinned {
+                    strings.tab_menu_unpin
+                } else {
+                    strings.tab_menu_pin
+                },
+                hints.pin_tab.clone(),
+                true,
+                TabContextAction::TogglePin,
                 cx,
             ))
             .item(self.build_context_item(

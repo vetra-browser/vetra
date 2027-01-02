@@ -109,14 +109,14 @@ use crate::platform::{
 use crate::tab_layout::{
     DetachedDragHoverRaise, TabBarLayout, TabBarLayoutInput, TabDragState, TabSwitchCtx,
     compute_detached_tab_grab_x, compute_reveal_tab_scroll_target_for_widths,
-    compute_tab_bar_layout_with_floors, compute_tab_dock_insert_index,
+    compute_tab_bar_layout_with_floors_and_separator, compute_tab_dock_insert_index,
     compute_tab_drag_autoscroll_delta, compute_tab_drag_visual_dx, compute_tab_strip_sync_deltas,
     configure_tab_motion, estimate_snapped_control_outer_width, exceeds_tab_drag_threshold,
     gpui_round_half_toward_zero, gpui_round_to_device_px, is_point_in_tab_strip_dock_zone,
     is_tab_already_active, nav_icon_slot, predict_tab_slot_lefts, render_static_tab_leading_visual,
-    resolve_tab_bar_fade_color, resolve_tab_compact_chrome_with_extra, sanitize_scale_factor,
-    should_detach_tab_from_strip, snap_to_device_px, step_tab_drag_reorder,
-    sync_active_tab_to_engine, tab_icon_slot,
+    resolve_tab_bar_fade_color, resolve_tab_compact_chrome_for_controls, sanitize_scale_factor,
+    should_detach_tab_from_strip, snap_stroke_to_device_px, snap_to_device_px,
+    step_tab_drag_reorder, sync_active_tab_to_engine, tab_icon_slot,
 };
 use crate::text_input::{TextInputController, TextInputKeyOutcome};
 use crate::toolbar_drag::{
@@ -557,6 +557,9 @@ fn tab_css_classes(
     let mut classes = vec!["tab"];
     if is_anonymous {
         classes.push("anonymous");
+    }
+    if tab.pinned {
+        classes.push("pinned");
     }
     if is_active {
         classes.push("active");
@@ -1078,6 +1081,7 @@ fn format_anonymous_window_title(language: Language) -> String {
 pub(super) struct TabVisualSnapshot {
     pub(super) id: TabId,
     pub(super) title: String,
+    pub(super) is_pinned: bool,
     pub(super) classes: Vec<&'static str>,
     pub(super) favicon_opacity: f32,
     pub(super) leading: TabLeadingVisual,

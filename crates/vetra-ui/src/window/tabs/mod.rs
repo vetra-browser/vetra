@@ -191,6 +191,7 @@ impl VetraWindow {
             TabVisualSnapshot {
                 id,
                 title: tab.title.clone(),
+                is_pinned: tab.pinned,
                 classes,
                 favicon_opacity,
                 leading,
@@ -326,7 +327,15 @@ impl VetraWindow {
             self.resolve_settled_tab_width_bounds();
         let live_tab_factors = vec![1.0_f32; self.state.tabs.len()];
         let arrows_phase = self.tab_strip.scroll_buttons.borrow().reveal_phase();
-        let layout = compute_tab_bar_layout_with_floors(
+        let pinned_count = self.state.pinned_tab_count();
+        let has_pinned_sep = pinned_count > 0 && pinned_count < self.state.tabs.len();
+        let settled_sep_w = if has_pinned_sep {
+            snap_stroke_to_device_px(1.0, scale_factor)
+                + snap_to_device_px(gap_px.max(0.0), scale_factor)
+        } else {
+            0.0
+        };
+        let layout = compute_tab_bar_layout_with_floors_and_separator(
             TabBarLayoutInput {
                 bar_inner_width_px,
                 scale_factor,
@@ -340,6 +349,8 @@ impl VetraWindow {
                 arrows_phase: Some(arrows_phase),
             },
             &per_tab_floors_px,
+            settled_sep_w,
+            settled_sep_w,
         );
         let scroll_x = if layout.is_scrollable {
             (-f32::from(self.tab_strip.scroll.offset().x)).clamp(0.0, layout.settled_max_scroll_px)
@@ -351,6 +362,9 @@ impl VetraWindow {
         for (idx, tab) in self.state.tabs.iter().enumerate() {
             if idx > 0 {
                 cursor += layout.snapped_gap_px;
+                if has_pinned_sep && idx == pinned_count {
+                    cursor += settled_sep_w;
+                }
             }
             let w = layout.resolve_tab_width_with_floor_px(idx, per_tab_floors_px[idx]);
             slots.push((tab.id, strip_start_x - scroll_x + cursor, w));
@@ -469,6 +483,54 @@ impl VetraWindow {
         };
         let _ = self.engine.set_tab_audio_muted(tab_id, muted);
         debug!(?tab_id, muted, "Toggled tab audio mute");
+        cx.notify();
+    }
+
+    pub(in crate::window) fn toggle_tab_pin(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
+        let old_order: Vec<TabId> = self.state.tabs.iter().map(|t| t.id).collect();
+        let old_strip = self
+            .settings
+            .animations
+            .then(|| self.compute_settled_tab_strip_slots())
+            .flatten();
+        let fade_now = Instant::now();
+        let Some((pinned, from_idx, final_idx)) = self.state.toggle_tab_pinned(tab_id) else {
+            return;
+        };
+        if self.settings.animations {
+            self.tab_strip
+                .tab_close_reveal
+                .borrow_mut()
+                .entry(tab_id)
+                .or_insert_with(|| CollapseMotionState::new_inline(pinned, fade_now));
+        } else {
+            self.tab_strip.tab_close_reveal.borrow_mut().remove(&tab_id);
+        }
+        debug!(
+            ?tab_id,
+            pinned,
+            from_index = from_idx,
+            to_index = final_idx,
+            "Toggled tab pin state"
+        );
+        let new_order: Vec<TabId> = self.state.tabs.iter().map(|t| t.id).collect();
+        if old_order != new_order
+            && let Some(ref old) = old_strip
+        {
+            let jumped = from_idx.abs_diff(final_idx) >= 2;
+            if jumped {
+                self.queue_tab_crossfade_out(tab_id, old.is_scrollable, fade_now);
+            }
+            let moved_jump = if jumped { Some(tab_id) } else { None };
+            if let Some(jumped_id) = moved_jump {
+                self.tab_strip.item_fade_in.insert(jumped_id, fade_now);
+                self.tab_strip.slide_offsets.remove(&jumped_id);
+            }
+            self.apply_tab_strip_sync(old, moved_jump);
+        }
+        self.tab_strip.pending_reveal_tab.set(Some(tab_id));
+        self.stage_unsaved_session_snapshot(fade_now);
+        self.bump_animation_pacing();
         cx.notify();
     }
 
@@ -877,12 +939,16 @@ impl VetraWindow {
         keep_id: TabId,
         cx: &mut Context<Self>,
     ) {
+        let protect_pinned = self.state.unload_policy.protect_pinned;
         let victims: Vec<TabId> = self
             .state
             .tabs
             .iter()
             .filter(|t| {
-                t.id != keep_id && !t.is_internal() && t.lifecycle != TabLifecycle::Unloaded
+                t.id != keep_id
+                    && !t.is_internal()
+                    && !(protect_pinned && t.pinned)
+                    && t.lifecycle != TabLifecycle::Unloaded
             })
             .map(|t| t.id)
             .collect();
@@ -974,6 +1040,9 @@ impl VetraWindow {
             }
             TabContextAction::Duplicate => {
                 self.duplicate_tab_ui(tab_id, cx);
+            }
+            TabContextAction::TogglePin => {
+                self.toggle_tab_pin(tab_id, cx);
             }
             TabContextAction::CopyAddress => {
                 self.copy_tab_address(tab_id, cx);

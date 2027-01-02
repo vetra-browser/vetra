@@ -305,6 +305,7 @@ pub enum ShortcutAction {
     RestartApp,
     ExitApp,
     MuteTab,
+    PinTab,
     DuplicateTab,
     CopyTabAddress,
     UnloadTab,
@@ -337,6 +338,7 @@ impl ShortcutAction {
         Self::MoveTabToEnd,
         Self::MoveTabToNewWindow,
         Self::MuteTab,
+        Self::PinTab,
         Self::DuplicateTab,
         Self::CopyTabAddress,
         Self::UnloadTab,
@@ -398,6 +400,7 @@ impl ShortcutAction {
             | Self::MoveTabToEnd
             | Self::MoveTabToNewWindow
             | Self::MuteTab
+            | Self::PinTab
             | Self::DuplicateTab
             | Self::CopyTabAddress
             | Self::UnloadTab
@@ -488,6 +491,7 @@ impl ShortcutAction {
             Self::RestartApp => "restart_app",
             Self::ExitApp => "exit_app",
             Self::MuteTab => "mute_tab",
+            Self::PinTab => "pin_tab",
             Self::DuplicateTab => "duplicate_tab",
             Self::CopyTabAddress => "copy_tab_address",
             Self::UnloadTab => "unload_tab",
@@ -560,6 +564,7 @@ impl ShortcutAction {
             | Self::MoveTabToBeginning
             | Self::MoveTabToEnd
             | Self::MoveTabToNewWindow
+            | Self::PinTab
             | Self::DuplicateTab
             | Self::UnloadTab
             | Self::UnloadOtherTabs
@@ -627,6 +632,7 @@ impl ShortcutAction {
             Self::RestartApp => s.shortcut_restart_app,
             Self::ExitApp => s.shortcut_exit_app,
             Self::MuteTab => s.shortcut_mute_tab,
+            Self::PinTab => s.shortcut_pin_tab,
             Self::DuplicateTab => s.shortcut_duplicate_tab,
             Self::CopyTabAddress => s.shortcut_copy_tab_address,
             Self::UnloadTab => s.shortcut_unload_tab,

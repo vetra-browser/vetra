@@ -214,7 +214,24 @@ impl VetraWindow {
         vp_end: f32,
         vertical: bool,
     ) -> bool {
-        let tab_ids: Vec<TabId> = self.state.tabs.iter().map(|t| t.id).collect();
+        let Some(dragged_tab) = self.state.tabs.iter().find(|t| t.id == drag.tab_id) else {
+            return false;
+        };
+        let is_pinned = dragged_tab.pinned;
+        let pinned_count = self.state.pinned_tab_count();
+        let section_range = if is_pinned {
+            0..pinned_count
+        } else {
+            pinned_count..self.state.tabs.len()
+        };
+        if section_range.len() <= 1 {
+            return false;
+        }
+        let section_offset = section_range.start;
+        let tab_ids: Vec<TabId> = self.state.tabs[section_range.clone()]
+            .iter()
+            .map(|t| t.id)
+            .collect();
         let bounds_list: Vec<(TabId, f32, f32)> = {
             let map = self.tab_strip.bounds.borrow();
             tab_ids
@@ -231,14 +248,21 @@ impl VetraWindow {
                 })
                 .collect()
         };
-        let Some(new_idx) = step_tab_drag_reorder(drag, &tab_ids, &bounds_list, vp_start, vp_end)
+        let Some(local_new_idx) =
+            step_tab_drag_reorder(drag, &tab_ids, &bounds_list, vp_start, vp_end)
         else {
             return false;
         };
-        let Some((prev_idx, final_idx)) = self.state.move_tab(drag.tab_id, new_idx) else {
+        let Some((prev_idx, final_idx)) = self
+            .state
+            .move_tab(drag.tab_id, section_offset + local_new_idx)
+        else {
             return false;
         };
-        let next_order: Vec<TabId> = self.state.tabs.iter().map(|t| t.id).collect();
+        let next_order: Vec<TabId> = self.state.tabs[section_range]
+            .iter()
+            .map(|t| t.id)
+            .collect();
         let raw_gap = self
             .stylesheet
             .resolve(Some("tab-bar"), &[])
@@ -1187,11 +1211,18 @@ impl VetraWindow {
 
     fn compute_transferred_tab_insert_index(
         &self,
+        is_pinned: bool,
         explicit_index: Option<usize>,
         cursor_logical: Option<(f32, f32)>,
     ) -> usize {
+        let pinned_count = self.state.pinned_tab_count();
+        let (min_idx, max_idx) = if is_pinned {
+            (0, pinned_count)
+        } else {
+            (pinned_count, self.state.tabs.len())
+        };
         if let Some(idx) = explicit_index {
-            return idx.min(self.state.tabs.len());
+            return idx.clamp(min_idx, max_idx);
         }
         if let Some((tx, _)) = cursor_logical {
             let existing_bounds: Vec<(TabId, f32, f32)> = {
@@ -1205,9 +1236,9 @@ impl VetraWindow {
                     })
                     .collect()
             };
-            return compute_tab_dock_insert_index(tx, &existing_bounds);
+            return compute_tab_dock_insert_index(tx, &existing_bounds).clamp(min_idx, max_idx);
         }
-        self.state.tabs.len()
+        max_idx
     }
 
     fn seed_resumed_transferred_tab_drag(
@@ -1303,7 +1334,8 @@ impl VetraWindow {
             let (sx, sy) = live_cursor.unwrap_or((fallback_sx, fallback_sy));
             screen_point_to_client_logical(target_hwnd, sx, sy, t_scale)
         });
-        let insert_idx = self.compute_transferred_tab_insert_index(explicit_index, cursor_logical);
+        let insert_idx =
+            self.compute_transferred_tab_insert_index(tab.pinned, explicit_index, cursor_logical);
 
         if let Some(img) = favicon_img {
             self.favicons.tab_favicons.insert(tab_id, img);

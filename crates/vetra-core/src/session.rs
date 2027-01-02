@@ -548,6 +548,12 @@ impl SavedSession {
             state.tabs.push(tab);
         }
 
+        // Ensure pinned tabs always precede unpinned tabs in stable relative order.
+        let (mut pinned_tabs, unpinned_tabs): (Vec<Tab>, Vec<Tab>) =
+            state.tabs.drain(..).partition(|t| t.pinned);
+        pinned_tabs.extend(unpinned_tabs);
+        state.tabs = pinned_tabs;
+
         if let Some(active_id) = target_id {
             state.activate_tab_with_policy(active_id, false);
         }
@@ -1055,5 +1061,35 @@ mod tests {
         let _ = rtab.plan_history_delta_navigation(2);
         assert_eq!(rtab.url, "vetra://settings/sites");
         assert_eq!(rtab.title, "Настройки \u{2014} Сайты");
+    }
+
+    #[test]
+    fn session_restore_normalizes_out_of_order_pinned_tabs_first_preserving_active() {
+        let parsed = SavedSession::parse(
+            "active_index = 2\n\
+             tab = 0\thttps://u1.test\tU1\n\
+             tab = 1\thttps://p1.test\tP1\n\
+             tab = 0\thttps://u2.test\tU2\n\
+             tab = 1\thttps://p2.test\tP2\n",
+        );
+        let mut restored = BrowserState::default();
+        assert!(parsed.restore_into(&mut restored));
+
+        let urls: Vec<&str> = restored.tabs.iter().map(|t| t.url.as_str()).collect();
+        let pinned: Vec<bool> = restored.tabs.iter().map(|t| t.pinned).collect();
+        assert_eq!(
+            urls,
+            vec![
+                "https://p1.test",
+                "https://p2.test",
+                "https://u1.test",
+                "https://u2.test"
+            ]
+        );
+        assert_eq!(pinned, vec![true, true, false, false]);
+        assert_eq!(
+            restored.active_tab().map(|t| t.url.as_str()),
+            Some("https://u2.test")
+        );
     }
 }

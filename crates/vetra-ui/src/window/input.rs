@@ -702,6 +702,7 @@ impl VetraWindow {
                     | ShortcutAction::MoveTabToEnd
                     | ShortcutAction::MoveTabToNewWindow
                     | ShortcutAction::MuteTab
+                    | ShortcutAction::PinTab
                     | ShortcutAction::DuplicateTab
                     | ShortcutAction::CopyTabAddress
                     | ShortcutAction::UnloadTab
@@ -739,6 +740,9 @@ impl VetraWindow {
                 {
                     self.toggle_tab_mute(active, cx);
                 }
+            }
+            ShortcutAction::PinTab => {
+                self.toggle_tab_pin(active, cx);
             }
             ShortcutAction::DuplicateTab => self.duplicate_tab_ui(active, cx),
             ShortcutAction::CopyTabAddress => self.copy_tab_address(active, cx),

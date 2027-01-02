@@ -221,6 +221,7 @@ pub struct UiStrings {
     pub shortcut_restart_app: &'static str,
     pub shortcut_exit_app: &'static str,
     pub shortcut_mute_tab: &'static str,
+    pub shortcut_pin_tab: &'static str,
     pub shortcut_duplicate_tab: &'static str,
     pub shortcut_copy_tab_address: &'static str,
     pub shortcut_unload_tab: &'static str,
@@ -264,6 +265,8 @@ pub struct UiStrings {
     pub fullscreen_exit_action: &'static str,
     pub fullscreen_exit_suffix: &'static str,
     pub tab_menu_mute: &'static str,
+    pub tab_menu_pin: &'static str,
+    pub tab_menu_unpin: &'static str,
     pub tab_menu_new_tab_left: &'static str,
     pub tab_menu_new_tab_right: &'static str,
     pub tab_menu_new_tab_above: &'static str,
@@ -1297,6 +1300,7 @@ mod tests {
             s.shortcut_restart_app,
             s.shortcut_exit_app,
             s.shortcut_mute_tab,
+            s.shortcut_pin_tab,
             s.shortcut_duplicate_tab,
             s.shortcut_copy_tab_address,
             s.shortcut_unload_tab,
@@ -1335,6 +1339,15 @@ mod tests {
             s.idle_unload_12h,
             s.settings_unload_bg_tabs_on_startup_title,
             s.settings_unload_bg_tabs_on_startup_description,
+            s.tab_menu_pin,
+            s.tab_menu_unpin,
+        ]);
+    }
+
+    #[test]
+    fn english_gesture_and_builtin_key_strings_contain_no_cyrillic() {
+        let s = Language::English.strings();
+        assert_no_cyrillic(&[
             s.settings_shortcuts_group_mouse,
             s.gesture_link_middle_click_title,
             s.gesture_link_shift_middle_click_title,

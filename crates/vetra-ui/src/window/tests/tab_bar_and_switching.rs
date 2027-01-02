@@ -835,3 +835,291 @@ fn emit_script_log_dispatches_each_script_level_to_matching_tracing_level() {
         ]
     );
 }
+
+#[test]
+fn pinned_separator_preserves_exact_device_pixel_budget() {
+    use super::super::{TabBarLayoutInput, gpui_round_to_device_px, snap_stroke_to_device_px};
+    use crate::tab_layout::compute_tab_bar_layout_with_floors_and_separator;
+
+    for scale_factor in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {
+        for n in [2_usize, 5, 9, 14] {
+            let factors = vec![1.0_f32; n];
+            let bar_inner_width_px = 1040.0;
+            let gap_px = 6.0;
+            let new_tab_btn_width_px = 28.0;
+            let min_tab_width_px = 64.0;
+            let max_tab_width_px = 240.0;
+            let sep_w = snap_stroke_to_device_px(1.0, scale_factor)
+                + gpui_round_to_device_px(gap_px, scale_factor) / scale_factor;
+
+            let layout = compute_tab_bar_layout_with_floors_and_separator(
+                TabBarLayoutInput {
+                    bar_inner_width_px,
+                    scale_factor,
+                    live_tab_factors: &factors,
+                    closing_ghosts_width_px: 0.0,
+                    min_tab_width_px,
+                    max_tab_width_px,
+                    gap_px,
+                    new_tab_btn_width_px,
+                    scroll_btn_width_px: 24.0,
+                    arrows_phase: Some(0.0),
+                },
+                &[],
+                sep_w,
+                sep_w,
+            );
+
+            let gap_dp = gpui_round_to_device_px(layout.snapped_gap_px, scale_factor);
+            let sep_dp = gpui_round_to_device_px(sep_w, scale_factor);
+            let viewport_dp = gpui_round_to_device_px(layout.strip_viewport_width_px, scale_factor);
+            let content_dp: f32 = (0..n)
+                .map(|idx| gpui_round_to_device_px(layout.tab_width_for_index(idx), scale_factor))
+                .sum::<f32>()
+                + vetra_core::num::usize_to_f32(n.saturating_sub(1)) * gap_dp
+                + sep_dp;
+
+            if !layout.is_scrollable {
+                assert!(
+                    (content_dp - viewport_dp).abs() < 1e-3,
+                    "pinned separator drifted tab strip budget at sf={scale_factor}, n={n}: content_dp={content_dp} vs viewport_dp={viewport_dp}"
+                );
+            }
+            let bar_dp = (bar_inner_width_px * scale_factor + 1e-4).floor();
+            let new_tab_dp = gpui_round_to_device_px(new_tab_btn_width_px, scale_factor);
+            assert!(
+                viewport_dp + gap_dp + new_tab_dp <= bar_dp + 1e-3,
+                "pinned separator caused overflow past bar_dp at sf={scale_factor}, n={n}"
+            );
+        }
+    }
+}
+
+fn setup_pinned_tabs_test_window<'a>(
+    cx: &'a mut gpui::TestAppContext,
+    prefix: &str,
+    settings: vetra_core::AppSettings,
+    initial_urls: Vec<String>,
+) -> (
+    gpui::Entity<super::super::VetraWindow>,
+    &'a mut gpui::VisualTestContext,
+    std::path::PathBuf,
+) {
+    use super::super::*;
+
+    let dir = std::env::temp_dir().join(format!(
+        "{prefix}-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+    let config = AppConfig {
+        theme_path: dir.join("theme.css"),
+        script_path: dir.join("init.js"),
+        settings_path: dir.join("settings.cfg"),
+        session_path: dir.join("session.cfg"),
+        app_version: "test".to_string(),
+        initial_urls,
+    };
+    let (view, vcx) = cx
+        .add_window_view(move |window, cx| hub::create_test_vetra_window(config, None, window, cx));
+    vcx.simulate_resize(size(px(1200.0), px(720.0)));
+    vcx.run_until_parked();
+    view.update(vcx, |w, cx| {
+        w.apply_loaded_settings(settings, cx);
+        cx.notify();
+    });
+    vcx.run_until_parked();
+    let _ = vcx.refresh();
+    (view, vcx, dir)
+}
+
+#[gpui::test]
+fn pinned_tabs_render_without_close_button_with_separator_and_middle_click_reopen(
+    cx: &mut gpui::TestAppContext,
+) {
+    use super::super::*;
+    use vetra_core::AppSettings;
+
+    let settings = AppSettings {
+        animations: false,
+        ..Default::default()
+    };
+    let (view, vcx, dir) = setup_pinned_tabs_test_window(
+        cx,
+        "vetra-pinned-horiz-test",
+        settings,
+        vec![
+            "https://one.test".to_string(),
+            "https://two.test".to_string(),
+            "https://three.test".to_string(),
+        ],
+    );
+
+    let (t1, t2, t3) = view.read_with(vcx, |w, _| {
+        (w.state.tabs[0].id, w.state.tabs[1].id, w.state.tabs[2].id)
+    });
+
+    let bounds_of = |vcx: &mut gpui::VisualTestContext, sel: String| {
+        vcx.debug_bounds(Box::leak(sel.into_boxed_str()))
+    };
+
+    // Initially no pinned tabs: all tabs have close buttons and no separator.
+    assert!(vcx.debug_bounds("tab-pinned-separator").is_none());
+    assert!(bounds_of(vcx, format!("tab-close-{}", t1.0)).is_some());
+    assert!(bounds_of(vcx, format!("tab-close-{}", t2.0)).is_some());
+    assert!(bounds_of(vcx, format!("tab-close-{}", t3.0)).is_some());
+
+    // Pin `t3` -> moves to index 0, loses close button, separator appears between `t3` and `t1`.
+    view.update(vcx, |w, cx| w.toggle_tab_pin(t3, cx));
+    vcx.run_until_parked();
+    let _ = vcx.refresh();
+
+    let order_after_pin: Vec<(TabId, bool)> = view.read_with(vcx, |w, _| {
+        w.state.tabs.iter().map(|t| (t.id, t.pinned)).collect()
+    });
+    assert_eq!(order_after_pin, vec![(t3, true), (t1, false), (t2, false)]);
+    assert!(
+        bounds_of(vcx, format!("tab-close-{}", t3.0)).is_none(),
+        "pinned tab must not render a close button"
+    );
+    assert!(bounds_of(vcx, format!("tab-close-{}", t1.0)).is_some());
+    assert!(bounds_of(vcx, format!("tab-close-{}", t2.0)).is_some());
+
+    let sep_bounds = vcx
+        .debug_bounds("tab-pinned-separator")
+        .expect("separator must render between pinned and unpinned tabs");
+    let t3_bounds = bounds_of(vcx, format!("tab-{}", t3.0)).expect("pinned tab bounds");
+    let t1_bounds = bounds_of(vcx, format!("tab-{}", t1.0)).expect("first unpinned tab bounds");
+    assert!(
+        f32::from(t3_bounds.right()) <= f32::from(sep_bounds.left()) + 0.5
+            && f32::from(sep_bounds.right()) <= f32::from(t1_bounds.left()) + 0.5,
+        "separator ({sep_bounds:?}) must sit between pinned tab ({t3_bounds:?}) and unpinned tab ({t1_bounds:?})"
+    );
+
+    // Middle-click closes the pinned tab, and Ctrl+Shift+T restores it pinned at index 0.
+    vcx.simulate_mouse_down(
+        t3_bounds.center(),
+        gpui::MouseButton::Middle,
+        gpui::Modifiers::default(),
+    );
+    vcx.simulate_mouse_up(
+        t3_bounds.center(),
+        gpui::MouseButton::Middle,
+        gpui::Modifiers::default(),
+    );
+    vcx.run_until_parked();
+    let _ = vcx.refresh();
+    assert_eq!(view.read_with(vcx, |w, _| w.state.tabs.len()), 2);
+    assert!(vcx.debug_bounds("tab-pinned-separator").is_none());
+
+    view.update(vcx, VetraWindow::reopen_closed_tab_ui);
+    vcx.run_until_parked();
+    let _ = vcx.refresh();
+    let restored: Vec<(String, bool)> = view.read_with(vcx, |w, _| {
+        w.state
+            .tabs
+            .iter()
+            .map(|t| (t.url.clone(), t.pinned))
+            .collect()
+    });
+    assert_eq!(
+        restored,
+        vec![
+            ("https://three.test".to_string(), true),
+            ("https://one.test".to_string(), false),
+            ("https://two.test".to_string(), false),
+        ]
+    );
+    let restored_id = view.read_with(vcx, |w, _| w.state.tabs[0].id);
+    assert!(bounds_of(vcx, format!("tab-close-{}", restored_id.0)).is_none());
+    assert!(vcx.debug_bounds("tab-pinned-separator").is_some());
+
+    // Bulk close skips pinned tabs, and pinning the last unpinned tab hides the separator.
+    view.update(vcx, |w, cx| w.close_other_tabs_ui(t1, cx));
+    vcx.run_until_parked();
+    let remaining: Vec<(TabId, bool)> = view.read_with(vcx, |w, _| {
+        w.state.tabs.iter().map(|t| (t.id, t.pinned)).collect()
+    });
+    assert_eq!(remaining, vec![(restored_id, true), (t1, false)]);
+
+    view.update(vcx, |w, cx| w.toggle_tab_pin(t1, cx));
+    vcx.run_until_parked();
+    let _ = vcx.refresh();
+    assert!(vcx.debug_bounds("tab-pinned-separator").is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui::test]
+fn pinned_tabs_render_without_close_button_and_with_separator_in_vertical_strip(
+    cx: &mut gpui::TestAppContext,
+) {
+    use vetra_core::{AppSettings, ChromePanelConfig, PanelEdge, ToolbarItem};
+
+    let settings = AppSettings {
+        animations: false,
+        panels: vec![
+            ChromePanelConfig {
+                id: "panel-left".to_string(),
+                edge: PanelEdge::Left,
+                items: vec![ToolbarItem::TabStrip],
+                auto_hide: false,
+                width_px: Some(220),
+                full_height: false,
+            },
+            ChromePanelConfig {
+                id: "url-bar".to_string(),
+                edge: PanelEdge::Top,
+                items: vec![
+                    ToolbarItem::Back,
+                    ToolbarItem::Forward,
+                    ToolbarItem::Reload,
+                    ToolbarItem::AddressBar,
+                    ToolbarItem::Menu,
+                    ToolbarItem::WindowControls,
+                ],
+                auto_hide: false,
+                width_px: None,
+                full_height: false,
+            },
+        ],
+        ..Default::default()
+    };
+    let (view, vcx, dir) = setup_pinned_tabs_test_window(
+        cx,
+        "vetra-pinned-vert-test",
+        settings,
+        vec!["https://v1.test".to_string(), "https://v2.test".to_string()],
+    );
+
+    let bounds_of = |vcx: &mut gpui::VisualTestContext, sel: String| {
+        vcx.debug_bounds(Box::leak(sel.into_boxed_str()))
+    };
+    let (t1, t2) = view.read_with(vcx, |w, _| (w.state.tabs[0].id, w.state.tabs[1].id));
+    assert!(vcx.debug_bounds("vtab-pinned-separator").is_none());
+    assert!(bounds_of(vcx, format!("vtab-close-{}", t1.0)).is_some());
+    assert!(bounds_of(vcx, format!("vtab-close-{}", t2.0)).is_some());
+
+    // Pin `t2` -> moves to index 0, loses close button, vertical separator sits between `t2` and `t1`.
+    view.update(vcx, |w, cx| w.toggle_tab_pin(t2, cx));
+    vcx.run_until_parked();
+    let _ = vcx.refresh();
+
+    assert!(bounds_of(vcx, format!("vtab-close-{}", t2.0)).is_none());
+    assert!(bounds_of(vcx, format!("vtab-close-{}", t1.0)).is_some());
+    let sep_bounds = vcx
+        .debug_bounds("vtab-pinned-separator")
+        .expect("vertical pinned separator must render");
+    let t2_bounds = bounds_of(vcx, format!("vtab-{}", t2.0)).expect("vertical pinned tab bounds");
+    let t1_bounds = bounds_of(vcx, format!("vtab-{}", t1.0)).expect("vertical unpinned tab bounds");
+    assert!(
+        f32::from(t2_bounds.bottom()) <= f32::from(sep_bounds.top()) + 0.5
+            && f32::from(sep_bounds.bottom()) <= f32::from(t1_bounds.top()) + 0.5,
+        "vertical separator ({sep_bounds:?}) must sit between pinned row ({t2_bounds:?}) and unpinned row ({t1_bounds:?})"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -14,6 +14,21 @@ pub(super) struct TabAudioStepResult {
     pub(super) any_animating: bool,
 }
 
+pub(super) struct TabCloseStepResult {
+    pub(super) states: Vec<(f32, f32, bool)>,
+    pub(super) any_animating: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct PinnedSeparatorStepResult {
+    pub(super) phase: f32,
+    pub(super) opacity: f32,
+    pub(super) should_render: bool,
+    pub(super) insert_index: usize,
+    pub(super) want_visible: bool,
+    pub(super) any_animating: bool,
+}
+
 struct TabScrollButtonSpec<'a> {
     id: &'static str,
     direction: f32,
@@ -33,6 +48,7 @@ struct TabItemFrameInput {
     idx: usize,
     open_factor: f32,
     audio_state: (f32, f32, bool),
+    close_state: (f32, f32, bool),
     floor_px: f32,
 }
 
@@ -66,6 +82,8 @@ struct TabStripItemsBuildInput<'a> {
     layout: &'a TabBarLayout,
     live_tab_factors: &'a [f32],
     audio_step: &'a TabAudioStepResult,
+    close_step: &'a TabCloseStepResult,
+    pinned_sep: PinnedSeparatorStepResult,
     active_ghosts: &'a [ActiveClosingTabGhost<'a>],
     timing: TabStripFrameTiming,
 }
@@ -79,7 +97,7 @@ struct TabChipVisuals {
     full_title: SharedString,
     leading_el: gpui::Div,
     audio_wrapper: Option<gpui::Div>,
-    close_wrapper: gpui::Div,
+    close_wrapper: Option<gpui::Div>,
     inactive_style: ResolvedInteractiveStyle,
     active_style: ResolvedInteractiveStyle,
     visual_dx: f32,
@@ -126,7 +144,17 @@ impl TabItemRenderCtx<'_> {
         (is_dragged, visual_dx)
     }
 
-    fn render_tab_close_button(&self, tab_id: TabId, cx: &mut Context<VetraWindow>) -> gpui::Div {
+    fn render_tab_close_button(
+        &self,
+        tab_id: TabId,
+        close_state: (f32, f32, bool),
+        tab_gap_px: f32,
+        cx: &mut Context<VetraWindow>,
+    ) -> Option<gpui::Div> {
+        let (close_phase, close_opacity, show_close) = close_state;
+        if !show_close {
+            return None;
+        }
         let tab_strings = self.window_ref.settings.language.strings();
         let close_bounds = Rc::new(RefCell::new(None));
         let close_bounds_probe = close_bounds.clone();
@@ -147,6 +175,7 @@ impl TabItemRenderCtx<'_> {
 
             let mut btn = div()
                 .id(("tab-close", tab_id.0))
+                .debug_selector(move || format!("tab-close-{}", tab_id.0))
                 .w(px(TAB_CONTROL_INNER_HEIGHT_PX))
                 .h(px(TAB_CONTROL_INNER_HEIGHT_PX))
                 .flex()
@@ -164,12 +193,21 @@ impl TabItemRenderCtx<'_> {
         .on_bounds(move |b| {
             *close_bounds_probe.borrow_mut() = Some(b);
         });
-        div()
-            .flex_shrink_0()
-            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+        let mut wrap = div().flex_shrink_0().opacity(close_opacity).on_mouse_down(
+            gpui::MouseButton::Left,
+            |_, _, cx| {
                 cx.stop_propagation();
-            })
-            .child(close_btn)
+            },
+        );
+        if close_phase < 0.999 {
+            let clip_w = snap_to_device_px(
+                (TAB_CONTROL_INNER_HEIGHT_PX * close_phase).max(0.0),
+                self.scale_factor,
+            );
+            let neg_gap = snap_to_device_px(-tab_gap_px * (1.0 - close_phase), self.scale_factor);
+            wrap = wrap.w(px(clip_w)).ml(px(neg_gap)).overflow_hidden();
+        }
+        Some(wrap.child(close_btn))
     }
 
     fn render_tab_audio_button(
@@ -328,7 +366,11 @@ impl TabItemRenderCtx<'_> {
         configure_tab_motion(
             InteractiveMotion::new(("tab", tab_id.0), move |frame| {
                 let mut tab_el = apply_animated_interactive_style(
-                    div().id(("tab", tab_id.0)).flex().flex_row(),
+                    div()
+                        .id(("tab", tab_id.0))
+                        .debug_selector(move || format!("tab-{}", tab_id.0))
+                        .flex()
+                        .flex_row(),
                     &visuals.inactive_style,
                     Some(&visuals.active_style),
                     frame,
@@ -369,7 +411,10 @@ impl TabItemRenderCtx<'_> {
                 if let Some(audio_el) = pending_audio.take() {
                     tab_el = tab_el.child(audio_el);
                 }
-                tab_el.child(visuals.close_wrapper)
+                if let Some(close_el) = visuals.close_wrapper {
+                    tab_el = tab_el.child(close_el);
+                }
+                tab_el
             }),
             is_active,
             hover_spring,
@@ -467,8 +512,10 @@ impl TabItemRenderCtx<'_> {
         is_active: bool,
         settled_tab_w: f32,
         audio_state: (f32, f32, bool),
+        close_state: (f32, f32, bool),
     ) -> (f32, bool) {
         let (audio_phase, _, show_audio) = audio_state;
+        let (_, _, show_close) = close_state;
         let tab_pad_border_x = style_horizontal_pad_and_max_border(inactive_style)
             .max(style_horizontal_pad_and_max_border(active_style));
         let tab_gap_px = if is_active {
@@ -492,11 +539,12 @@ impl TabItemRenderCtx<'_> {
         } else {
             0.0
         };
-        let compact = resolve_tab_compact_chrome_with_extra(
+        let compact = resolve_tab_compact_chrome_for_controls(
             settled_tab_w,
             tab_pad_border_x,
             tab_gap_px,
             tab_font_size_px,
+            show_close,
             audio_extra_px,
         );
         (tab_gap_px, compact.show_title)
@@ -536,6 +584,7 @@ impl TabItemRenderCtx<'_> {
             is_active,
             settled_tab_w,
             input.audio_state,
+            input.close_state,
         );
         let favicon_opacity = self.step_tab_favicon_opacity(
             tab_id,
@@ -545,7 +594,7 @@ impl TabItemRenderCtx<'_> {
         );
         let leading_el = self.window_ref.render_tab_favicon(tab, favicon_opacity);
         let (is_dragged, visual_dx) = self.resolve_tab_visual_dx(tab_id, rendered_tab_w);
-        let close_wrapper = self.render_tab_close_button(tab_id, cx);
+        let close_wrapper = self.render_tab_close_button(tab_id, input.close_state, tab_gap_px, cx);
         let audio_wrapper = self.render_tab_audio_button(
             tab_id,
             tab.is_audio_muted,
@@ -716,7 +765,13 @@ impl VetraWindow {
             self.resolve_tab_strip_chrome_metrics(scale_factor);
         let tab_count = self.state.tabs.len().max(1);
         let count_f = vetra_core::num::usize_to_f32(tab_count);
-        let tabs_w = count_f * max_tab_width_px + (count_f - 1.0) * tab_bar_gap_px;
+        let pinned_count = self.state.pinned_tab_count();
+        let pinned_sep_w = if pinned_count > 0 && pinned_count < self.state.tabs.len() {
+            snap_stroke_to_device_px(1.0, scale_factor) + tab_bar_gap_px
+        } else {
+            0.0
+        };
+        let tabs_w = count_f * max_tab_width_px + (count_f - 1.0) * tab_bar_gap_px + pinned_sep_w;
         let preferred = tabs_w + tab_bar_gap_px + new_tab_btn_width_px;
         preferred.max(self.resolve_tab_strip_min_width_px(scale_factor))
     }
@@ -802,12 +857,14 @@ impl VetraWindow {
             states.push((phase, opacity, show));
             let floor_px = if show && phase > 1e-3 {
                 let audio_extra = (TAB_CONTROL_INNER_HEIGHT_PX + base_tab_gap_px) * phase;
-                let three_icons_floor = base_tab_pad_border_x
-                    + TAB_FAVICON_SIZE_PX
-                    + base_tab_gap_px
-                    + TAB_CONTROL_INNER_HEIGHT_PX
-                    + audio_extra;
-                min_tab_width_px.max(three_icons_floor)
+                let close_extra = if tab.pinned {
+                    0.0
+                } else {
+                    base_tab_gap_px + TAB_CONTROL_INNER_HEIGHT_PX
+                };
+                let icons_floor =
+                    base_tab_pad_border_x + TAB_FAVICON_SIZE_PX + close_extra + audio_extra;
+                min_tab_width_px.max(icons_floor)
             } else {
                 min_tab_width_px
             };
@@ -817,6 +874,85 @@ impl VetraWindow {
             states,
             per_tab_floors_px,
             any_animating,
+        }
+    }
+
+    pub(super) fn step_tab_close_reveals(
+        &self,
+        now: Instant,
+        reduce_motion: bool,
+    ) -> TabCloseStepResult {
+        let mut any_animating = false;
+        let mut states = Vec::with_capacity(self.state.tabs.len());
+        let mut close_map = self.tab_strip.tab_close_reveal.borrow_mut();
+        for tab in &self.state.tabs {
+            let want_close = !tab.pinned;
+            let state = if let Some(entry) = close_map.get_mut(&tab.id) {
+                let cframe = entry.step(
+                    want_close,
+                    Some(TAB_CONTROL_INNER_HEIGHT_PX),
+                    now,
+                    reduce_motion,
+                );
+                if !cframe.settled {
+                    any_animating = true;
+                }
+                if cframe.settled {
+                    close_map.remove(&tab.id);
+                    if want_close {
+                        (1.0, 1.0, true)
+                    } else {
+                        (0.0, 0.0, false)
+                    }
+                } else {
+                    (
+                        cframe.phase.clamp(0.0, 1.0),
+                        cframe.content_opacity.clamp(0.0, 1.0),
+                        cframe.should_render,
+                    )
+                }
+            } else if want_close {
+                (1.0, 1.0, true)
+            } else {
+                (0.0, 0.0, false)
+            };
+            states.push(state);
+        }
+        TabCloseStepResult {
+            states,
+            any_animating,
+        }
+    }
+
+    pub(super) fn step_pinned_separator_reveal(
+        &self,
+        extent_px: f32,
+        now: Instant,
+        reduce_motion: bool,
+    ) -> PinnedSeparatorStepResult {
+        let pinned_count = self.state.pinned_tab_count();
+        let want_visible = pinned_count > 0 && pinned_count < self.state.tabs.len();
+        if want_visible {
+            self.tab_strip.pinned_separator_last_index.set(pinned_count);
+        }
+        let mut slot = self.tab_strip.pinned_separator_reveal.borrow_mut();
+        let state = slot.get_or_insert_with(|| CollapseMotionState::new_inline(want_visible, now));
+        let cframe = state.step(want_visible, Some(extent_px.max(1.0)), now, reduce_motion);
+        let insert_index = if want_visible {
+            pinned_count
+        } else {
+            self.tab_strip
+                .pinned_separator_last_index
+                .get()
+                .min(self.state.tabs.len())
+        };
+        PinnedSeparatorStepResult {
+            phase: cframe.phase.clamp(0.0, 1.0),
+            opacity: cframe.content_opacity.clamp(0.0, 1.0),
+            should_render: cframe.should_render,
+            insert_index,
+            want_visible,
+            any_animating: !cframe.settled,
         }
     }
 
@@ -1127,18 +1263,30 @@ impl VetraWindow {
         &self,
         mut input: TabBarLayoutInput<'_>,
         per_tab_floors_px: &[f32],
+        pinned_sep_width_px: f32,
+        settled_pinned_sep_width_px: f32,
         now: Instant,
         reduce_motion: bool,
     ) -> (TabBarLayout, f32) {
         input.arrows_phase = None;
-        let probe_layout = compute_tab_bar_layout_with_floors(input, per_tab_floors_px);
+        let probe_layout = compute_tab_bar_layout_with_floors_and_separator(
+            input,
+            per_tab_floors_px,
+            pinned_sep_width_px,
+            settled_pinned_sep_width_px,
+        );
         let arrows_phase = self.tab_strip.scroll_buttons.borrow_mut().step_reveal(
             probe_layout.wants_scroll_buttons,
             now,
             reduce_motion,
         );
         input.arrows_phase = Some(arrows_phase);
-        let layout = compute_tab_bar_layout_with_floors(input, per_tab_floors_px);
+        let layout = compute_tab_bar_layout_with_floors_and_separator(
+            input,
+            per_tab_floors_px,
+            pinned_sep_width_px,
+            settled_pinned_sep_width_px,
+        );
         (layout, arrows_phase)
     }
 
@@ -1163,7 +1311,7 @@ impl VetraWindow {
         };
         let mut any_favicon_animating = false;
         let mut tab_items: Vec<AnyElement> =
-            Vec::with_capacity(self.state.tabs.len() + input.active_ghosts.len());
+            Vec::with_capacity(self.state.tabs.len() + input.active_ghosts.len() + 1);
         for (idx, tab) in self.state.tabs.iter().enumerate() {
             tab_items.push(item_ctx.render_tab_item(
                 tab,
@@ -1171,15 +1319,57 @@ impl VetraWindow {
                     idx,
                     open_factor: input.live_tab_factors[idx],
                     audio_state: input.audio_step.states[idx],
+                    close_state: input.close_step.states[idx],
                     floor_px: input.audio_step.per_tab_floors_px[idx],
                 },
                 &mut any_favicon_animating,
                 cx,
             ));
         }
-        if any_favicon_animating || input.audio_step.any_animating {
+        if input.pinned_sep.should_render && !tab_items.is_empty() {
+            let sf = sanitize_scale_factor(input.timing.scale_factor);
+            let line_w = snap_stroke_to_device_px(1.0, sf);
+            let gap_px = input.layout.snapped_gap_px;
+            let full_slot_w = line_w + gap_px;
+            let live_slot_w = snap_to_device_px(full_slot_w * input.pinned_sep.phase, sf);
+            let box_w = live_slot_w.min(line_w);
+            let neg_mr = (live_slot_w - gap_px - box_w).min(0.0);
+            let line_color = self.ui_palette().text_muted.opacity(0.35);
+            let sep_el = div()
+                .id("tab-pinned-separator")
+                .debug_selector(|| "tab-pinned-separator".to_string())
+                .flex_shrink_0()
+                .w(px(box_w))
+                .h(px(TAB_CONTROL_INNER_HEIGHT_PX))
+                .mr(px(neg_mr))
+                .flex()
+                .items_center()
+                .justify_center()
+                .overflow_hidden()
+                .opacity(input.pinned_sep.opacity)
+                .child(
+                    div()
+                        .w(px(line_w))
+                        .h(px(16.0))
+                        .rounded_full()
+                        .bg(line_color),
+                )
+                .into_any_element();
+            let sep_idx = input.pinned_sep.insert_index.min(tab_items.len());
+            tab_items.insert(sep_idx, sep_el);
+        }
+        if any_favicon_animating
+            || input.audio_step.any_animating
+            || input.close_step.any_animating
+            || input.pinned_sep.any_animating
+        {
             window.request_animation_frame();
         }
+        let sep_offset_for = |visual_idx: usize| -> usize {
+            usize::from(
+                input.pinned_sep.should_render && visual_idx >= input.pinned_sep.insert_index,
+            )
+        };
         for ghost in input.active_ghosts {
             let ghost_el = self
                 .render_static_tab_visual(
@@ -1189,7 +1379,8 @@ impl VetraWindow {
                 )
                 .mr(px(ghost.margin_right_px))
                 .opacity(ghost.opacity);
-            let insert_ix = ghost.visual.ghost.visual_index.min(tab_items.len());
+            let raw_ix = ghost.visual.ghost.visual_index;
+            let insert_ix = (raw_ix + sep_offset_for(raw_ix)).min(tab_items.len());
             tab_items.insert(insert_ix, ghost_el.into_any_element());
         }
         tab_items
@@ -1347,6 +1538,31 @@ impl VetraWindow {
         bar.into_any_element()
     }
 
+    fn step_horizontal_pinned_separator_metrics(
+        &self,
+        raw_gap_px: f32,
+        scale_factor: f32,
+        now: Instant,
+        reduce_motion: bool,
+    ) -> (PinnedSeparatorStepResult, f32, f32) {
+        let sf = sanitize_scale_factor(scale_factor);
+        let snapped_raw_gap_px = snap_to_device_px(raw_gap_px.max(0.0), sf);
+        let sep_line_w = snap_stroke_to_device_px(1.0, sf);
+        let full_sep_slot_w = sep_line_w + snapped_raw_gap_px;
+        let pinned_sep = self.step_pinned_separator_reveal(full_sep_slot_w, now, reduce_motion);
+        let live_pinned_sep_w = if pinned_sep.should_render {
+            snap_to_device_px(full_sep_slot_w * pinned_sep.phase, sf)
+        } else {
+            0.0
+        };
+        let settled_pinned_sep_w = if pinned_sep.want_visible {
+            full_sep_slot_w
+        } else {
+            0.0
+        };
+        (pinned_sep, live_pinned_sep_w, settled_pinned_sep_w)
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "tab strip widget renderer threads layout metrics, palette, and drag state"
@@ -1384,6 +1600,9 @@ impl VetraWindow {
             self.collect_active_closing_tab_ghosts(raw_gap_px, scale_factor, now, reduce_motion);
         let (min_tab_width_px, max_tab_width_px) = self.resolve_tab_width_bounds();
         let audio_step = self.step_tab_audio_indicators(min_tab_width_px, now, reduce_motion);
+        let close_step = self.step_tab_close_reveals(now, reduce_motion);
+        let (pinned_sep, live_pinned_sep_w, settled_pinned_sep_w) = self
+            .step_horizontal_pinned_separator_metrics(raw_gap_px, scale_factor, now, reduce_motion);
         let (layout, arrows_phase) = self.solve_tab_bar_layout(
             TabBarLayoutInput {
                 bar_inner_width_px,
@@ -1398,6 +1617,8 @@ impl VetraWindow {
                 arrows_phase: None,
             },
             &audio_step.per_tab_floors_px,
+            live_pinned_sep_w,
+            settled_pinned_sep_w,
             now,
             reduce_motion,
         );
@@ -1413,6 +1634,8 @@ impl VetraWindow {
                 layout: &layout,
                 live_tab_factors: &live_tab_factors,
                 audio_step: &audio_step,
+                close_step: &close_step,
+                pinned_sep,
                 active_ghosts: &active_ghosts,
                 timing,
             },
@@ -1474,11 +1697,12 @@ impl VetraWindow {
         } else {
             0.0
         };
-        let compact = resolve_tab_compact_chrome_with_extra(
+        let compact = resolve_tab_compact_chrome_for_controls(
             compact_ref_width_px,
             ghost_pad_border_x,
             ghost_gap_px,
             ghost_font_size_px,
+            !snap.is_pinned,
             ghost_audio_extra,
         );
         let leading = render_static_tab_leading_visual(
@@ -1528,16 +1752,19 @@ impl VetraWindow {
         if let Some(audio_el) = ghost_audio_el.take() {
             ghost_el = ghost_el.child(audio_el);
         }
-        ghost_el.child(
-            div()
-                .flex_shrink_0()
-                .w(px(TAB_CONTROL_INNER_HEIGHT_PX))
-                .h(px(TAB_CONTROL_INNER_HEIGHT_PX))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(VectorIcon::new(IconGlyph::Close).size(12.0)),
-        )
+        if !snap.is_pinned {
+            ghost_el = ghost_el.child(
+                div()
+                    .flex_shrink_0()
+                    .w(px(TAB_CONTROL_INNER_HEIGHT_PX))
+                    .h(px(TAB_CONTROL_INNER_HEIGHT_PX))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(VectorIcon::new(IconGlyph::Close).size(12.0)),
+            );
+        }
+        ghost_el
     }
 
     pub(super) fn render_tab_favicon(

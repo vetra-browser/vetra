@@ -543,6 +543,7 @@ struct TabBarLayoutSolver<'a> {
     settled_live_gaps_dp: f32,
     live_gaps_dp: f32,
     closing_dp: f32,
+    pinned_sep_dp: f32,
     min_live_content_dp: f32,
     min_settled_content_dp: f32,
     is_overflowing: bool,
@@ -610,8 +611,34 @@ fn compute_arrow_slot_metrics(
     )
 }
 
+fn compute_tab_floor_dps(
+    count: usize,
+    per_tab_min_widths_px: &[f32],
+    min_tab_width_px: f32,
+    sf: f32,
+    min_w_dp: f32,
+    max_w_dp: f32,
+) -> Vec<f32> {
+    (0..count)
+        .map(|i| {
+            let raw = per_tab_min_widths_px
+                .get(i)
+                .copied()
+                .unwrap_or(min_tab_width_px)
+                .max(min_tab_width_px)
+                .max(24.0);
+            (raw * sf - 1e-4).ceil().max(min_w_dp).min(max_w_dp)
+        })
+        .collect()
+}
+
 impl<'a> TabBarLayoutSolver<'a> {
-    fn new(input: TabBarLayoutInput<'a>, per_tab_min_widths_px: &[f32]) -> Self {
+    fn new(
+        input: TabBarLayoutInput<'a>,
+        per_tab_min_widths_px: &[f32],
+        pinned_separator_width_px: f32,
+        settled_pinned_separator_width_px: f32,
+    ) -> Self {
         let sf = sanitize_scale_factor(input.scale_factor);
         let gap_dp = gpui_round_to_device_px(input.gap_px.max(0.0), sf).max(0.0);
         let snapped_gap_px = gap_dp / sf;
@@ -628,18 +655,14 @@ impl<'a> TabBarLayoutSolver<'a> {
             gpui_round_to_device_px(input.scroll_btn_width_px.max(0.0), sf).max(0.0);
         let avail_without_arrows_dp = (bar_dp - new_tab_dp - gap_dp).max(0.0);
         let n = input.live_tab_factors.len();
-
-        let floor_dps: Vec<f32> = (0..n)
-            .map(|i| {
-                let raw = per_tab_min_widths_px
-                    .get(i)
-                    .copied()
-                    .unwrap_or(input.min_tab_width_px)
-                    .max(input.min_tab_width_px)
-                    .max(24.0);
-                (raw * sf - 1e-4).ceil().max(min_w_dp).min(max_w_dp)
-            })
-            .collect();
+        let floor_dps = compute_tab_floor_dps(
+            n,
+            per_tab_min_widths_px,
+            input.min_tab_width_px,
+            sf,
+            min_w_dp,
+            max_w_dp,
+        );
 
         let opening_gap_discount_dp: f32 = if n > 1 {
             input
@@ -654,6 +677,10 @@ impl<'a> TabBarLayoutSolver<'a> {
         let live_gaps_dp = (settled_live_gaps_dp - opening_gap_discount_dp).max(0.0);
         let closing_dp =
             gpui_round_to_device_px(input.closing_ghosts_width_px.max(0.0), sf).max(0.0);
+        let pinned_sep_dp =
+            gpui_round_to_device_px(pinned_separator_width_px.max(0.0), sf).max(0.0);
+        let settled_pinned_sep_dp =
+            gpui_round_to_device_px(settled_pinned_separator_width_px.max(0.0), sf).max(0.0);
 
         let min_live_tabs_dp: f32 = floor_dps
             .iter()
@@ -668,8 +695,9 @@ impl<'a> TabBarLayoutSolver<'a> {
             })
             .sum();
         let min_settled_tabs_dp: f32 = floor_dps.iter().sum();
-        let min_live_content_dp = min_live_tabs_dp + live_gaps_dp + closing_dp;
-        let min_settled_content_dp = min_settled_tabs_dp + settled_live_gaps_dp;
+        let min_live_content_dp = min_live_tabs_dp + live_gaps_dp + closing_dp + pinned_sep_dp;
+        let min_settled_content_dp =
+            min_settled_tabs_dp + settled_live_gaps_dp + settled_pinned_sep_dp;
         let is_overflowing = min_live_content_dp > avail_without_arrows_dp + 0.5
             || min_settled_content_dp > avail_without_arrows_dp + 0.5;
 
@@ -702,6 +730,7 @@ impl<'a> TabBarLayoutSolver<'a> {
             settled_live_gaps_dp,
             live_gaps_dp,
             closing_dp,
+            pinned_sep_dp,
             min_live_content_dp,
             min_settled_content_dp,
             is_overflowing,
@@ -753,7 +782,11 @@ impl<'a> TabBarLayoutSolver<'a> {
     fn solve_settled_fitting(&self) -> TabBarLayout {
         let n = self.factors.len();
         let avail_tabs_i32 = vetra_core::num::f32_to_i32(
-            (self.avail_for_strip_dp - self.settled_live_gaps_dp - self.closing_dp).max(0.0),
+            (self.avail_for_strip_dp
+                - self.settled_live_gaps_dp
+                - self.closing_dp
+                - self.pinned_sep_dp)
+                .max(0.0),
         );
         let n_i32 = vetra_core::num::usize_to_i32(n);
         let min_i32 = vetra_core::num::f32_to_i32(self.min_w_dp);
@@ -817,7 +850,8 @@ impl<'a> TabBarLayoutSolver<'a> {
             };
         let content_dp = vetra_core::num::i32_to_f32(total_tabs_i32)
             + self.settled_live_gaps_dp
-            + self.closing_dp;
+            + self.closing_dp
+            + self.pinned_sep_dp;
         let viewport_dp = content_dp.min(self.avail_for_strip_dp);
         self.build_layout(TabBarLayoutMetrics {
             base_tab_width_px: vetra_core::num::i32_to_f32(base_i32) / self.sf,
@@ -855,7 +889,8 @@ impl<'a> TabBarLayoutSolver<'a> {
     fn solve_animated_fitting(&self) -> TabBarLayout {
         let n_eff: f32 = self.factors.iter().map(|f| f.clamp(0.0, 1.0)).sum();
         let avail_tabs_dp =
-            (self.avail_for_strip_dp - self.live_gaps_dp - self.closing_dp).max(0.0);
+            (self.avail_for_strip_dp - self.live_gaps_dp - self.closing_dp - self.pinned_sep_dp)
+                .max(0.0);
         let mut base_dp = if n_eff > 1e-3 {
             (avail_tabs_dp / n_eff)
                 .floor()
@@ -864,12 +899,16 @@ impl<'a> TabBarLayoutSolver<'a> {
             self.max_w_dp
         };
         let mut animated_tabs_dp = self.eval_animated_tabs_dp(base_dp);
-        let mut raw_content_dp = animated_tabs_dp + self.settled_live_gaps_dp + self.closing_dp;
+        let mut raw_content_dp =
+            animated_tabs_dp + self.settled_live_gaps_dp + self.closing_dp + self.pinned_sep_dp;
         if raw_content_dp > self.avail_for_strip_dp + 1e-3 {
             while base_dp - 1.0 >= self.min_w_dp {
                 base_dp -= 1.0;
                 animated_tabs_dp = self.eval_animated_tabs_dp(base_dp);
-                raw_content_dp = animated_tabs_dp + self.settled_live_gaps_dp + self.closing_dp;
+                raw_content_dp = animated_tabs_dp
+                    + self.settled_live_gaps_dp
+                    + self.closing_dp
+                    + self.pinned_sep_dp;
                 if raw_content_dp <= self.avail_for_strip_dp + 1e-3 {
                     break;
                 }
@@ -877,7 +916,8 @@ impl<'a> TabBarLayoutSolver<'a> {
         } else {
             while base_dp + 1.0 <= self.max_w_dp {
                 let next_tabs_dp = self.eval_animated_tabs_dp(base_dp + 1.0);
-                let next_content_dp = next_tabs_dp + self.settled_live_gaps_dp + self.closing_dp;
+                let next_content_dp =
+                    next_tabs_dp + self.settled_live_gaps_dp + self.closing_dp + self.pinned_sep_dp;
                 if next_content_dp <= self.avail_for_strip_dp + 1e-3 {
                     base_dp += 1.0;
                     animated_tabs_dp = next_tabs_dp;
@@ -910,7 +950,8 @@ impl<'a> TabBarLayoutSolver<'a> {
         let content_dp = (animated_tabs_dp
             + vetra_core::num::usize_to_f32(extra_tabs)
             + self.settled_live_gaps_dp
-            + self.closing_dp)
+            + self.closing_dp
+            + self.pinned_sep_dp)
             .clamp(0.0, self.avail_for_strip_dp);
         self.build_layout(TabBarLayoutMetrics {
             base_tab_width_px: base_dp / self.sf,
@@ -945,9 +986,19 @@ impl<'a> TabBarLayoutSolver<'a> {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn compute_tab_bar_layout_with_floors(
     input: TabBarLayoutInput<'_>,
     per_tab_min_widths_px: &[f32],
+) -> TabBarLayout {
+    compute_tab_bar_layout_with_floors_and_separator(input, per_tab_min_widths_px, 0.0, 0.0)
+}
+
+pub(crate) fn compute_tab_bar_layout_with_floors_and_separator(
+    input: TabBarLayoutInput<'_>,
+    per_tab_min_widths_px: &[f32],
+    pinned_separator_width_px: f32,
+    settled_pinned_separator_width_px: f32,
 ) -> TabBarLayout {
     if input.live_tab_factors.is_empty() {
         let sf = sanitize_scale_factor(input.scale_factor);
@@ -977,7 +1028,13 @@ pub(crate) fn compute_tab_bar_layout_with_floors(
             settled_max_scroll_px: 0.0,
         };
     }
-    TabBarLayoutSolver::new(input, per_tab_min_widths_px).solve()
+    TabBarLayoutSolver::new(
+        input,
+        per_tab_min_widths_px,
+        pinned_separator_width_px,
+        settled_pinned_separator_width_px,
+    )
+    .solve()
 }
 
 pub(crate) fn compute_reveal_tab_scroll_target_for_widths(
@@ -1045,6 +1102,7 @@ pub(crate) fn resolve_tab_compact_chrome(
     resolve_tab_compact_chrome_with_extra(tab_width_px, pad_border_x, tab_gap_px, font_size_px, 0.0)
 }
 
+#[cfg(test)]
 pub(crate) fn resolve_tab_compact_chrome_with_extra(
     tab_width_px: f32,
     pad_border_x: f32,
@@ -1052,13 +1110,33 @@ pub(crate) fn resolve_tab_compact_chrome_with_extra(
     font_size_px: f32,
     extra_controls_px: f32,
 ) -> TabCompactChrome {
+    resolve_tab_compact_chrome_for_controls(
+        tab_width_px,
+        pad_border_x,
+        tab_gap_px,
+        font_size_px,
+        true,
+        extra_controls_px,
+    )
+}
+
+pub(crate) fn resolve_tab_compact_chrome_for_controls(
+    tab_width_px: f32,
+    pad_border_x: f32,
+    tab_gap_px: f32,
+    font_size_px: f32,
+    has_close_button: bool,
+    extra_controls_px: f32,
+) -> TabCompactChrome {
     let gap = tab_gap_px.max(0.0);
     let fs = font_size_px.max(10.0);
-    let mandatory_px = pad_border_x.max(0.0)
-        + TAB_FAVICON_SIZE_PX
-        + gap
-        + TAB_CONTROL_INNER_HEIGHT_PX
-        + extra_controls_px.max(0.0);
+    let close_px = if has_close_button {
+        gap + TAB_CONTROL_INNER_HEIGHT_PX
+    } else {
+        0.0
+    };
+    let mandatory_px =
+        pad_border_x.max(0.0) + TAB_FAVICON_SIZE_PX + close_px + extra_controls_px.max(0.0);
     let extra_inner_px = tab_width_px - mandatory_px;
     let min_title_px = (fs * 0.85).max(10.0);
     let show_title = extra_inner_px >= gap + min_title_px;
