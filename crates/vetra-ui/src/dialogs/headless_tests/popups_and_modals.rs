@@ -8,15 +8,16 @@ use vetra_core::{
 };
 
 use crate::dialogs::{
-    ADDRESS_SUGGESTIONS_MIN_WIDTH_PX, AddressSuggestionRow, AddressSuggestionsPopupView,
-    BLOCKED_POPUPS_WIDTH_PX, BlockedPopupsPopupView, CERT_MODAL_HEIGHT_PX, CERT_MODAL_WIDTH_PX,
-    CLOSE_CONFIRM_DIALOG_HEIGHT, CLOSE_CONFIRM_DIALOG_WIDTH, CertificateModalView,
-    DOWNLOADS_POPUP_WIDTH_PX, DownloadsPopupCallbacks, DownloadsPopupView, ModalConfirmActionSpec,
-    ModalConfirmPlacement, ModalConfirmSpec, PAGE_ZOOM_POPUP_WIDTH_PX, PERMISSION_PROMPT_WIDTH_PX,
-    PageZoomPopupView, PermissionPromptPopupView, SITE_INFO_POPUP_WIDTH_PX, SiteInfoPopupCallbacks,
-    SiteInfoPopupData, SiteInfoPopupView, address_suggestions_popup_height,
-    blocked_popups_popup_height, downloads_popup_height, modal::ModalConfirmDialogView,
-    page_zoom_popup_height, permission_prompt_height, site_info_popup_height,
+    ADDRESS_SUGGESTIONS_MIN_WIDTH_PX, AddressSuggestionKind, AddressSuggestionRow,
+    AddressSuggestionsPopupView, BLOCKED_POPUPS_WIDTH_PX, BlockedPopupsPopupView,
+    CERT_MODAL_HEIGHT_PX, CERT_MODAL_WIDTH_PX, CLOSE_CONFIRM_DIALOG_HEIGHT,
+    CLOSE_CONFIRM_DIALOG_WIDTH, CertificateModalView, DOWNLOADS_POPUP_WIDTH_PX,
+    DownloadsPopupCallbacks, DownloadsPopupView, ModalConfirmActionSpec, ModalConfirmPlacement,
+    ModalConfirmSpec, PAGE_ZOOM_POPUP_WIDTH_PX, PERMISSION_PROMPT_WIDTH_PX, PageZoomPopupView,
+    PermissionPromptPopupView, SITE_INFO_POPUP_WIDTH_PX, SiteInfoPopupCallbacks, SiteInfoPopupData,
+    SiteInfoPopupView, address_suggestions_popup_height, blocked_popups_popup_height,
+    downloads_popup_height, modal::ModalConfirmDialogView, page_zoom_popup_height,
+    permission_prompt_height, site_info_popup_height,
 };
 use crate::test_support::{click_selector, sample_download_record as sample_download};
 use crate::widgets::{ButtonVariant, UiPalette};
@@ -368,6 +369,32 @@ fn modal_confirm_dialog_clicks_cancel_and_confirm_once(cx: &mut TestAppContext) 
     assert_eq!(confirmed.get(), 1);
 }
 
+fn sample_address_suggestion_rows() -> Vec<AddressSuggestionRow> {
+    vec![
+        AddressSuggestionRow {
+            url: "https://alpha.example.test/docs".to_string(),
+            title: "Alpha Docs".to_string(),
+            display_url: "alpha.example.test/docs".to_string(),
+            favicon: None,
+            kind: AddressSuggestionKind::History,
+        },
+        AddressSuggestionRow {
+            url: "https://search.example.test/?q=alpha".to_string(),
+            title: "alpha".to_string(),
+            display_url: String::new(),
+            favicon: None,
+            kind: AddressSuggestionKind::Search,
+        },
+        AddressSuggestionRow {
+            url: "https://bookmark.example.test/".to_string(),
+            title: "Alpha Bookmark".to_string(),
+            display_url: "bookmark.example.test".to_string(),
+            favicon: None,
+            kind: AddressSuggestionKind::Bookmark,
+        },
+    ]
+}
+
 #[gpui::test]
 fn address_suggestions_popup_clicks_select_middle_delete_and_blocks_while_closing(
     cx: &mut TestAppContext,
@@ -377,22 +404,7 @@ fn address_suggestions_popup_clicks_select_middle_delete_and_blocks_while_closin
     let selected_cb = selected.clone();
     let deleted_cb = deleted.clone();
 
-    let items = vec![
-        AddressSuggestionRow {
-            url: "https://alpha.example.test/docs".to_string(),
-            title: "Alpha Docs".to_string(),
-            display_url: "alpha.example.test/docs".to_string(),
-            favicon: None,
-            is_search: false,
-        },
-        AddressSuggestionRow {
-            url: "https://search.example.test/?q=alpha".to_string(),
-            title: "alpha".to_string(),
-            display_url: String::new(),
-            favicon: None,
-            is_search: true,
-        },
-    ];
+    let items = sample_address_suggestion_rows();
     let popup_w = ADDRESS_SUGGESTIONS_MIN_WIDTH_PX.max(420.0);
     let popup_h = address_suggestions_popup_height(items.len());
 
@@ -411,10 +423,19 @@ fn address_suggestions_popup_clicks_select_middle_delete_and_blocks_while_closin
     vcx.simulate_resize(size(px(popup_w), px(popup_h)));
     vcx.run_until_parked();
 
-    // 1. History row 1 (slot_id = 1) is selected, so its delete button is laid out; search row 2 has none.
+    // 1. History row 1 (slot_id = 1) is selected, so its delete button is laid out;
+    //    search row 2 and bookmark row 3 have no delete button, and bookmark row 3 shows its bookmark badge.
     assert!(
         vcx.debug_bounds("address-suggestion-delete-2").is_none(),
         "search suggestion row must not render a delete button"
+    );
+    assert!(
+        vcx.debug_bounds("address-suggestion-delete-3").is_none(),
+        "bookmark suggestion row must not render a delete button"
+    );
+    assert!(
+        vcx.debug_bounds("address-suggestion-bookmark-3").is_some(),
+        "bookmark suggestion row must render a bookmark indicator"
     );
 
     // 2. Clicking the delete button deletes without firing row selection.

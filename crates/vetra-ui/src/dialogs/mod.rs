@@ -24,8 +24,8 @@ mod headless_tests;
 
 pub use address_suggestions::{
     ADDRESS_SUGGESTIONS_GAP_BELOW_BAR_PX, ADDRESS_SUGGESTIONS_MIN_WIDTH_PX,
-    ADDRESS_SUGGESTIONS_SLIDE_OFFSET_PX, AddressSuggestionRow, AddressSuggestionsPopupView,
-    address_suggestions_popup_height,
+    ADDRESS_SUGGESTIONS_SLIDE_OFFSET_PX, AddressSuggestionKind, AddressSuggestionRow,
+    AddressSuggestionsPopupView, address_suggestions_popup_height,
 };
 pub use blocked_popups::{
     BLOCKED_POPUPS_GAP_BELOW_BAR_PX, BLOCKED_POPUPS_SLIDE_OFFSET_PX, BLOCKED_POPUPS_WIDTH_PX,

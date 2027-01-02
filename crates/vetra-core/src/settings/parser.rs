@@ -75,6 +75,9 @@ impl AppSettingsParser {
         let target = match key {
             "find_in_page_toggle_on_shortcut" => &mut self.settings.find_in_page_toggle_on_shortcut,
             "address_bar_history_suggestions" => &mut self.settings.address_bar_history_suggestions,
+            "address_bar_bookmark_suggestions" => {
+                &mut self.settings.address_bar_bookmark_suggestions
+            }
             "address_bar_inline_autocomplete" => &mut self.settings.address_bar_inline_autocomplete,
             "address_bar_search_suggestions" => &mut self.settings.address_bar_search_suggestions,
             "address_bar_search_suggestions_in_anonymous" => {

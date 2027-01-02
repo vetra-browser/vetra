@@ -1,15 +1,16 @@
 use super::*;
 use crate::dialogs::{
     ADDRESS_SUGGESTIONS_GAP_BELOW_BAR_PX, ADDRESS_SUGGESTIONS_MIN_WIDTH_PX,
-    ADDRESS_SUGGESTIONS_SLIDE_OFFSET_PX, AddressSuggestionRow, AddressSuggestionsPopupView,
-    address_suggestions_popup_height,
+    ADDRESS_SUGGESTIONS_SLIDE_OFFSET_PX, AddressSuggestionKind, AddressSuggestionRow,
+    AddressSuggestionsPopupView, address_suggestions_popup_height,
 };
 use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
 use vetra_core::{
-    AddressBarSuggestion, DEFAULT_ADDRESS_BAR_SUGGESTION_LIMIT, HistorySuggestion,
-    SearchSuggestionItem, SearchSuggestionRequest, build_search_suggestion_items,
-    compute_inline_autocomplete, merge_address_bar_suggestions, parse_search_suggestions_response,
+    AddressBarSuggestion, BookmarkSuggestion, DEFAULT_ADDRESS_BAR_SUGGESTION_LIMIT,
+    HistorySuggestion, SearchSuggestionItem, SearchSuggestionRequest,
+    build_search_suggestion_items, compute_inline_autocomplete_for_suggestions,
+    merge_address_bar_suggestions, parse_search_suggestions_response,
     resolve_search_suggestion_request,
 };
 
@@ -23,6 +24,7 @@ pub(super) struct AddressSuggestionsState {
     pub(super) closing_window: Option<WindowHandle<AddressSuggestionsPopupView>>,
     pub(super) hwnd: usize,
     pub(super) items: Vec<AddressBarSuggestion>,
+    pub(super) bookmark_items: Vec<BookmarkSuggestion>,
     pub(super) history_items: Vec<HistorySuggestion>,
     pub(super) search_items: Vec<SearchSuggestionItem>,
     pub(super) active_search_request: Option<SearchSuggestionRequest>,
@@ -119,6 +121,7 @@ impl VetraWindow {
 
     pub(super) fn close_address_suggestions(&mut self, immediate: bool, cx: &mut Context<Self>) {
         self.cancel_pending_search_suggestions();
+        self.address_suggestions.bookmark_items.clear();
         self.address_suggestions.history_items.clear();
         self.address_suggestions.user_typed.clear();
         self.close_address_suggestions_popup_only(immediate, cx);
@@ -197,8 +200,9 @@ impl VetraWindow {
         cx: &mut Context<Self>,
     ) {
         let history_enabled = self.settings.address_bar_history_suggestions;
+        let bookmarks_enabled = self.settings.address_bar_bookmark_suggestions;
         let search_enabled = self.search_suggestions_enabled_for_window();
-        if !self.address.focused || (!history_enabled && !search_enabled) {
+        if !self.address.focused || (!history_enabled && !bookmarks_enabled && !search_enabled) {
             self.close_address_suggestions(false, cx);
             return;
         }
@@ -208,6 +212,18 @@ impl VetraWindow {
             self.close_address_suggestions(false, cx);
             return;
         }
+
+        let bookmark_suggestions = if bookmarks_enabled {
+            let store = self
+                .shared_bookmarks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            store
+                .store
+                .suggest_for_address_bar(&typed, DEFAULT_ADDRESS_BAR_SUGGESTION_LIMIT)
+        } else {
+            Vec::new()
+        };
 
         let history_suggestions = if history_enabled {
             let store = self
@@ -228,11 +244,14 @@ impl VetraWindow {
         }
 
         self.address_suggestions.user_typed.clone_from(&typed);
+        self.address_suggestions.bookmark_items = bookmark_suggestions;
         self.address_suggestions.history_items = history_suggestions;
         self.address_suggestions.selected_index = None;
         self.address_suggestions.inline_target_url = None;
 
         let merged = merge_address_bar_suggestions(
+            &typed,
+            &self.address_suggestions.bookmark_items,
             &self.address_suggestions.history_items,
             &self.address_suggestions.search_items,
             DEFAULT_ADDRESS_BAR_SUGGESTION_LIMIT,
@@ -243,7 +262,10 @@ impl VetraWindow {
             return;
         }
 
-        if history_enabled && self.settings.address_bar_inline_autocomplete && !suppress_inline {
+        if (history_enabled || bookmarks_enabled)
+            && self.settings.address_bar_inline_autocomplete
+            && !suppress_inline
+        {
             self.try_apply_inline_autocomplete(&typed, &merged);
         }
 
@@ -316,6 +338,8 @@ impl VetraWindow {
             build_search_suggestion_items(&req, &parsed, &self.settings.search_engines);
 
         let merged = merge_address_bar_suggestions(
+            &self.address_suggestions.user_typed,
+            &self.address_suggestions.bookmark_items,
             &self.address_suggestions.history_items,
             &self.address_suggestions.search_items,
             DEFAULT_ADDRESS_BAR_SUGGESTION_LIMIT,
@@ -344,7 +368,16 @@ impl VetraWindow {
                 _ => None,
             }
         } else {
-            self.address_suggestions.inline_target_url.clone()
+            self.address_suggestions
+                .inline_target_url
+                .as_ref()
+                .filter(|url| {
+                    self.address_suggestions
+                        .items
+                        .iter()
+                        .any(|item| item.is_history() && item.target_url() == url.as_str())
+                })
+                .cloned()
         };
         let Some(url) = target_url else {
             return false;
@@ -395,6 +428,8 @@ impl VetraWindow {
 
         self.address_suggestions.history_items = remaining_history;
         let remaining = merge_address_bar_suggestions(
+            &user_typed,
+            &self.address_suggestions.bookmark_items,
             &self.address_suggestions.history_items,
             &self.address_suggestions.search_items,
             DEFAULT_ADDRESS_BAR_SUGGESTION_LIMIT,
@@ -414,10 +449,8 @@ impl VetraWindow {
             self.address_suggestions.inline_target_url = None;
             self.address.input.set_text(user_typed.clone());
             if self.settings.address_bar_inline_autocomplete
-                && let Some(inline) = compute_inline_autocomplete(
-                    &user_typed,
-                    &self.address_suggestions.history_items,
-                )
+                && let Some(inline) =
+                    compute_inline_autocomplete_for_suggestions(&user_typed, &remaining)
             {
                 let completed_len = inline.completed_text.len();
                 self.address.input.set_text_with_selection(
@@ -425,10 +458,8 @@ impl VetraWindow {
                     inline.suffix_start,
                     completed_len,
                 );
-                self.address_suggestions.inline_target_url = Some(inline.target_url.clone());
-                self.address_suggestions.selected_index = remaining
-                    .iter()
-                    .position(|item| item.is_history() && item.target_url() == inline.target_url);
+                self.address_suggestions.inline_target_url = Some(inline.target_url);
+                self.address_suggestions.selected_index = Some(inline.suggestion_index);
             } else {
                 self.address_suggestions.selected_index = None;
             }
@@ -566,6 +597,16 @@ impl VetraWindow {
             .items
             .iter()
             .map(|item| match item {
+                AddressBarSuggestion::Bookmark(b) => {
+                    let favicon = self.resolve_cached_favicon_image(&b.url, cx);
+                    AddressSuggestionRow {
+                        url: b.url.clone(),
+                        title: b.title.clone(),
+                        display_url: b.display_url.clone(),
+                        favicon,
+                        kind: AddressSuggestionKind::Bookmark,
+                    }
+                }
                 AddressBarSuggestion::History(h) => {
                     let favicon = self.resolve_cached_favicon_image(&h.url, cx);
                     AddressSuggestionRow {
@@ -573,7 +614,7 @@ impl VetraWindow {
                         title: h.title.clone(),
                         display_url: h.display_url.clone(),
                         favicon,
-                        is_search: false,
+                        kind: AddressSuggestionKind::History,
                     }
                 }
                 AddressBarSuggestion::Search(s) => AddressSuggestionRow {
@@ -581,7 +622,7 @@ impl VetraWindow {
                     title: s.query.clone(),
                     display_url: String::new(),
                     favicon: search_favicon.clone(),
-                    is_search: true,
+                    kind: AddressSuggestionKind::Search,
                 },
             })
             .collect()
@@ -661,19 +702,15 @@ impl VetraWindow {
         if self.address.input.has_selection() || self.address.input.cursor() != typed.len() {
             return;
         }
-        if let Some(inline) =
-            compute_inline_autocomplete(typed, &self.address_suggestions.history_items)
-        {
+        if let Some(inline) = compute_inline_autocomplete_for_suggestions(typed, merged) {
             let completed_len = inline.completed_text.len();
             self.address.input.set_text_with_selection(
                 inline.completed_text,
                 inline.suffix_start,
                 completed_len,
             );
-            self.address_suggestions.inline_target_url = Some(inline.target_url.clone());
-            self.address_suggestions.selected_index = merged
-                .iter()
-                .position(|item| item.is_history() && item.target_url() == inline.target_url);
+            self.address_suggestions.inline_target_url = Some(inline.target_url);
+            self.address_suggestions.selected_index = Some(inline.suggestion_index);
         }
     }
 
@@ -927,4 +964,108 @@ type SuggestionDeleteCallback = Rc<dyn Fn(String, &mut App)>;
 struct AddressSuggestionsCallbacks {
     on_select: SuggestionSelectCallback,
     on_delete: SuggestionDeleteCallback,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vetra_core::{BookmarkId, BookmarkStore, InternalPage};
+
+    #[gpui::test]
+    fn address_bar_autocompletes_from_bookmarks_respects_toggle_and_blocks_bookmark_delete(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        static DIR_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let mut store = BookmarkStore::new();
+        store
+            .add_bookmark(BookmarkId::ROOT, "GitHub", "https://github.com/", 100)
+            .unwrap();
+        store
+            .add_bookmark(
+                BookmarkId::ROOT,
+                "Rust Docs",
+                "https://docs.rs/gpui/latest/gpui/",
+                200,
+            )
+            .unwrap();
+
+        let dir = std::env::temp_dir().join(format!(
+            "vetra-addr-sugg-bm-test-{}-{}",
+            std::process::id(),
+            DIR_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let config = AppConfig {
+            theme_path: dir.join("theme.css"),
+            script_path: dir.join("init.js"),
+            settings_path: dir.join("settings.cfg"),
+            session_path: dir.join("session.cfg"),
+            app_version: "test".to_string(),
+            initial_urls: vec![InternalPage::NewTab.url().to_string()],
+        };
+
+        let (view, vcx) = cx.add_window_view(move |window, cx| {
+            hub::create_test_vetra_window(config, Some(store), window, cx)
+        });
+        let handle = vcx
+            .window_handle()
+            .downcast::<VetraWindow>()
+            .expect("test window handle must downcast to VetraWindow");
+        view.read_with(vcx, |w, _| {
+            hub::register_test_vetra_window(w, handle);
+        });
+        vcx.simulate_resize(size(px(1000.0), px(640.0)));
+        vcx.run_until_parked();
+
+        // 1. With history suggestions off and search suggestions off, bookmarks alone still
+        //    populate suggestions and apply inline URL autocomplete.
+        view.update_in(vcx, |w, window, cx| {
+            w.settings.address_bar_history_suggestions = false;
+            w.settings.address_bar_search_suggestions = false;
+            w.settings.address_bar_bookmark_suggestions = true;
+            w.settings.address_bar_inline_autocomplete = true;
+            w.address.focused = true;
+            w.address.input.set_text("git".to_string());
+            w.refresh_address_suggestions(false, window, cx);
+        });
+        vcx.run_until_parked();
+
+        view.read_with(vcx, |w, _| {
+            assert_eq!(w.address_suggestions.items.len(), 1);
+            assert!(w.address_suggestions.items[0].is_bookmark());
+            assert_eq!(
+                w.address_suggestions.items[0].target_url(),
+                "https://github.com/"
+            );
+            assert_eq!(w.address.input.text(), "github.com");
+            assert_eq!(
+                w.address_suggestions.inline_target_url.as_deref(),
+                Some("https://github.com/")
+            );
+            assert_eq!(w.resolve_address_bar_submit_target(), "https://github.com/");
+        });
+
+        // 2. Shift+Delete on a bookmark suggestion must NOT delete or suppress the bookmark.
+        let suppressed = view.update(vcx, VetraWindow::suppress_selected_address_suggestion);
+        assert!(!suppressed);
+        view.read_with(vcx, |w, _| {
+            assert_eq!(w.address_suggestions.items.len(), 1);
+            let guard = w.shared_bookmarks.lock().unwrap();
+            assert!(guard.store.is_url_bookmarked("https://github.com/"));
+        });
+
+        // 3. Disabling bookmark suggestions closes/clears bookmark suggestions.
+        view.update_in(vcx, |w, window, cx| {
+            w.set_address_bar_bookmark_suggestions(false, cx);
+            w.address.input.set_text("git".to_string());
+            w.refresh_address_suggestions(false, window, cx);
+        });
+        vcx.run_until_parked();
+
+        view.read_with(vcx, |w, _| {
+            assert_eq!(w.address_suggestions.items, []);
+        });
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

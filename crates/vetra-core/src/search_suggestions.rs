@@ -1,8 +1,12 @@
-use crate::history::HistorySuggestion;
+use crate::bookmarks::BookmarkSuggestion;
+use crate::history::{
+    HistorySuggestion, InlineAutocomplete, canonical_dedup_key, inline_autocomplete_for_url,
+    match_rank_url_title,
+};
 use crate::i18n::Language;
 use crate::search_engines::SearchEngineCatalog;
 use crate::url::{InternalPage, strip_view_source_prefix};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 pub const MAX_SEARCH_SUGGESTION_QUERY_CHARS: usize = 200;
 const MAX_HISTORY_SLOTS_WHEN_MIXED: usize = 4;
@@ -33,6 +37,7 @@ pub struct SearchSuggestionItem {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AddressBarSuggestion {
+    Bookmark(BookmarkSuggestion),
     History(HistorySuggestion),
     Search(SearchSuggestionItem),
 }
@@ -41,6 +46,7 @@ impl AddressBarSuggestion {
     #[must_use]
     pub fn target_url(&self) -> &str {
         match self {
+            Self::Bookmark(item) => &item.url,
             Self::History(item) => &item.url,
             Self::Search(item) => &item.target_url,
         }
@@ -49,14 +55,25 @@ impl AddressBarSuggestion {
     #[must_use]
     pub fn address_bar_text(&self) -> &str {
         match self {
+            Self::Bookmark(item) => &item.url,
             Self::History(item) => &item.url,
             Self::Search(item) => &item.input_text,
         }
     }
 
     #[must_use]
+    pub fn is_bookmark(&self) -> bool {
+        matches!(self, Self::Bookmark(_))
+    }
+
+    #[must_use]
     pub fn is_history(&self) -> bool {
         matches!(self, Self::History(_))
+    }
+
+    #[must_use]
+    pub fn is_search(&self) -> bool {
+        matches!(self, Self::Search(_))
     }
 }
 
@@ -260,9 +277,136 @@ pub fn build_search_suggestion_items(
         .collect()
 }
 
-/// Combines history suggestions (shown first) and search engine suggestions up to `max_results`,
-/// balancing slots when both sources are present and deduplicating identical target URLs.
+/// Computes an inline URL completion for the address bar from merged address-bar suggestions.
+/// Considers bookmark and history suggestions in their ranked order and skips search suggestions.
+#[must_use]
+pub fn compute_inline_autocomplete_for_suggestions(
+    typed: &str,
+    suggestions: &[AddressBarSuggestion],
+) -> Option<InlineAutocomplete> {
+    if typed.is_empty() || typed.chars().any(char::is_whitespace) {
+        return None;
+    }
+
+    for (idx, suggestion) in suggestions.iter().enumerate() {
+        let (raw_url, display_url) = match suggestion {
+            AddressBarSuggestion::Bookmark(b) => (b.url.as_str(), b.display_url.as_str()),
+            AddressBarSuggestion::History(h) => (h.url.as_str(), h.display_url.as_str()),
+            AddressBarSuggestion::Search(_) => continue,
+        };
+        if let Some(inline) = inline_autocomplete_for_url(typed, raw_url, display_url, idx) {
+            return Some(inline);
+        }
+    }
+
+    None
+}
+
+struct LocalSuggestionEntry {
+    suggestion: AddressBarSuggestion,
+    is_bookmark: bool,
+    visit_count: u32,
+    timestamp_ms: i64,
+    url: String,
+    title: String,
+}
+
+type LocalSuggestionRankKey = (u8, u8, u8, u32, i64, usize);
+
+fn merge_local_address_bar_suggestions(
+    query: &str,
+    bookmarks: &[BookmarkSuggestion],
+    history: &[HistorySuggestion],
+) -> Vec<AddressBarSuggestion> {
+    if bookmarks.is_empty() {
+        return history
+            .iter()
+            .cloned()
+            .map(AddressBarSuggestion::History)
+            .collect();
+    }
+    if history.is_empty() {
+        return bookmarks
+            .iter()
+            .cloned()
+            .map(AddressBarSuggestion::Bookmark)
+            .collect();
+    }
+
+    let trimmed = query.trim();
+    let query_lower = trimmed.to_lowercase();
+    let single_term = !trimmed.is_empty() && !trimmed.contains(char::is_whitespace);
+
+    let mut local_by_key: HashMap<String, LocalSuggestionEntry> =
+        HashMap::with_capacity(bookmarks.len() + history.len());
+
+    for b in bookmarks {
+        let key = canonical_dedup_key(&b.url);
+        local_by_key
+            .entry(key)
+            .or_insert_with(|| LocalSuggestionEntry {
+                suggestion: AddressBarSuggestion::Bookmark(b.clone()),
+                is_bookmark: true,
+                visit_count: 0,
+                timestamp_ms: b.updated_at_ms,
+                url: b.url.clone(),
+                title: b.title.clone(),
+            });
+    }
+
+    for h in history {
+        let key = canonical_dedup_key(&h.url);
+        local_by_key
+            .entry(key)
+            .and_modify(|entry| {
+                entry.visit_count = entry.visit_count.max(h.visit_count);
+                entry.timestamp_ms = entry.timestamp_ms.max(h.last_visited_at_ms);
+                if entry.title.trim().is_empty()
+                    && !h.title.trim().is_empty()
+                    && let AddressBarSuggestion::Bookmark(ref mut b) = entry.suggestion
+                {
+                    b.title.clone_from(&h.title);
+                    entry.title.clone_from(&h.title);
+                }
+            })
+            .or_insert_with(|| LocalSuggestionEntry {
+                suggestion: AddressBarSuggestion::History(h.clone()),
+                is_bookmark: false,
+                visit_count: h.visit_count,
+                timestamp_ms: h.last_visited_at_ms,
+                url: h.url.clone(),
+                title: h.title.clone(),
+            });
+    }
+
+    let mut scored: Vec<(LocalSuggestionRankKey, AddressBarSuggestion)> = local_by_key
+        .into_values()
+        .map(|entry| {
+            let (tier, root_bonus, url_len) =
+                match_rank_url_title(&entry.url, &entry.title, &query_lower, single_term);
+            let rank: LocalSuggestionRankKey = (
+                tier,
+                root_bonus,
+                u8::from(entry.is_bookmark),
+                entry.visit_count,
+                entry.timestamp_ms,
+                usize::MAX - url_len,
+            );
+            (rank, entry.suggestion)
+        })
+        .collect();
+
+    scored.sort_by_key(|a| std::cmp::Reverse(a.0));
+    scored.into_iter().map(|(_, s)| s).collect()
+}
+
+/// Combines bookmark, history, and search engine suggestions up to `max_results`,
+/// deduplicating identical canonical URLs (bookmarks win over history while keeping
+/// history recency/visit signals), ranking local URLs by relevance, and balancing
+/// local vs. search slots when both are present.
 pub fn merge_address_bar_suggestions(
+    query: &str,
+    bookmarks: &[BookmarkSuggestion],
     history: &[HistorySuggestion],
     search: &[SearchSuggestionItem],
     max_results: usize,
@@ -270,15 +414,13 @@ pub fn merge_address_bar_suggestions(
     if max_results == 0 {
         return Vec::new();
     }
+
+    let ranked_local = merge_local_address_bar_suggestions(query, bookmarks, history);
+
     if search.is_empty() {
-        return history
-            .iter()
-            .take(max_results)
-            .cloned()
-            .map(AddressBarSuggestion::History)
-            .collect();
+        return ranked_local.into_iter().take(max_results).collect();
     }
-    if history.is_empty() {
+    if ranked_local.is_empty() {
         return search
             .iter()
             .take(max_results)
@@ -287,25 +429,25 @@ pub fn merge_address_bar_suggestions(
             .collect();
     }
 
-    let history_cap = MAX_HISTORY_SLOTS_WHEN_MIXED.min(max_results);
-    let desired_search = search.len().min(max_results.saturating_sub(history_cap));
-    let history_take = history
+    let local_cap = MAX_HISTORY_SLOTS_WHEN_MIXED.min(max_results);
+    let desired_search = search.len().min(max_results.saturating_sub(local_cap));
+    let local_take = ranked_local
         .len()
         .min(max_results.saturating_sub(desired_search));
 
     let mut merged = Vec::with_capacity(max_results);
-    let mut seen_urls = HashSet::with_capacity(max_results);
+    let mut seen_keys = HashSet::with_capacity(max_results);
 
-    for item in history.iter().take(history_take) {
-        if seen_urls.insert(item.url.clone()) {
-            merged.push(AddressBarSuggestion::History(item.clone()));
+    for item in ranked_local.into_iter().take(local_take) {
+        if seen_keys.insert(canonical_dedup_key(item.target_url())) {
+            merged.push(item);
         }
     }
     for item in search {
         if merged.len() >= max_results {
             break;
         }
-        if seen_urls.insert(item.target_url.clone()) {
+        if seen_keys.insert(canonical_dedup_key(&item.target_url)) {
             merged.push(AddressBarSuggestion::Search(item.clone()));
         }
     }
@@ -455,12 +597,69 @@ mod tests {
             })
             .collect();
 
-        let merged = merge_address_bar_suggestions(&history_items, &search_items, 8);
+        let merged = merge_address_bar_suggestions("rust", &[], &history_items, &search_items, 8);
         assert_eq!(merged.len(), 8);
         // First 4 are history, remaining 4 are non-duplicate search suggestions.
         assert!(merged[..4].iter().all(AddressBarSuggestion::is_history));
-        assert!(merged[4..].iter().all(|s| !s.is_history()));
+        assert!(merged[4..].iter().all(AddressBarSuggestion::is_search));
         // Duplicate search URL for "rust" was skipped.
         assert_eq!(merged[4].address_bar_text(), "rust book");
+    }
+
+    #[test]
+    fn merges_bookmarks_with_history_deduplicating_and_ranking_by_relevance() {
+        let bookmarks = vec![
+            BookmarkSuggestion {
+                url: "https://github.com/".to_string(),
+                title: "My GitHub Bookmark".to_string(),
+                display_url: "github.com".to_string(),
+                updated_at_ms: 500,
+            },
+            BookmarkSuggestion {
+                url: "https://example.com/git-notes".to_string(),
+                title: "Git notes".to_string(),
+                display_url: "example.com/git-notes".to_string(),
+                updated_at_ms: 600,
+            },
+        ];
+        let history = vec![
+            HistorySuggestion {
+                url: "https://github.com".to_string(),
+                title: "GitHub".to_string(),
+                display_url: "github.com".to_string(),
+                visit_count: 10,
+                last_visited_at_ms: 2000,
+            },
+            HistorySuggestion {
+                url: "https://gitlab.com/".to_string(),
+                title: "GitLab".to_string(),
+                display_url: "gitlab.com".to_string(),
+                visit_count: 5,
+                last_visited_at_ms: 1500,
+            },
+        ];
+
+        let merged = merge_address_bar_suggestions("git", &bookmarks, &history, &[], 8);
+        assert_eq!(merged.len(), 3);
+        // 1. github.com is deduplicated into a single Bookmark suggestion preserving bookmark title.
+        assert!(merged[0].is_bookmark());
+        assert_eq!(merged[0].target_url(), "https://github.com/");
+        if let AddressBarSuggestion::Bookmark(ref b) = merged[0] {
+            assert_eq!(b.title, "My GitHub Bookmark");
+        }
+        // 2. gitlab.com (tier 4 host prefix from history) beats example.com/git-notes (tier 2).
+        assert!(merged[1].is_history());
+        assert_eq!(merged[1].target_url(), "https://gitlab.com/");
+        // 3. example.com/git-notes (bookmark) comes third.
+        assert!(merged[2].is_bookmark());
+        assert_eq!(merged[2].target_url(), "https://example.com/git-notes");
+
+        // Inline autocomplete completes from the top bookmark suggestion.
+        let inline = compute_inline_autocomplete_for_suggestions("Git", &merged)
+            .expect("expected inline bookmark completion");
+        assert_eq!(inline.completed_text, "Github.com");
+        assert_eq!(inline.suffix_start, 3);
+        assert_eq!(inline.target_url, "https://github.com/");
+        assert_eq!(inline.suggestion_index, 0);
     }
 }

@@ -158,7 +158,9 @@ fn resolve_settings_matches(data: &SettingsPageData, is_searching: bool) -> Sett
         search_find_bar_position: active == SettingsSection::Search,
         search_find_toggle_on_shortcut: active == SettingsSection::Search,
         address_bar_history_suggestions: is_addr,
-        address_bar_inline_autocomplete: is_addr && data.address_bar_history_suggestions,
+        address_bar_bookmark_suggestions: is_addr,
+        address_bar_inline_autocomplete: is_addr
+            && (data.address_bar_history_suggestions || data.address_bar_bookmark_suggestions),
         address_bar_search_suggestions: is_addr,
         address_bar_search_suggestions_anonymous: is_addr && data.address_bar_search_suggestions,
         address_bar_url_parts: [is_addr; 6],
@@ -502,6 +504,7 @@ fn build_address_bar_and_tabs_sections(
         &AddressBarSectionInput::from_page_data(matches, is_searching, data),
         AddressBarSectionActions {
             history_suggestions: take_click(&mut actions.toggle_address_bar_history_suggestions),
+            bookmark_suggestions: take_click(&mut actions.toggle_address_bar_bookmark_suggestions),
             inline_autocomplete: take_click(&mut actions.toggle_address_bar_inline_autocomplete),
             search_suggestions: take_click(&mut actions.toggle_address_bar_search_suggestions),
             search_suggestions_anonymous: take_click(

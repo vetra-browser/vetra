@@ -38,6 +38,8 @@ pub(super) const RU_STRINGS: UiStrings = UiStrings {
     settings_section_address_bar: "Адресная строка",
     settings_address_bar_history_suggestions_title: "Подсказки из истории",
     settings_address_bar_history_suggestions_description: "Показывать подходящие страницы из истории в выпадающем списке при вводе в адресную строку",
+    settings_address_bar_bookmark_suggestions_title: "Подсказки из закладок",
+    settings_address_bar_bookmark_suggestions_description: "Показывать подходящие закладки в выпадающем списке при вводе в адресную строку",
     settings_address_bar_inline_autocomplete_title: "Автоподстановка в адресной строке",
     settings_address_bar_inline_autocomplete_description: "Автоматически дописывать наиболее подходящий адрес прямо в текстовом поле при вводе",
     settings_address_bar_search_suggestions_title: "Поисковые подсказки",

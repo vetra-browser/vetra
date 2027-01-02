@@ -18,6 +18,7 @@ fn defaults_to_english_animations_enabled_auto_hide_disabled_and_restore_tabs_en
     let settings = AppSettings::default();
     assert_eq!(settings.language, Language::English);
     assert!(settings.address_bar_history_suggestions);
+    assert!(settings.address_bar_bookmark_suggestions);
     assert!(settings.address_bar_inline_autocomplete);
     assert!(settings.address_bar_search_suggestions);
     assert!(!settings.address_bar_search_suggestions_in_anonymous);
@@ -207,6 +208,7 @@ fn round_trips_english_enabled_settings_text() {
         find_bar_position: FindBarPosition::TopRight,
         find_in_page_toggle_on_shortcut: false,
         address_bar_history_suggestions: true,
+        address_bar_bookmark_suggestions: true,
         address_bar_inline_autocomplete: true,
         address_bar_search_suggestions: true,
         address_bar_search_suggestions_in_anonymous: true,
@@ -271,6 +273,7 @@ fn round_trips_english_enabled_settings_text() {
     };
     let en_text = en_enabled.serialize();
     assert!(en_text.contains("address_bar_history_suggestions = true\n"));
+    assert!(en_text.contains("address_bar_bookmark_suggestions = true\n"));
     assert!(en_text.contains("address_bar_inline_autocomplete = true\n"));
     assert!(en_text.contains("address_bar_search_suggestions = true\n"));
     assert!(en_text.contains("address_bar_search_suggestions_in_anonymous = true\n"));
@@ -294,6 +297,7 @@ fn round_trips_russian_disabled_settings_text() {
         find_bar_position: FindBarPosition::TopLeft,
         find_in_page_toggle_on_shortcut: true,
         address_bar_history_suggestions: false,
+        address_bar_bookmark_suggestions: false,
         address_bar_inline_autocomplete: false,
         address_bar_search_suggestions: false,
         address_bar_search_suggestions_in_anonymous: false,

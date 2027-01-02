@@ -38,6 +38,8 @@ pub(super) const EN_STRINGS: UiStrings = UiStrings {
     settings_section_address_bar: "Address bar",
     settings_address_bar_history_suggestions_title: "History suggestions",
     settings_address_bar_history_suggestions_description: "Show matching pages from browsing history in a dropdown while typing in the address bar",
+    settings_address_bar_bookmark_suggestions_title: "Bookmark suggestions",
+    settings_address_bar_bookmark_suggestions_description: "Show matching saved bookmarks in the address bar dropdown while typing",
     settings_address_bar_inline_autocomplete_title: "Inline URL autocomplete",
     settings_address_bar_inline_autocomplete_description: "Automatically complete the top matching address directly inside the address bar as you type",
     settings_address_bar_search_suggestions_title: "Search engine suggestions",

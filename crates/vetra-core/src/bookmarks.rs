@@ -72,6 +72,14 @@ pub struct BookmarkSearchHit {
     pub folder_path: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BookmarkSuggestion {
+    pub url: String,
+    pub title: String,
+    pub display_url: String,
+    pub updated_at_ms: i64,
+}
+
 /// Returns `true` when `url` is a page that can be bookmarked from the address-bar star button.
 #[must_use]
 pub fn is_bookmarkable_url(url: &str) -> bool {
@@ -700,6 +708,85 @@ impl BookmarkStore {
         hits
     }
 
+    /// Returns deduplicated, relevance-ranked bookmark suggestions for the address bar dropdown.
+    /// Only includes bookmark entries (never folders). Returns an empty vector when `raw_query`
+    /// has no non-whitespace characters.
+    #[must_use]
+    pub fn suggest_for_address_bar(
+        &self,
+        raw_query: &str,
+        max_results: usize,
+    ) -> Vec<BookmarkSuggestion> {
+        type SuggestionRankKey = (u8, u8, i64, usize);
+
+        if max_results == 0 {
+            return Vec::new();
+        }
+        let trimmed = raw_query.trim();
+        if trimmed.is_empty() {
+            return Vec::new();
+        }
+        let terms = normalize_search_terms(trimmed);
+        if terms.is_empty() {
+            return Vec::new();
+        }
+        let query_lower = trimmed.to_lowercase();
+        let single_term = terms.len() == 1 && !trimmed.contains(char::is_whitespace);
+
+        let mut aggregated: HashMap<String, (&BookmarkNode, &str)> = HashMap::new();
+        for node in &self.nodes {
+            let Some(url) = node.url() else {
+                continue;
+            };
+            let title_folded = fold_search_text(&node.title);
+            let url_folded = fold_search_text(url);
+            let matched = terms
+                .iter()
+                .all(|term| title_folded.contains(term) || url_folded.contains(term));
+            if !matched {
+                continue;
+            }
+            let key = crate::history::canonical_dedup_key(url);
+            aggregated
+                .entry(key)
+                .and_modify(|existing| {
+                    if node.updated_at_ms > existing.0.updated_at_ms {
+                        *existing = (node, url);
+                    }
+                })
+                .or_insert((node, url));
+        }
+
+        let mut ranked: Vec<(SuggestionRankKey, BookmarkSuggestion)> = aggregated
+            .into_values()
+            .map(|(node, url)| {
+                let (tier, root_bonus, url_len) = crate::history::match_rank_url_title(
+                    url,
+                    &node.title,
+                    &query_lower,
+                    single_term,
+                );
+                let suggestion = BookmarkSuggestion {
+                    url: url.to_string(),
+                    title: node.title.clone(),
+                    display_url: crate::history::format_suggestion_display_url(url),
+                    updated_at_ms: node.updated_at_ms,
+                };
+                (
+                    (tier, root_bonus, node.updated_at_ms, usize::MAX - url_len),
+                    suggestion,
+                )
+            })
+            .collect();
+
+        ranked.sort_by_key(|a| std::cmp::Reverse(a.0));
+        ranked
+            .into_iter()
+            .take(max_results)
+            .map(|(_, suggestion)| suggestion)
+            .collect()
+    }
+
     #[must_use]
     pub fn serialize(&self) -> String {
         let mut out = String::new();
@@ -1098,5 +1185,47 @@ B\t3\t42\t10\t10\tOrphan\thttps://orphan.test
             store.direct_bookmark_urls(nested),
             vec!["https://deep.example".to_string()]
         );
+    }
+
+    #[test]
+    fn suggest_for_address_bar_ranks_deduplicates_skips_folders_and_folds_yo() {
+        let mut store = BookmarkStore::new();
+        let dev = store
+            .add_folder(BookmarkId::ROOT, "GitHub Folder", 10)
+            .unwrap();
+        store
+            .add_bookmark(
+                dev,
+                "Vetra repo",
+                "https://github.com/vetra-browser/vetra",
+                20,
+            )
+            .unwrap();
+        store
+            .add_bookmark(BookmarkId::ROOT, "GitHub Old", "https://github.com", 30)
+            .unwrap();
+        store
+            .add_bookmark(dev, "GitHub", "https://github.com/", 40)
+            .unwrap();
+        store
+            .add_bookmark(dev, "Ёжик Docs", "https://docs.rs/hedgehog", 50)
+            .unwrap();
+
+        assert_eq!(store.suggest_for_address_bar("", 8), []);
+        assert_eq!(store.suggest_for_address_bar("   ", 8), []);
+
+        let results = store.suggest_for_address_bar("git", 8);
+        assert_eq!(results.len(), 2);
+        // Root domain ranks first and deduplicates https://github.com vs https://github.com/,
+        // keeping the more recently updated bookmark title.
+        assert_eq!(results[0].url, "https://github.com/");
+        assert_eq!(results[0].title, "GitHub");
+        assert_eq!(results[0].display_url, "github.com");
+        assert_eq!(results[1].url, "https://github.com/vetra-browser/vetra");
+
+        // Multi-term query with ё/е folding matches bookmark title + URL.
+        let yo_results = store.suggest_for_address_bar("ежик docs", 8);
+        assert_eq!(yo_results.len(), 1);
+        assert_eq!(yo_results[0].url, "https://docs.rs/hedgehog");
     }
 }

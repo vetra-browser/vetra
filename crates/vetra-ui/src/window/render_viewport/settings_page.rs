@@ -10,6 +10,7 @@ struct SettingsViewInputs {
 
 struct AddressBarSettingsCallbacks {
     history_suggestions: crate::widgets::ClickHandler,
+    bookmark_suggestions: crate::widgets::ClickHandler,
     inline_autocomplete: crate::widgets::ClickHandler,
     search_suggestions: crate::widgets::ClickHandler,
     search_suggestions_anonymous: crate::widgets::ClickHandler,
@@ -196,6 +197,7 @@ impl VetraWindow {
             search_engine_items: inputs.search_engine_items,
             search_engine_editor: inputs.search_engine_editor,
             address_bar_history_suggestions: s.address_bar_history_suggestions,
+            address_bar_bookmark_suggestions: s.address_bar_bookmark_suggestions,
             address_bar_inline_autocomplete: s.address_bar_inline_autocomplete,
             address_bar_search_suggestions: s.address_bar_search_suggestions,
             address_bar_search_suggestions_in_anonymous: s
@@ -950,6 +952,18 @@ impl VetraWindow {
         );
     }
 
+    fn toggle_addr_bookmark_sugg(
+        &mut self,
+        _: &gpui::ClickEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_address_bar_bookmark_suggestions(
+            !self.settings.address_bar_bookmark_suggestions,
+            cx,
+        );
+    }
+
     fn toggle_addr_inline(&mut self, _: &gpui::ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.set_address_bar_inline_autocomplete(
             !self.settings.address_bar_inline_autocomplete,
@@ -1221,6 +1235,7 @@ impl VetraWindow {
     fn build_address_bar_settings_callbacks(cx: &mut Context<Self>) -> AddressBarSettingsCallbacks {
         AddressBarSettingsCallbacks {
             history_suggestions: box_cb(cx, Self::toggle_addr_hist_sugg),
+            bookmark_suggestions: box_cb(cx, Self::toggle_addr_bookmark_sugg),
             inline_autocomplete: box_cb(cx, Self::toggle_addr_inline),
             search_suggestions: box_cb(cx, Self::toggle_addr_search),
             search_suggestions_anonymous: box_cb(cx, Self::toggle_addr_anon),
@@ -1306,6 +1321,41 @@ impl VetraWindow {
         }
     }
 
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "rc_cb expects a reference parameter"
+    )]
+    fn on_cfg_select_section(
+        &mut self,
+        &(s, d): &(SettingsSection, LinkClickDisposition),
+        win: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.handle_settings_select_section(s, d, win, cx);
+    }
+
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "rc_cb expects a reference parameter"
+    )]
+    fn on_cfg_select_history_retention(
+        &mut self,
+        &r: &vetra_core::HistoryRetention,
+        win: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.handle_select_history_retention(r, win, cx);
+    }
+
+    fn on_cfg_start_record_shortcut(
+        &mut self,
+        &(a, i): &(ShortcutAction, Option<usize>),
+        win: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.handle_start_record_shortcut(a, i, win, cx);
+    }
+
     fn build_settings_page_actions(cx: &mut Context<Self>) -> SettingsPageActions {
         let se = Self::build_search_engine_settings_callbacks(cx);
         let addr = Self::build_address_bar_settings_callbacks(cx);
@@ -1313,9 +1363,7 @@ impl VetraWindow {
         let lc = Self::build_link_click_settings_callbacks(cx);
         let sites = Self::build_site_settings_callbacks(cx);
         SettingsPageActions {
-            select_section: rc_cb(cx, |w, &(s, d), win, cx| {
-                w.handle_settings_select_section(s, d, win, cx);
-            }),
+            select_section: rc_cb(cx, Self::on_cfg_select_section),
             search_mouse_down: box_cb(cx, Self::handle_settings_search_mouse_down),
             clear_search: box_cb(cx, Self::on_cfg_clear_search),
             toggle_language_select: box_cb(cx, Self::toggle_lang_sel),
@@ -1336,6 +1384,7 @@ impl VetraWindow {
             toggle_find_in_page_toggle_on_shortcut: se.toggle_find_in_page_toggle_on_shortcut,
             reset_find_in_page: se.reset_find_in_page,
             toggle_address_bar_history_suggestions: addr.history_suggestions,
+            toggle_address_bar_bookmark_suggestions: addr.bookmark_suggestions,
             toggle_address_bar_inline_autocomplete: addr.inline_autocomplete,
             toggle_address_bar_search_suggestions: addr.search_suggestions,
             toggle_address_bar_search_suggestions_anonymous: addr.search_suggestions_anonymous,
@@ -1352,9 +1401,7 @@ impl VetraWindow {
             reset_tabs_background: tabs.reset_tabs_background,
             toggle_history_retention_select: box_cb(cx, Self::toggle_hist_sel),
             dismiss_history_retention_select: box_cb(cx, Self::on_cfg_dismiss_sel),
-            select_history_retention: rc_cb(cx, |w, &r, win, cx| {
-                w.handle_select_history_retention(r, win, cx);
-            }),
+            select_history_retention: rc_cb(cx, Self::on_cfg_select_history_retention),
             choose_downloads_dir: box_cb(cx, |w, _, win, cx| w.choose_downloads_dir(win, cx)),
             reset_downloads_dir: box_cb(cx, |w, _, _, cx| w.reset_downloads_dir(cx)),
             toggle_ask_where_to_save_downloads: box_cb(cx, Self::on_cfg_ask_dl),
@@ -1378,9 +1425,7 @@ impl VetraWindow {
             reset_link_click_action: lc.reset_action,
             confirm_link_click_conflict: lc.confirm_conflict,
             cancel_link_click_edit: lc.cancel_edit,
-            start_record_shortcut: rc_cb(cx, |w, &(a, i), win, cx| {
-                w.handle_start_record_shortcut(a, i, win, cx);
-            }),
+            start_record_shortcut: rc_cb(cx, Self::on_cfg_start_record_shortcut),
             remove_shortcut: rc_cb(cx, |w, &(a, i), _, cx| w.handle_remove_shortcut(a, i, cx)),
             reset_shortcut_action: rc_cb(cx, |w, &a, _, cx| {
                 w.handle_reset_shortcut_action(a, cx);

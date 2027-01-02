@@ -26,7 +26,8 @@ pub mod zoom;
 
 pub use bookmarks::{
     BookmarkError, BookmarkFolderOption, BookmarkId, BookmarkKind, BookmarkNode, BookmarkSearchHit,
-    BookmarkStore, is_bookmarkable_url, normalize_bookmark_url_input, normalize_bookmark_url_key,
+    BookmarkStore, BookmarkSuggestion, is_bookmarkable_url, normalize_bookmark_url_input,
+    normalize_bookmark_url_key,
 };
 pub use downloads::{
     DownloadFilter, DownloadHistory, DownloadId, DownloadRecord, DownloadState,
@@ -86,7 +87,8 @@ pub use search_engines::{
 };
 pub use search_suggestions::{
     AddressBarSuggestion, MAX_SEARCH_SUGGESTION_QUERY_CHARS, SearchSuggestionItem,
-    SearchSuggestionRequest, build_search_suggestion_items, merge_address_bar_suggestions,
+    SearchSuggestionRequest, build_search_suggestion_items,
+    compute_inline_autocomplete_for_suggestions, merge_address_bar_suggestions,
     parse_search_suggestions_response, resolve_search_suggestion_request,
 };
 pub use session::{SavedSession, SavedTab, SavedWindowPlacement, SavedWindowSession};

@@ -9,6 +9,9 @@ pub use suggestions::{
     DEFAULT_ADDRESS_BAR_SUGGESTION_LIMIT, HistorySuggestion, InlineAutocomplete,
     compute_inline_autocomplete, format_suggestion_display_url,
 };
+pub(crate) use suggestions::{
+    canonical_dedup_key, inline_autocomplete_for_url, match_rank_url_title,
+};
 
 use crate::i18n::Language;
 use crate::storage::{escape_field, unescape_field, write_atomic};

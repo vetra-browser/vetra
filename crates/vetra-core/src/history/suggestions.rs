@@ -40,7 +40,7 @@ fn strip_scheme(url: &str) -> (&str, &str) {
     }
 }
 
-pub(super) fn canonical_dedup_key(url: &str) -> String {
+pub(crate) fn canonical_dedup_key(url: &str) -> String {
     let trimmed = url.trim();
     let (scheme, rest) = strip_scheme(trimmed);
     if !scheme.is_empty()
@@ -104,8 +104,13 @@ struct AggregatedUrl<'a> {
     visit_count: u32,
 }
 
-fn match_rank(entry: &HistoryEntry, query_lower: &str, single_term: bool) -> (u8, u8, usize) {
-    let url_lower = entry.url.to_lowercase();
+pub(crate) fn match_rank_url_title(
+    url: &str,
+    title: &str,
+    query_lower: &str,
+    single_term: bool,
+) -> (u8, u8, usize) {
+    let url_lower = url.to_lowercase();
     let (_, no_scheme_lower) = strip_scheme(&url_lower);
     let no_www_lower = no_scheme_lower
         .strip_prefix("www.")
@@ -125,7 +130,7 @@ fn match_rank(entry: &HistoryEntry, query_lower: &str, single_term: bool) -> (u8
     {
         3
     } else {
-        let title_lower = entry.title.to_lowercase();
+        let title_lower = title.to_lowercase();
         if title_lower.starts_with(query_lower)
             || contains_word_prefix(no_www_lower, query_lower)
             || contains_word_prefix(&title_lower, query_lower)
@@ -137,6 +142,10 @@ fn match_rank(entry: &HistoryEntry, query_lower: &str, single_term: bool) -> (u8
     };
 
     (tier, root_bonus, no_www_lower.len())
+}
+
+fn match_rank(entry: &HistoryEntry, query_lower: &str, single_term: bool) -> (u8, u8, usize) {
+    match_rank_url_title(&entry.url, &entry.title, query_lower, single_term)
 }
 
 impl BrowsingHistory {
@@ -228,6 +237,35 @@ fn suffix_after_case_insensitive_prefix<'a>(candidate: &'a str, typed: &str) -> 
     Some(&candidate[next_byte..])
 }
 
+pub(crate) fn inline_autocomplete_for_url(
+    typed: &str,
+    raw_url: &str,
+    display_url: &str,
+    suggestion_index: usize,
+) -> Option<InlineAutocomplete> {
+    let (_, no_scheme) = strip_scheme(raw_url);
+    let no_www = no_scheme.strip_prefix("www.").unwrap_or(no_scheme);
+
+    let candidates = [display_url, no_www, no_scheme, raw_url];
+    for candidate in candidates {
+        if let Some(suffix) = suffix_after_case_insensitive_prefix(candidate, typed)
+            && !suffix.is_empty()
+        {
+            let mut completed = String::with_capacity(typed.len() + suffix.len());
+            completed.push_str(typed);
+            completed.push_str(suffix);
+            return Some(InlineAutocomplete {
+                completed_text: completed,
+                suffix_start: typed.len(),
+                target_url: raw_url.to_string(),
+                suggestion_index,
+            });
+        }
+    }
+
+    None
+}
+
 /// Computes an inline URL completion for the address bar from ranked history suggestions.
 /// Only completes single-token (no whitespace) prefixes against URL / host prefixes.
 pub fn compute_inline_autocomplete(
@@ -239,25 +277,13 @@ pub fn compute_inline_autocomplete(
     }
 
     for (idx, suggestion) in suggestions.iter().enumerate() {
-        let raw_url = suggestion.url.as_str();
-        let (_, no_scheme) = strip_scheme(raw_url);
-        let no_www = no_scheme.strip_prefix("www.").unwrap_or(no_scheme);
-
-        let candidates = [suggestion.display_url.as_str(), no_www, no_scheme, raw_url];
-        for candidate in candidates {
-            if let Some(suffix) = suffix_after_case_insensitive_prefix(candidate, typed)
-                && !suffix.is_empty()
-            {
-                let mut completed = String::with_capacity(typed.len() + suffix.len());
-                completed.push_str(typed);
-                completed.push_str(suffix);
-                return Some(InlineAutocomplete {
-                    completed_text: completed,
-                    suffix_start: typed.len(),
-                    target_url: suggestion.url.clone(),
-                    suggestion_index: idx,
-                });
-            }
+        if let Some(inline) = inline_autocomplete_for_url(
+            typed,
+            suggestion.url.as_str(),
+            suggestion.display_url.as_str(),
+            idx,
+        ) {
+            return Some(inline);
         }
     }
 

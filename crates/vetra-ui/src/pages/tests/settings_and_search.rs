@@ -440,6 +440,15 @@ fn settings_search_finds_address_bar_section_and_autocomplete_toggles() {
     assert!(ru_dropdown.has_address_bar());
     assert!(ru_dropdown.address_bar_history_suggestions);
 
+    let ru_bookmarks = collect_settings_search_matches(
+        "подсказки из закладок",
+        Language::Russian,
+        "settings.cfg",
+        &shortcuts,
+    );
+    assert!(ru_bookmarks.has_address_bar());
+    assert!(ru_bookmarks.address_bar_bookmark_suggestions);
+
     let ru_inline = collect_settings_search_matches(
         "автоподстановка",
         Language::Russian,
@@ -475,6 +484,7 @@ fn settings_search_finds_address_bar_section_and_autocomplete_toggles() {
     );
     assert!(en_section.has_address_bar());
     assert!(en_section.address_bar_history_suggestions);
+    assert!(en_section.address_bar_bookmark_suggestions);
     assert!(en_section.address_bar_inline_autocomplete);
     assert_eq!(en_section.address_bar_url_parts, [true; 6]);
 

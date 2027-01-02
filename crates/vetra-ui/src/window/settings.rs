@@ -860,7 +860,29 @@ impl VetraWindow {
             return;
         }
         self.settings.address_bar_history_suggestions = enabled;
-        if !enabled {
+        if !enabled
+            && !self.settings.address_bar_bookmark_suggestions
+            && !self.search_suggestions_enabled_for_window()
+        {
+            self.close_address_suggestions(false, cx);
+        }
+        self.persist_and_sync_settings(cx);
+        cx.notify();
+    }
+
+    pub(super) fn set_address_bar_bookmark_suggestions(
+        &mut self,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings.address_bar_bookmark_suggestions == enabled {
+            return;
+        }
+        self.settings.address_bar_bookmark_suggestions = enabled;
+        if !enabled
+            && !self.settings.address_bar_history_suggestions
+            && !self.search_suggestions_enabled_for_window()
+        {
             self.close_address_suggestions(false, cx);
         }
         self.persist_and_sync_settings(cx);
@@ -958,7 +980,9 @@ impl VetraWindow {
         self.settings.address_bar_search_suggestions = enabled;
         if !enabled {
             self.cancel_pending_search_suggestions();
-            if !self.settings.address_bar_history_suggestions {
+            if !self.settings.address_bar_history_suggestions
+                && !self.settings.address_bar_bookmark_suggestions
+            {
                 self.close_address_suggestions(false, cx);
             }
         }
@@ -977,7 +1001,9 @@ impl VetraWindow {
         self.settings.address_bar_search_suggestions_in_anonymous = enabled;
         if !enabled && self.is_anonymous {
             self.cancel_pending_search_suggestions();
-            if !self.settings.address_bar_history_suggestions {
+            if !self.settings.address_bar_history_suggestions
+                && !self.settings.address_bar_bookmark_suggestions
+            {
                 self.close_address_suggestions(false, cx);
             }
         }

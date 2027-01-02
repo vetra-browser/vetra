@@ -34,6 +34,7 @@ pub struct AppSettings {
     pub find_bar_position: FindBarPosition,
     pub find_in_page_toggle_on_shortcut: bool,
     pub address_bar_history_suggestions: bool,
+    pub address_bar_bookmark_suggestions: bool,
     pub address_bar_inline_autocomplete: bool,
     pub address_bar_search_suggestions: bool,
     pub address_bar_search_suggestions_in_anonymous: bool,
@@ -81,6 +82,7 @@ impl Default for AppSettings {
             find_bar_position: FindBarPosition::default(),
             find_in_page_toggle_on_shortcut: false,
             address_bar_history_suggestions: true,
+            address_bar_bookmark_suggestions: true,
             address_bar_inline_autocomplete: true,
             address_bar_search_suggestions: true,
             address_bar_search_suggestions_in_anonymous: false,
@@ -229,12 +231,13 @@ impl AppSettings {
             .as_ref()
             .map_or_default(|p| p.to_string_lossy().into_owned());
         let mut out = format!(
-            "language = {}\nsearch_engine = {}\nfind_bar_position = {}\nfind_in_page_toggle_on_shortcut = {}\naddress_bar_history_suggestions = {}\naddress_bar_inline_autocomplete = {}\naddress_bar_search_suggestions = {}\naddress_bar_search_suggestions_in_anonymous = {}\nurl_part_scheme = {}\nurl_part_www = {}\nurl_part_port = {}\nurl_part_path = {}\nurl_part_query = {}\nurl_part_fragment = {}\nanimations = {}\nsystem_window_frame = {}\nrestore_previous_tabs = {}\nunload_background_tabs_on_startup = {}\ndefer_background_tab_media = {}\nhistory_retention = {}\nauto_load_unloaded_tabs = {}\nidle_unload_timeout = {}\nprefer_related_tab_on_close = {}\nclose_tab_activation = {}\nalt_click_toggle_tab_load = {}\nmiddle_click_close_tab = {}\ntab_drag_reorder = {}\ntab_bar_wheel_scroll = {}\nhide_back_when_empty = {}\nhide_forward_when_empty = {}\nhide_downloads_when_empty = {}\nbookmarks_bar_visible = {}\nhide_bookmarks_bar_when_empty = {}\nbookmarks_bar_folder_id = {}\nbookmarks_bar_display = {}\ndownloads_dir = {}\nask_where_to_save_downloads = {}\ntab_min_width = {}\ntab_max_width = {}\ntab_audio_icon_position = {}\nvertical_new_tab_show_label = {}\nmenu_button_icon = {}\nmenu_button_logo_color = {}\nmenu_button_logo_chevron = {}\n",
+            "language = {}\nsearch_engine = {}\nfind_bar_position = {}\nfind_in_page_toggle_on_shortcut = {}\naddress_bar_history_suggestions = {}\naddress_bar_bookmark_suggestions = {}\naddress_bar_inline_autocomplete = {}\naddress_bar_search_suggestions = {}\naddress_bar_search_suggestions_in_anonymous = {}\nurl_part_scheme = {}\nurl_part_www = {}\nurl_part_port = {}\nurl_part_path = {}\nurl_part_query = {}\nurl_part_fragment = {}\nanimations = {}\nsystem_window_frame = {}\nrestore_previous_tabs = {}\nunload_background_tabs_on_startup = {}\ndefer_background_tab_media = {}\nhistory_retention = {}\nauto_load_unloaded_tabs = {}\nidle_unload_timeout = {}\nprefer_related_tab_on_close = {}\nclose_tab_activation = {}\nalt_click_toggle_tab_load = {}\nmiddle_click_close_tab = {}\ntab_drag_reorder = {}\ntab_bar_wheel_scroll = {}\nhide_back_when_empty = {}\nhide_forward_when_empty = {}\nhide_downloads_when_empty = {}\nbookmarks_bar_visible = {}\nhide_bookmarks_bar_when_empty = {}\nbookmarks_bar_folder_id = {}\nbookmarks_bar_display = {}\ndownloads_dir = {}\nask_where_to_save_downloads = {}\ntab_min_width = {}\ntab_max_width = {}\ntab_audio_icon_position = {}\nvertical_new_tab_show_label = {}\nmenu_button_icon = {}\nmenu_button_logo_color = {}\nmenu_button_logo_chevron = {}\n",
             self.language.code(),
             self.search_engines.default_id(),
             self.find_bar_position.config_key(),
             self.find_in_page_toggle_on_shortcut,
             self.address_bar_history_suggestions,
+            self.address_bar_bookmark_suggestions,
             self.address_bar_inline_autocomplete,
             self.address_bar_search_suggestions,
             self.address_bar_search_suggestions_in_anonymous,

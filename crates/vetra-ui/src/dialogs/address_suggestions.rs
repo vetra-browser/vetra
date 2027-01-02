@@ -46,13 +46,20 @@ fn popup_chrome_vertical_overhead_px() -> f32 {
         + ADDRESS_SUGGESTIONS_BORDER_PX * 2.0
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddressSuggestionKind {
+    Bookmark,
+    History,
+    Search,
+}
+
 #[derive(Clone)]
 pub struct AddressSuggestionRow {
     pub url: String,
     pub title: String,
     pub display_url: String,
     pub favicon: Option<Arc<RenderImage>>,
-    pub is_search: bool,
+    pub kind: AddressSuggestionKind,
 }
 
 pub type AddressSuggestionSelectHandler = Rc<dyn Fn(String, bool, &mut App)>;
@@ -629,17 +636,12 @@ impl AddressSuggestionsPopupView {
                 .items_center()
                 .justify_center()
                 .child(img(image).w(px(15.0)).h(px(15.0)).rounded(px(2.0)))
-        } else if item.is_search {
-            div()
-                .w(px(16.0))
-                .h(px(16.0))
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_color(icon_color)
-                .child(VectorIcon::new(IconGlyph::Search).size(14.0))
         } else {
+            let (glyph, color) = match item.kind {
+                AddressSuggestionKind::Bookmark => (IconGlyph::Globe, icon_color),
+                AddressSuggestionKind::Search => (IconGlyph::Search, icon_color),
+                AddressSuggestionKind::History => (IconGlyph::History, icon_color),
+            };
             div()
                 .w(px(16.0))
                 .h(px(16.0))
@@ -647,8 +649,8 @@ impl AddressSuggestionsPopupView {
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_color(icon_color)
-                .child(VectorIcon::new(IconGlyph::History).size(14.0))
+                .text_color(color)
+                .child(VectorIcon::new(glyph).size(14.0))
         };
 
         let mut text_row = div()
@@ -711,6 +713,30 @@ impl AddressSuggestionsPopupView {
             palette.link,
             palette.text_muted,
         );
+        let mut row = div()
+            .w_full()
+            .h(px(ADDRESS_SUGGESTION_ROW_HEIGHT_PX))
+            .px(px(10.0))
+            .rounded(px(6.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .child(leading)
+            .child(text_row);
+        if collapsing.data.kind == AddressSuggestionKind::Bookmark {
+            row = row.child(
+                div()
+                    .w(px(20.0))
+                    .h(px(20.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(palette.link)
+                    .child(VectorIcon::new(IconGlyph::BookmarkFilled).size(13.0)),
+            );
+        }
         div()
             .id(("address-suggestion-collapsing", collapsing.slot_id))
             .w_full()
@@ -718,19 +744,7 @@ impl AddressSuggestionsPopupView {
             .flex_shrink_0()
             .overflow_hidden()
             .opacity(opacity)
-            .child(
-                div()
-                    .w_full()
-                    .h(px(ADDRESS_SUGGESTION_ROW_HEIGHT_PX))
-                    .px(px(10.0))
-                    .rounded(px(6.0))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(leading)
-                    .child(text_row),
-            )
+            .child(row)
     }
 }
 
@@ -873,8 +887,26 @@ impl SuggestionRowRenderContext {
             }
 
             let actions_opacity = active_mix.max(hover_mix);
-            if !self.item.is_search && (self.is_selected || actions_opacity > 0.02) {
-                el = el.child(self.render_trailing_actions(active_mix, actions_opacity));
+            match self.item.kind {
+                AddressSuggestionKind::Bookmark => {
+                    let badge = div()
+                        .w(px(20.0))
+                        .h(px(20.0))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(palette.link)
+                        .child(VectorIcon::new(IconGlyph::BookmarkFilled).size(13.0));
+                    #[cfg(test)]
+                    let badge = badge
+                        .debug_selector(move || format!("address-suggestion-bookmark-{slot_id}"));
+                    el = el.child(badge);
+                }
+                AddressSuggestionKind::History if self.is_selected || actions_opacity > 0.02 => {
+                    el = el.child(self.render_trailing_actions(active_mix, actions_opacity));
+                }
+                AddressSuggestionKind::History | AddressSuggestionKind::Search => {}
             }
 
             if let Some(fill) = bg {
@@ -1003,7 +1035,7 @@ mod tests {
             title: url.to_string(),
             display_url: url.to_string(),
             favicon: None,
-            is_search: false,
+            kind: AddressSuggestionKind::History,
         }
     }
 

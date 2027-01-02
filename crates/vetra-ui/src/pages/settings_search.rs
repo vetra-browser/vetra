@@ -95,6 +95,7 @@ pub(crate) struct SettingsSearchMatches {
     pub search_find_bar_position: bool,
     pub search_find_toggle_on_shortcut: bool,
     pub address_bar_history_suggestions: bool,
+    pub address_bar_bookmark_suggestions: bool,
     pub address_bar_inline_autocomplete: bool,
     pub address_bar_search_suggestions: bool,
     pub address_bar_search_suggestions_anonymous: bool,
@@ -144,6 +145,7 @@ impl SettingsSearchMatches {
 
     pub fn has_address_bar(&self) -> bool {
         self.address_bar_history_suggestions
+            || self.address_bar_bookmark_suggestions
             || self.address_bar_inline_autocomplete
             || self.address_bar_search_suggestions
             || self.address_bar_search_suggestions_anonymous
@@ -547,6 +549,22 @@ impl SettingsSearchMatcher<'_> {
             "подсказки",
             "выпадающий список",
             "история",
+        ]);
+        out.address_bar_bookmark_suggestions = self.matches(&[
+            title,
+            s.settings_address_bar_bookmark_suggestions_title,
+            s.settings_address_bar_bookmark_suggestions_description,
+            "autocomplete",
+            "suggestions",
+            "dropdown",
+            "url",
+            "bookmark",
+            "bookmarks",
+            "автодополнение",
+            "подсказки",
+            "выпадающий список",
+            "закладка",
+            "закладки",
         ]);
         out.address_bar_inline_autocomplete = self.matches(&[
             title,

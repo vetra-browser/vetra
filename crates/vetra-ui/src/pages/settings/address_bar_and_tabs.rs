@@ -31,11 +31,13 @@ pub(super) struct AddressBarSectionInput {
     pub language: Language,
     pub visible: bool,
     pub show_history_suggestions: bool,
+    pub show_bookmark_suggestions: bool,
     pub show_inline_autocomplete: bool,
     pub show_search_suggestions: bool,
     pub show_search_suggestions_anonymous: bool,
     pub show_url_parts: [bool; 6],
     pub history_suggestions: bool,
+    pub bookmark_suggestions: bool,
     pub inline_autocomplete: bool,
     pub search_suggestions: bool,
     pub search_suggestions_in_anonymous: bool,
@@ -45,6 +47,7 @@ pub(super) struct AddressBarSectionInput {
 
 pub(super) struct AddressBarSectionActions {
     pub history_suggestions: ClickHandler,
+    pub bookmark_suggestions: ClickHandler,
     pub inline_autocomplete: ClickHandler,
     pub search_suggestions: ClickHandler,
     pub search_suggestions_anonymous: ClickHandler,
@@ -66,12 +69,15 @@ impl AddressBarSectionInput {
             visible: matches.has_address_bar(),
             show_history_suggestions: matches.address_bar_history_suggestions
                 || (is_searching && matches.address_bar_inline_autocomplete),
+            show_bookmark_suggestions: matches.address_bar_bookmark_suggestions
+                || (is_searching && matches.address_bar_inline_autocomplete),
             show_inline_autocomplete: matches.address_bar_inline_autocomplete,
             show_search_suggestions: matches.address_bar_search_suggestions
                 || (is_searching && matches.address_bar_search_suggestions_anonymous),
             show_search_suggestions_anonymous: matches.address_bar_search_suggestions_anonymous,
             show_url_parts: matches.address_bar_url_parts,
             history_suggestions: data.address_bar_history_suggestions,
+            bookmark_suggestions: data.address_bar_bookmark_suggestions,
             inline_autocomplete: data.address_bar_inline_autocomplete,
             search_suggestions: data.address_bar_search_suggestions,
             search_suggestions_in_anonymous: data.address_bar_search_suggestions_in_anonymous,
@@ -357,20 +363,118 @@ fn render_url_parts_group(
     .fast(true)
 }
 
+fn render_address_bar_suggestion_rows(
+    input: &AddressBarSectionInput,
+    history_cb: ClickHandler,
+    bookmark_cb: ClickHandler,
+    inline_cb: ClickHandler,
+    search_cb: ClickHandler,
+    search_anon_cb: ClickHandler,
+) -> impl IntoElement + use<> {
+    let palette = input.palette;
+    let s = input.language.strings();
+    let show_history_suggestions = input.show_history_suggestions;
+    let show_bookmark_suggestions = input.show_bookmark_suggestions;
+    let show_inline_autocomplete = input.show_inline_autocomplete;
+    let show_search_suggestions = input.show_search_suggestions;
+    let show_search_suggestions_anonymous = input.show_search_suggestions_anonymous;
+    let history_suggestions = input.history_suggestions;
+    let bookmark_suggestions = input.bookmark_suggestions;
+    let inline_autocomplete = input.inline_autocomplete;
+    let search_suggestions = input.search_suggestions;
+    let search_suggestions_in_anonymous = input.search_suggestions_in_anonymous;
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .child(settings_row_collapse(
+            "search-row-address-bar-history-suggestions",
+            show_history_suggestions,
+            move || {
+                SettingToggleRow::new(
+                    "setting-address-bar-history-suggestions",
+                    s.settings_address_bar_history_suggestions_title,
+                    history_suggestions,
+                )
+                .description(s.settings_address_bar_history_suggestions_description)
+                .palette(palette)
+                .on_click(history_cb)
+            },
+        ))
+        .child(settings_row_collapse(
+            "search-row-address-bar-bookmark-suggestions",
+            show_bookmark_suggestions,
+            move || {
+                SettingToggleRow::new(
+                    "setting-address-bar-bookmark-suggestions",
+                    s.settings_address_bar_bookmark_suggestions_title,
+                    bookmark_suggestions,
+                )
+                .description(s.settings_address_bar_bookmark_suggestions_description)
+                .palette(palette)
+                .on_click(bookmark_cb)
+            },
+        ))
+        .child(settings_indented_row_collapse(
+            "search-row-address-bar-inline-autocomplete",
+            show_inline_autocomplete,
+            move || {
+                SettingToggleRow::new(
+                    "setting-address-bar-inline-autocomplete",
+                    s.settings_address_bar_inline_autocomplete_title,
+                    inline_autocomplete,
+                )
+                .description(s.settings_address_bar_inline_autocomplete_description)
+                .disabled(!history_suggestions && !bookmark_suggestions)
+                .palette(palette)
+                .on_click(inline_cb)
+            },
+        ))
+        .child(settings_row_collapse(
+            "search-row-address-bar-search-suggestions",
+            show_search_suggestions,
+            move || {
+                SettingToggleRow::new(
+                    "setting-address-bar-search-suggestions",
+                    s.settings_address_bar_search_suggestions_title,
+                    search_suggestions,
+                )
+                .description(s.settings_address_bar_search_suggestions_description)
+                .palette(palette)
+                .on_click(search_cb)
+            },
+        ))
+        .child(settings_indented_row_collapse(
+            "search-row-address-bar-search-suggestions-anonymous",
+            show_search_suggestions_anonymous,
+            move || {
+                SettingToggleRow::new(
+                    "setting-address-bar-search-suggestions-anonymous",
+                    s.settings_address_bar_search_suggestions_anonymous_title,
+                    search_suggestions_in_anonymous,
+                )
+                .description(s.settings_address_bar_search_suggestions_anonymous_description)
+                .disabled(!search_suggestions)
+                .palette(palette)
+                .on_click(search_anon_cb)
+            },
+        ))
+}
+
 pub(super) fn render_address_bar_section(
     input: &AddressBarSectionInput,
     actions: AddressBarSectionActions,
 ) -> impl IntoElement + use<> {
     let palette = input.palette;
     let s = input.language.strings();
-    let show_history_suggestions = input.show_history_suggestions;
-    let show_inline_autocomplete = input.show_inline_autocomplete;
-    let show_search_suggestions = input.show_search_suggestions;
-    let show_search_suggestions_anonymous = input.show_search_suggestions_anonymous;
-    let history_suggestions = input.history_suggestions;
-    let inline_autocomplete = input.inline_autocomplete;
-    let search_suggestions = input.search_suggestions;
-    let search_suggestions_in_anonymous = input.search_suggestions_in_anonymous;
+    let suggestion_rows = render_address_bar_suggestion_rows(
+        input,
+        actions.history_suggestions,
+        actions.bookmark_suggestions,
+        actions.inline_autocomplete,
+        actions.search_suggestions,
+        actions.search_suggestions_anonymous,
+    );
     let url_parts_group = render_url_parts_group(
         input,
         &actions.toggle_url_part_select,
@@ -388,64 +492,7 @@ pub(super) fn render_address_bar_section(
                 s.settings_section_address_bar,
                 &palette,
             ))
-            .child(settings_row_collapse(
-                "search-row-address-bar-history-suggestions",
-                show_history_suggestions,
-                move || {
-                    SettingToggleRow::new(
-                        "setting-address-bar-history-suggestions",
-                        s.settings_address_bar_history_suggestions_title,
-                        history_suggestions,
-                    )
-                    .description(s.settings_address_bar_history_suggestions_description)
-                    .palette(palette)
-                    .on_click(actions.history_suggestions)
-                },
-            ))
-            .child(settings_indented_row_collapse(
-                "search-row-address-bar-inline-autocomplete",
-                show_inline_autocomplete,
-                move || {
-                    SettingToggleRow::new(
-                        "setting-address-bar-inline-autocomplete",
-                        s.settings_address_bar_inline_autocomplete_title,
-                        inline_autocomplete,
-                    )
-                    .description(s.settings_address_bar_inline_autocomplete_description)
-                    .disabled(!history_suggestions)
-                    .palette(palette)
-                    .on_click(actions.inline_autocomplete)
-                },
-            ))
-            .child(settings_row_collapse(
-                "search-row-address-bar-search-suggestions",
-                show_search_suggestions,
-                move || {
-                    SettingToggleRow::new(
-                        "setting-address-bar-search-suggestions",
-                        s.settings_address_bar_search_suggestions_title,
-                        search_suggestions,
-                    )
-                    .description(s.settings_address_bar_search_suggestions_description)
-                    .palette(palette)
-                    .on_click(actions.search_suggestions)
-                },
-            ))
-            .child(settings_indented_row_collapse(
-                "search-row-address-bar-search-suggestions-anonymous",
-                show_search_suggestions_anonymous,
-                move || {
-                    SettingToggleRow::new(
-                        "setting-address-bar-search-suggestions-anonymous",
-                        s.settings_address_bar_search_suggestions_anonymous_title,
-                        search_suggestions_in_anonymous,
-                    )
-                    .description(s.settings_address_bar_search_suggestions_anonymous_description)
-                    .disabled(!search_suggestions)
-                    .palette(palette)
-                    .on_click(actions.search_suggestions_anonymous)
-                },
-            ))
+            .child(suggestion_rows)
             .child(url_parts_group)
     })
     .fast(true)
