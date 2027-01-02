@@ -90,6 +90,7 @@ pub enum ToolbarItem {
     Reload,
     AddressBar,
     BookmarksBar,
+    Extensions,
     History,
     Downloads,
     Menu,
@@ -100,13 +101,14 @@ pub enum ToolbarItem {
 }
 
 impl ToolbarItem {
-    pub const ALL_ITEMS: [Self; 13] = [
+    pub const ALL_ITEMS: [Self; 14] = [
         Self::TabStrip,
         Self::Back,
         Self::Forward,
         Self::Reload,
         Self::AddressBar,
         Self::BookmarksBar,
+        Self::Extensions,
         Self::History,
         Self::Downloads,
         Self::Menu,
@@ -118,11 +120,12 @@ impl ToolbarItem {
 
     pub const DEFAULT_TAB_BAR_ORDER: [Self; 2] = [Self::TabStrip, Self::WindowControls];
 
-    pub const DEFAULT_ORDER: [Self; 7] = [
+    pub const DEFAULT_ORDER: [Self; 8] = [
         Self::Back,
         Self::Forward,
         Self::Reload,
         Self::AddressBar,
+        Self::Extensions,
         Self::Downloads,
         Self::Menu,
         Self::Spacer,
@@ -142,6 +145,7 @@ impl ToolbarItem {
             Self::Reload => "reload",
             Self::AddressBar => "address_bar",
             Self::BookmarksBar => "bookmarks_bar",
+            Self::Extensions => "extensions",
             Self::History => "history",
             Self::Downloads => "downloads",
             Self::Menu => "menu",
@@ -161,6 +165,7 @@ impl ToolbarItem {
             "reload" => Some(Self::Reload),
             "address_bar" | "address-bar" | "address" => Some(Self::AddressBar),
             "bookmarks_bar" | "bookmarks-bar" | "bookmarks" => Some(Self::BookmarksBar),
+            "extensions" | "extension" => Some(Self::Extensions),
             "history" => Some(Self::History),
             "downloads" | "download" => Some(Self::Downloads),
             "menu" => Some(Self::Menu),

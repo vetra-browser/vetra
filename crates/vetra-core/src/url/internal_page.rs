@@ -105,6 +105,7 @@ pub enum InternalPage {
     Bookmarks(BookmarkId),
     History,
     Downloads,
+    Extensions,
     Settings(SettingsSection),
     About,
     Credits,
@@ -163,6 +164,8 @@ impl InternalPage {
             Some(Self::History)
         } else if trimmed.eq_ignore_ascii_case("vetra://downloads") {
             Some(Self::Downloads)
+        } else if trimmed.eq_ignore_ascii_case("vetra://extensions") {
+            Some(Self::Extensions)
         } else if trimmed.eq_ignore_ascii_case("vetra://settings") {
             Some(Self::Settings(SettingsSection::General))
         } else if trimmed
@@ -191,6 +194,7 @@ impl InternalPage {
             Self::Bookmarks(folder_id) => Cow::Owned(format!("vetra://bookmarks/{}", folder_id.0)),
             Self::History => Cow::Borrowed("vetra://history"),
             Self::Downloads => Cow::Borrowed("vetra://downloads"),
+            Self::Extensions => Cow::Borrowed("vetra://extensions"),
             Self::Settings(section) => Cow::Borrowed(section.url()),
             Self::About => Cow::Borrowed("vetra://about"),
             Self::Credits => Cow::Borrowed("vetra://credits"),
@@ -210,6 +214,7 @@ impl InternalPage {
             Self::Bookmarks(_) => s.bookmarks_title.to_string(),
             Self::History => s.history_title.to_string(),
             Self::Downloads => s.downloads_title.to_string(),
+            Self::Extensions => s.extensions_title.to_string(),
             Self::Settings(section) => {
                 format!("{} \u{2014} {}", s.settings_title, section.title(language))
             }

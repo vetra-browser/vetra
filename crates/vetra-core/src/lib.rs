@@ -1,5 +1,6 @@
 pub mod bookmarks;
 pub mod downloads;
+pub mod extensions;
 pub mod favicons;
 pub mod history;
 pub mod i18n;
@@ -33,6 +34,10 @@ pub use downloads::{
     DownloadFilter, DownloadHistory, DownloadId, DownloadRecord, DownloadState,
     MAX_DOWNLOAD_HISTORY_ENTRIES, default_downloads_dir, format_byte_size, format_download_eta,
     format_download_speed, unique_download_path,
+};
+pub use extensions::{
+    ExtensionActionClickResult, ExtensionActionState, ExtensionInfo, parse_argb_hex,
+    parse_pinned_extensions_csv, serialize_pinned_extensions_csv,
 };
 pub use favicons::{FaviconCache, standalone_favicon_candidate_urls};
 pub use history::{

@@ -30,6 +30,7 @@ pub(super) struct AppSettingsParser {
     legacy_auto_hide_tabs: Option<bool>,
     saw_hide_downloads_when_empty: bool,
     saw_bookmarks_bar_setting: bool,
+    saw_pinned_extensions_setting: bool,
 }
 
 impl AppSettingsParser {
@@ -146,6 +147,10 @@ impl AppSettingsParser {
                 if let Some(lang) = Language::parse(value) {
                     self.settings.language = lang;
                 }
+            }
+            "pinned_extensions" => {
+                self.saw_pinned_extensions_setting = true;
+                self.settings.pinned_extensions = crate::parse_pinned_extensions_csv(value);
             }
             "search_engine" => {
                 if !value.is_empty() {
@@ -292,6 +297,50 @@ impl AppSettingsParser {
         }
     }
 
+    fn migrate_explicit_default_panels(&mut self) {
+        const PRE_EXTENSIONS_DEFAULT_URL_BAR: [ToolbarItem; 7] = [
+            ToolbarItem::Back,
+            ToolbarItem::Forward,
+            ToolbarItem::Reload,
+            ToolbarItem::AddressBar,
+            ToolbarItem::Downloads,
+            ToolbarItem::Menu,
+            ToolbarItem::Spacer,
+        ];
+        if !self.saw_pinned_extensions_setting
+            && !self
+                .settings
+                .panels
+                .iter()
+                .any(|p| p.items.contains(&ToolbarItem::Extensions))
+        {
+            for panel in &mut self.settings.panels {
+                if panel.id == "url-bar" && panel.items == PRE_EXTENSIONS_DEFAULT_URL_BAR {
+                    panel.items = ToolbarItem::default_order();
+                    break;
+                }
+            }
+        }
+        if !self.saw_bookmarks_bar_setting
+            && self.settings.panels.len() == 2
+            && self.settings.panels[0].id == "tab-bar"
+            && self.settings.panels[0].edge == PanelEdge::Top
+            && self.settings.panels[0].items == ToolbarItem::default_tab_bar_order()
+            && self.settings.panels[1].id == "url-bar"
+            && self.settings.panels[1].edge == PanelEdge::Top
+            && self.settings.panels[1].items == ToolbarItem::default_order()
+        {
+            self.settings.panels.push(ChromePanelConfig {
+                id: "bookmarks-bar".to_string(),
+                edge: PanelEdge::Top,
+                auto_hide: false,
+                items: vec![ToolbarItem::BookmarksBar],
+                width_px: None,
+                full_height: false,
+            });
+        }
+    }
+
     fn resolve_panels(&mut self) {
         const LEGACY_DEFAULT_URL_BAR: [ToolbarItem; 6] = [
             ToolbarItem::Back,
@@ -306,24 +355,7 @@ impl AppSettingsParser {
             explicit.sort_by_key(|(idx, _)| *idx);
             self.settings.panels = explicit.into_iter().map(|(_, panel)| panel).collect();
             ChromePanelConfig::reconcile_panel_list(&mut self.settings.panels);
-            if !self.saw_bookmarks_bar_setting
-                && self.settings.panels.len() == 2
-                && self.settings.panels[0].id == "tab-bar"
-                && self.settings.panels[0].edge == PanelEdge::Top
-                && self.settings.panels[0].items == ToolbarItem::default_tab_bar_order()
-                && self.settings.panels[1].id == "url-bar"
-                && self.settings.panels[1].edge == PanelEdge::Top
-                && self.settings.panels[1].items == ToolbarItem::default_order()
-            {
-                self.settings.panels.push(ChromePanelConfig {
-                    id: "bookmarks-bar".to_string(),
-                    edge: PanelEdge::Top,
-                    auto_hide: false,
-                    items: vec![ToolbarItem::BookmarksBar],
-                    width_px: None,
-                    full_height: false,
-                });
-            }
+            self.migrate_explicit_default_panels();
             return;
         }
         if self.legacy_tab_bar_items.is_none()

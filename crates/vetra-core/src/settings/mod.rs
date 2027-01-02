@@ -70,6 +70,7 @@ pub struct AppSettings {
     pub menu_button_icon: MenuButtonIcon,
     pub menu_button_logo_color: bool,
     pub menu_button_logo_chevron: bool,
+    pub pinned_extensions: Vec<String>,
     pub link_clicks: crate::LinkClickBindings,
     pub shortcuts: ShortcutBindings,
 }
@@ -118,6 +119,7 @@ impl Default for AppSettings {
             menu_button_icon: MenuButtonIcon::default(),
             menu_button_logo_color: false,
             menu_button_logo_chevron: true,
+            pinned_extensions: Vec::new(),
             link_clicks: crate::LinkClickBindings::default(),
             shortcuts: ShortcutBindings::default(),
         }
@@ -219,8 +221,6 @@ impl AppSettings {
 
     #[must_use]
     pub fn serialize(&self) -> String {
-        use std::fmt::Write as _;
-
         let min_str = match self.tab_min_width {
             TabMinWidth::Auto => "auto".to_string(),
             TabMinWidth::Fixed => "fixed".to_string(),
@@ -278,9 +278,20 @@ impl AppSettings {
             self.menu_button_logo_color,
             self.menu_button_logo_chevron,
         );
+        self.append_serialized_collections(&mut out);
+        out
+    }
+
+    fn append_serialized_collections(&self, out: &mut String) {
+        use std::fmt::Write as _;
         for (idx, panel) in self.panels.iter().enumerate() {
             let _ = writeln!(out, "panel.{idx} = {}", panel.serialize_line());
         }
+        let _ = writeln!(
+            out,
+            "pinned_extensions = {}",
+            crate::serialize_pinned_extensions_csv(&self.pinned_extensions)
+        );
         for entry in self.search_engines.entries() {
             let _ = writeln!(
                 out,
@@ -319,7 +330,6 @@ impl AppSettings {
                 );
             }
         }
-        out
     }
 
     pub fn set_tab_min_width_px(&mut self, width_px: u16) {

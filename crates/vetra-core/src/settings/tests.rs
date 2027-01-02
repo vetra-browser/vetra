@@ -268,6 +268,7 @@ fn round_trips_english_enabled_settings_text() {
         menu_button_icon: MenuButtonIcon::Bars,
         menu_button_logo_color: false,
         menu_button_logo_chevron: true,
+        pinned_extensions: Vec::new(),
         link_clicks: crate::LinkClickBindings::default(),
         shortcuts: ShortcutBindings::default(),
     };
@@ -366,6 +367,7 @@ fn round_trips_russian_disabled_settings_text() {
         menu_button_icon: MenuButtonIcon::Logo,
         menu_button_logo_color: true,
         menu_button_logo_chevron: false,
+        pinned_extensions: vec!["ext-alpha".to_string(), "ext-beta".to_string()],
         link_clicks: {
             let mut lc = crate::LinkClickBindings::default();
             lc.set_action(
