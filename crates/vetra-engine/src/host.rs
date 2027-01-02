@@ -5,7 +5,7 @@ use crate::events::{
 };
 use crate::wake::PumpWakeSignal;
 use raw_window_handle::RawWindowHandle;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use vetra_core::{
@@ -248,6 +248,77 @@ impl WebEngine for HostEngine {
 
     fn clear_site_data(&self, tab_id: TabId, url: &str) -> Result<(), EngineError> {
         self.inner.clear_site_data(tab_id, url)
+    }
+
+    fn extensions_bridge_available(&self) -> bool {
+        self.inner.extensions_bridge_available()
+    }
+
+    fn refresh_extensions(&self) -> Result<(), EngineError> {
+        self.inner.refresh_extensions()
+    }
+
+    fn refresh_extension_actions(&self, tab_id: Option<TabId>) -> Result<(), EngineError> {
+        self.inner.refresh_extension_actions(tab_id)
+    }
+
+    fn request_extension_icon(
+        &self,
+        extension_id: &str,
+        tab_id: Option<TabId>,
+    ) -> Result<(), EngineError> {
+        self.inner.request_extension_icon(extension_id, tab_id)
+    }
+
+    fn load_unpacked_extension(&self, path: &Path) -> Result<(), EngineError> {
+        self.inner.load_unpacked_extension(path)
+    }
+
+    fn install_crx_extension(&self, path: &Path) -> Result<(), EngineError> {
+        self.inner.install_crx_extension(path)
+    }
+
+    fn set_extension_enabled(&self, extension_id: &str, enabled: bool) -> Result<(), EngineError> {
+        self.inner.set_extension_enabled(extension_id, enabled)
+    }
+
+    fn reload_extension(&self, extension_id: &str) -> Result<(), EngineError> {
+        self.inner.reload_extension(extension_id)
+    }
+
+    fn uninstall_extension(&self, extension_id: &str) -> Result<(), EngineError> {
+        self.inner.uninstall_extension(extension_id)
+    }
+
+    fn set_extension_incognito_enabled(
+        &self,
+        extension_id: &str,
+        enabled: bool,
+    ) -> Result<(), EngineError> {
+        self.inner
+            .set_extension_incognito_enabled(extension_id, enabled)
+    }
+
+    fn click_extension_action(
+        &self,
+        tab_id: Option<TabId>,
+        extension_id: &str,
+    ) -> Result<(), EngineError> {
+        self.inner.click_extension_action(tab_id, extension_id)
+    }
+
+    fn open_extension_popup(
+        &self,
+        parent_handle: RawWindowHandle,
+        rect: ViewportRect,
+        popup_url: &str,
+    ) -> Result<(), EngineError> {
+        self.inner
+            .open_extension_popup(parent_handle, rect, popup_url)
+    }
+
+    fn close_extension_popup(&self) -> Result<(), EngineError> {
+        self.inner.close_extension_popup()
     }
 
     fn fetch_standalone_favicon_for(

@@ -851,6 +851,200 @@ impl WebEngine for CefEngine {
             .tab_id_allocator = Some(allocator);
     }
 
+    fn extensions_bridge_available(&self) -> bool {
+        crate::extensions_bridge::is_bridge_available()
+    }
+
+    fn refresh_extensions(&self) -> Result<(), EngineError> {
+        {
+            let mut state = self.runtime.shared.lock().expect("cef state lock");
+            if state.shutting_down {
+                return Ok(());
+            }
+            state.pending_ops.push(EngineOp::RefreshExtensions);
+        }
+        self.runtime.schedule_ui_pump();
+        Ok(())
+    }
+
+    fn refresh_extension_actions(&self, tab_id: Option<TabId>) -> Result<(), EngineError> {
+        {
+            let mut state = self.runtime.shared.lock().expect("cef state lock");
+            if state.shutting_down {
+                return Ok(());
+            }
+            state
+                .pending_ops
+                .push(EngineOp::RefreshExtensionActions { tab_id });
+        }
+        self.runtime.schedule_ui_pump();
+        Ok(())
+    }
+
+    fn request_extension_icon(
+        &self,
+        extension_id: &str,
+        tab_id: Option<TabId>,
+    ) -> Result<(), EngineError> {
+        {
+            let mut state = self.runtime.shared.lock().expect("cef state lock");
+            if state.shutting_down {
+                return Ok(());
+            }
+            state.pending_ops.push(EngineOp::RequestExtensionIcon {
+                extension_id: extension_id.to_string(),
+                tab_id,
+            });
+        }
+        self.runtime.schedule_ui_pump();
+        Ok(())
+    }
+
+    fn load_unpacked_extension(&self, path: &std::path::Path) -> Result<(), EngineError> {
+        {
+            let mut state = self.runtime.shared.lock().expect("cef state lock");
+            if state.shutting_down {
+                return Ok(());
+            }
+            state.pending_ops.push(EngineOp::LoadUnpackedExtension {
+                path: path.to_path_buf(),
+            });
+        }
+        self.runtime.schedule_ui_pump();
+        Ok(())
+    }
+
+    fn install_crx_extension(&self, path: &std::path::Path) -> Result<(), EngineError> {
+        {
+            let mut state = self.runtime.shared.lock().expect("cef state lock");
+            if state.shutting_down {
+                return Ok(());
+            }
+            state.pending_ops.push(EngineOp::InstallCrxExtension {
+                path: path.to_path_buf(),
+            });
+        }
+        self.runtime.schedule_ui_pump();
+        Ok(())
+    }
+
+    fn set_extension_enabled(&self, extension_id: &str, enabled: bool) -> Result<(), EngineError> {
+        {
+            let mut state = self.runtime.shared.lock().expect("cef state lock");
+            if state.shutting_down {
+                return Ok(());
+            }
+            state.pending_ops.push(EngineOp::SetExtensionEnabled {
+                extension_id: extension_id.to_string(),
+                enabled,
+            });
+        }
+        self.runtime.schedule_ui_pump();
+        Ok(())
+    }
+
+    fn reload_extension(&self, extension_id: &str) -> Result<(), EngineError> {
+        {
+            let mut state = self.runtime.shared.lock().expect("cef state lock");
+            if state.shutting_down {
+                return Ok(());
+            }
+            state.pending_ops.push(EngineOp::ReloadExtension {
+                extension_id: extension_id.to_string(),
+            });
+        }
+        self.runtime.schedule_ui_pump();
+        Ok(())
+    }
+
+    fn uninstall_extension(&self, extension_id: &str) -> Result<(), EngineError> {
+        {
+            let mut state = self.runtime.shared.lock().expect("cef state lock");
+            if state.shutting_down {
+                return Ok(());
+            }
+            state.pending_ops.push(EngineOp::UninstallExtension {
+                extension_id: extension_id.to_string(),
+            });
+        }
+        self.runtime.schedule_ui_pump();
+        Ok(())
+    }
+
+    fn set_extension_incognito_enabled(
+        &self,
+        extension_id: &str,
+        enabled: bool,
+    ) -> Result<(), EngineError> {
+        {
+            let mut state = self.runtime.shared.lock().expect("cef state lock");
+            if state.shutting_down {
+                return Ok(());
+            }
+            state
+                .pending_ops
+                .push(EngineOp::SetExtensionIncognitoEnabled {
+                    extension_id: extension_id.to_string(),
+                    enabled,
+                });
+        }
+        self.runtime.schedule_ui_pump();
+        Ok(())
+    }
+
+    fn click_extension_action(
+        &self,
+        tab_id: Option<TabId>,
+        extension_id: &str,
+    ) -> Result<(), EngineError> {
+        {
+            let mut state = self.runtime.shared.lock().expect("cef state lock");
+            if state.shutting_down {
+                return Ok(());
+            }
+            state.pending_ops.push(EngineOp::ClickExtensionAction {
+                tab_id,
+                extension_id: extension_id.to_string(),
+            });
+        }
+        self.runtime.schedule_ui_pump();
+        Ok(())
+    }
+
+    fn open_extension_popup(
+        &self,
+        parent_handle: RawWindowHandle,
+        rect: ViewportRect,
+        popup_url: &str,
+    ) -> Result<(), EngineError> {
+        let cef_parent = Self::raw_handle_to_cef(parent_handle)?;
+        {
+            let mut state = self.runtime.shared.lock().expect("cef state lock");
+            if state.shutting_down {
+                return Ok(());
+            }
+            state.pending_ops.push(EngineOp::OpenExtensionPopup {
+                parent_handle: cef_parent,
+                rect,
+                popup_url: popup_url.to_string(),
+            });
+        }
+        self.runtime.schedule_ui_pump();
+        Ok(())
+    }
+
+    fn close_extension_popup(&self) -> Result<(), EngineError> {
+        {
+            let mut state = self.runtime.shared.lock().expect("cef state lock");
+            if state.shutting_down {
+                return Ok(());
+            }
+            state.pending_ops.push(EngineOp::CloseExtensionPopup);
+        }
+        self.runtime.schedule_ui_pump();
+        Ok(())
+    }
+
     fn tick(&self) {
         const MAX_CEF_WORK_DRAIN_ITERS: usize = 32;
         const MAX_CEF_WORK_DRAIN_BUDGET: std::time::Duration = std::time::Duration::from_millis(6);

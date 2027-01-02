@@ -8,6 +8,8 @@ build = "build.rs"
 [dependencies]
 cef = { workspace = true, features = ["resources"] }
 raw-window-handle.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 tracing.workspace = true
 vetra-core = { path = "../vetra-core" }
 vetra-engine = { path = "../vetra-engine" }
@@ -15,6 +17,7 @@ vetra-engine = { path = "../vetra-engine" }
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
+    "Win32_System_LibraryLoader",
     "Win32_System_Threading",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",

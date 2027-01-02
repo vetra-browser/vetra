@@ -4,7 +4,7 @@ use crate::events::{
 };
 use crate::wake::PumpWakeSignal;
 use raw_window_handle::RawWindowHandle;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use vetra_core::{
     JsDialogResponse, PageSaveFormat, PermissionDecision, SitePermission, SitePermissions, TabId,
@@ -587,6 +587,147 @@ pub trait WebEngine {
     /// Returns [`EngineError`] if the backend cannot clear site data for `tab_id`.
     fn clear_site_data(&self, tab_id: TabId, url: &str) -> Result<(), EngineError> {
         let _ = (tab_id, url);
+        Ok(())
+    }
+
+    /// Returns whether the runtime extensions bridge is available in the current backend build.
+    fn extensions_bridge_available(&self) -> bool {
+        false
+    }
+
+    /// Requests the current list of installed extensions (`EngineEvent::ExtensionsListUpdated`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] if the backend cannot schedule the query.
+    fn refresh_extensions(&self) -> Result<(), EngineError> {
+        Ok(())
+    }
+
+    /// Requests per-tab `ExtensionAction` states (`EngineEvent::ExtensionActionsUpdated`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] if the backend cannot schedule the query.
+    fn refresh_extension_actions(&self, tab_id: Option<TabId>) -> Result<(), EngineError> {
+        let _ = tab_id;
+        Ok(())
+    }
+
+    /// Requests PNG icon bytes for `extension_id` (`EngineEvent::ExtensionIconUpdated`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] if the backend cannot schedule the icon fetch.
+    fn request_extension_icon(
+        &self,
+        extension_id: &str,
+        tab_id: Option<TabId>,
+    ) -> Result<(), EngineError> {
+        let _ = (extension_id, tab_id);
+        Ok(())
+    }
+
+    /// Installs an unpacked extension from `path` (`EngineEvent::ExtensionInstallCompleted`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] if the backend cannot start the install.
+    fn load_unpacked_extension(&self, path: &Path) -> Result<(), EngineError> {
+        let _ = path;
+        Ok(())
+    }
+
+    /// Installs a packed `.crx` extension from `path` (`EngineEvent::ExtensionInstallCompleted`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] if the backend cannot start the install.
+    fn install_crx_extension(&self, path: &Path) -> Result<(), EngineError> {
+        let _ = path;
+        Ok(())
+    }
+
+    /// Enables or disables an installed extension.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] if the backend cannot update the extension state.
+    fn set_extension_enabled(&self, extension_id: &str, enabled: bool) -> Result<(), EngineError> {
+        let _ = (extension_id, enabled);
+        Ok(())
+    }
+
+    /// Reloads an installed extension (typically unpacked).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] if the backend cannot reload the extension.
+    fn reload_extension(&self, extension_id: &str) -> Result<(), EngineError> {
+        let _ = extension_id;
+        Ok(())
+    }
+
+    /// Uninstalls an extension.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] if the backend cannot uninstall the extension.
+    fn uninstall_extension(&self, extension_id: &str) -> Result<(), EngineError> {
+        let _ = extension_id;
+        Ok(())
+    }
+
+    /// Toggles whether an extension is allowed in anonymous windows.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] if the backend cannot update the incognito setting.
+    fn set_extension_incognito_enabled(
+        &self,
+        extension_id: &str,
+        enabled: bool,
+    ) -> Result<(), EngineError> {
+        let _ = (extension_id, enabled);
+        Ok(())
+    }
+
+    /// Invokes an extension's toolbar action on `tab_id`. If the extension defines a popup,
+    /// the backend emits `EngineEvent::ExtensionActionPopupRequested`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] if the backend cannot dispatch the click.
+    fn click_extension_action(
+        &self,
+        tab_id: Option<TabId>,
+        extension_id: &str,
+    ) -> Result<(), EngineError> {
+        let _ = (tab_id, extension_id);
+        Ok(())
+    }
+
+    /// Opens an extension popup `chrome-extension://...` inside `parent_handle` at `rect`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] if the backend cannot create the popup browser.
+    fn open_extension_popup(
+        &self,
+        parent_handle: RawWindowHandle,
+        rect: ViewportRect,
+        popup_url: &str,
+    ) -> Result<(), EngineError> {
+        let _ = (parent_handle, rect, popup_url);
+        Ok(())
+    }
+
+    /// Closes any active extension popup web view.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] if the backend cannot close the popup browser.
+    fn close_extension_popup(&self) -> Result<(), EngineError> {
         Ok(())
     }
 

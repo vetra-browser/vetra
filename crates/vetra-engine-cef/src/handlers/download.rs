@@ -22,6 +22,48 @@ fn auto_save_test_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+fn url_host_is_webstore_download(raw_url: &str) -> bool {
+    let trimmed = raw_url.trim();
+    let Some(rest) = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, h)| h)
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        host.as_str(),
+        "clients2.google.com"
+            | "clients2.googleusercontent.com"
+            | "chrome.google.com"
+            | "chromewebstore.google.com"
+    )
+}
+
+fn is_webstore_crx_download(
+    url: &str,
+    original_url: &str,
+    mime_type: &str,
+    filename: &str,
+) -> bool {
+    let is_crx = mime_type.eq_ignore_ascii_case("application/x-chrome-extension")
+        || filename.to_ascii_lowercase().ends_with(".crx");
+    is_crx && (url_host_is_webstore_download(url) || url_host_is_webstore_download(original_url))
+}
+
+fn resolve_webstore_temp_dir() -> PathBuf {
+    let dir = std::env::temp_dir().join("vetra-webstore");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
 fn resolve_target_download_dir(configured: Option<&PathBuf>) -> PathBuf {
     if let Some(dir) = configured
         && !dir.as_os_str().is_empty()
@@ -89,6 +131,21 @@ wrap_download_handler! {
                 .unwrap_or_default();
             let safe_name = sanitize_download_filename(&raw_name, "download", None);
             let engine_download_id = download_item.as_deref().map(cef::ImplDownloadItem::id);
+            let item_url = download_item
+                .as_deref()
+                .map_or_default(|item| CefString::from(&item.url()).to_string());
+            let item_original_url = download_item
+                .as_deref()
+                .map_or_default(|item| CefString::from(&item.original_url()).to_string());
+            let item_mime_type = download_item
+                .as_deref()
+                .map_or_default(|item| CefString::from(&item.mime_type()).to_string());
+            let is_webstore_crx = is_webstore_crx_download(
+                &item_url,
+                &item_original_url,
+                &item_mime_type,
+                &safe_name,
+            );
 
             let (allowed, configured_dir, ask_where_to_save, is_anonymous) = {
                 let mut state = self.shared.lock().expect("cef state lock");
@@ -105,6 +162,7 @@ wrap_download_handler! {
                         ActiveCefDownload {
                             tab_id: self.tab_id,
                             is_anonymous,
+                            suppress_ui: is_webstore_crx,
                             suggested_name: safe_name.clone(),
                             started: false,
                             last_state: None,
@@ -122,6 +180,20 @@ wrap_download_handler! {
             };
             if !allowed {
                 return 0;
+            }
+
+            if is_webstore_crx {
+                let target_dir = resolve_webstore_temp_dir();
+                let dest = unique_download_path(&target_dir, &safe_name);
+                let dest_str = dest.to_string_lossy();
+                let cef_path = CefString::from(dest_str.as_ref());
+                debug!(
+                    tab_id = ?self.tab_id,
+                    path = %dest.display(),
+                    "CEF auto-saving internal Web Store CRX download"
+                );
+                cb.cont(Some(&cef_path), 0);
+                return 1;
             }
 
             if let Some(test_dir) = auto_save_test_dir() {
@@ -197,6 +269,12 @@ wrap_download_handler! {
                 .or_insert_with(|| ActiveCefDownload {
                     tab_id: self.tab_id,
                     is_anonymous: fallback_anonymous,
+                    suppress_ui: is_webstore_crx_download(
+                        &url,
+                        &original_url,
+                        &mime_type,
+                        &suggested_from_item,
+                    ),
                     suggested_name: sanitize_download_filename(
                         &suggested_from_item,
                         "download",
@@ -207,6 +285,13 @@ wrap_download_handler! {
                     last_emit: None,
                     callback: None,
                 });
+
+            if entry.suppress_ui {
+                if dl_state.is_finished() {
+                    state.active_downloads.remove(&engine_download_id);
+                }
+                return;
+            }
 
             let has_path = !full_path_str.trim().is_empty();
             if !has_path && !entry.started {
@@ -296,4 +381,37 @@ wrap_download_handler! {
 
 pub(crate) fn new(tab_id: TabId, shared: Arc<Mutex<SharedState>>) -> DownloadHandler {
     VetraDownloadHandler::new(tab_id, shared)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_webstore_crx_download;
+
+    #[test]
+    fn recognizes_chrome_web_store_crx_downloads() {
+        assert!(is_webstore_crx_download(
+            "https://clients2.googleusercontent.com/crx/blobs/abc123/ddkjiahejlhfcafbddmgiahcphecmpfh.crx",
+            "https://clients2.google.com/service/update2/crx?response=redirect&x=id%3Dddkjiahejlhfcafbddmgiahcphecmpfh",
+            "application/x-chrome-extension",
+            "ddkjiahejlhfcafbddmgiahcphecmpfh_2027_101_1758_0.crx",
+        ));
+        assert!(is_webstore_crx_download(
+            "https://clients2.google.com/service/update2/crx",
+            "",
+            "",
+            "ext.crx",
+        ));
+        assert!(!is_webstore_crx_download(
+            "https://example.com/files/ext.crx",
+            "https://example.com/files/ext.crx",
+            "application/x-chrome-extension",
+            "ext.crx",
+        ));
+        assert!(!is_webstore_crx_download(
+            "https://clients2.google.com/other/file.zip",
+            "",
+            "application/zip",
+            "file.zip",
+        ));
+    }
 }

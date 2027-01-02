@@ -5989,6 +5989,8 @@ version = "0.1.0"
 dependencies = [
  "cef",
  "raw-window-handle",
+ "serde",
+ "serde_json",
  "tracing",
  "vetra-core",
  "vetra-engine",

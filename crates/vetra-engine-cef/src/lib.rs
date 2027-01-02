@@ -3,6 +3,7 @@ pub use linux_ffmpeg::ensure_linux_system_ffmpeg;
 
 mod app;
 mod engine;
+mod extensions_bridge;
 mod handlers;
 mod page_ops;
 mod state;

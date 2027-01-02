@@ -292,6 +292,81 @@ impl CefRuntime {
                     &url,
                 );
             }
+            other => self.dispatch_extension_op(other),
+        }
+    }
+
+    fn dispatch_extension_op(&self, op: EngineOp) {
+        match op {
+            EngineOp::RefreshExtensions => {
+                crate::extensions_bridge::refresh_extensions_now(&self.shared, &self.pump_wake);
+            }
+            EngineOp::RefreshExtensionActions { tab_id } => {
+                crate::extensions_bridge::refresh_extension_actions_now(
+                    &self.shared,
+                    &self.pump_wake,
+                    tab_id,
+                );
+            }
+            EngineOp::RequestExtensionIcon {
+                extension_id,
+                tab_id,
+            } => {
+                crate::extensions_bridge::request_extension_icon_now(
+                    &self.shared,
+                    &self.pump_wake,
+                    &extension_id,
+                    tab_id,
+                );
+            }
+            EngineOp::LoadUnpackedExtension { path } => {
+                crate::extensions_bridge::load_unpacked_now(&self.shared, &self.pump_wake, &path);
+            }
+            EngineOp::InstallCrxExtension { path } => {
+                crate::extensions_bridge::install_crx_now(&self.shared, &self.pump_wake, &path);
+            }
+            EngineOp::SetExtensionEnabled {
+                extension_id,
+                enabled,
+            } => {
+                crate::extensions_bridge::set_extension_enabled_now(&extension_id, enabled);
+            }
+            EngineOp::ReloadExtension { extension_id } => {
+                crate::extensions_bridge::reload_extension_now(&extension_id);
+            }
+            EngineOp::UninstallExtension { extension_id } => {
+                crate::extensions_bridge::uninstall_extension_now(&extension_id);
+            }
+            EngineOp::SetExtensionIncognitoEnabled {
+                extension_id,
+                enabled,
+            } => {
+                crate::extensions_bridge::set_extension_incognito_enabled_now(
+                    &extension_id,
+                    enabled,
+                );
+            }
+            EngineOp::ClickExtensionAction {
+                tab_id,
+                extension_id,
+            } => {
+                crate::extensions_bridge::click_extension_action_now(
+                    &self.shared,
+                    &self.pump_wake,
+                    tab_id,
+                    &extension_id,
+                );
+            }
+            EngineOp::OpenExtensionPopup {
+                parent_handle,
+                rect,
+                popup_url,
+            } => {
+                crate::extensions_bridge::open_extension_popup_now(parent_handle, rect, &popup_url);
+            }
+            EngineOp::CloseExtensionPopup => {
+                crate::extensions_bridge::close_extension_popup_now();
+            }
             _ => {}
         }
     }

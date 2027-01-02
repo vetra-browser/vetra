@@ -1,8 +1,8 @@
 use std::path::PathBuf;
 use thiserror::Error;
 use vetra_core::{
-    DownloadState, JsDialogRequest, LinkClickGesture, LinkOpenAction, PageContextMenuRequest,
-    SitePermission, TabId, TabSecurityInfo,
+    DownloadState, ExtensionActionState, ExtensionInfo, JsDialogRequest, LinkClickGesture,
+    LinkOpenAction, PageContextMenuRequest, SitePermission, TabId, TabSecurityInfo,
 };
 
 #[derive(Debug, Error)]
@@ -241,6 +241,29 @@ pub enum EngineEvent {
         deleted_cookies: usize,
     },
     DownloadUpdated(DownloadUpdateEvent),
+    ExtensionsListUpdated {
+        extensions: Vec<ExtensionInfo>,
+        bridge_available: bool,
+    },
+    ExtensionActionsUpdated {
+        tab_id: Option<TabId>,
+        actions: Vec<ExtensionActionState>,
+    },
+    ExtensionIconUpdated {
+        extension_id: String,
+        tab_id: Option<TabId>,
+        png_bytes: Vec<u8>,
+    },
+    ExtensionActionPopupRequested {
+        extension_id: String,
+        tab_id: Option<TabId>,
+        popup_url: String,
+    },
+    ExtensionInstallCompleted {
+        ok: bool,
+        extension_id: Option<String>,
+        error: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

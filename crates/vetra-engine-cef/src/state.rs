@@ -48,6 +48,7 @@ pub(crate) struct ActiveCefContextMenu {
 pub(crate) struct ActiveCefDownload {
     pub(crate) tab_id: TabId,
     pub(crate) is_anonymous: bool,
+    pub(crate) suppress_ui: bool,
     pub(crate) suggested_name: String,
     pub(crate) started: bool,
     pub(crate) last_state: Option<vetra_core::DownloadState>,
@@ -204,6 +205,44 @@ pub(crate) enum EngineOp {
         tab_id: TabId,
         url: String,
     },
+    RefreshExtensions,
+    RefreshExtensionActions {
+        tab_id: Option<TabId>,
+    },
+    RequestExtensionIcon {
+        extension_id: String,
+        tab_id: Option<TabId>,
+    },
+    LoadUnpackedExtension {
+        path: PathBuf,
+    },
+    InstallCrxExtension {
+        path: PathBuf,
+    },
+    SetExtensionEnabled {
+        extension_id: String,
+        enabled: bool,
+    },
+    ReloadExtension {
+        extension_id: String,
+    },
+    UninstallExtension {
+        extension_id: String,
+    },
+    SetExtensionIncognitoEnabled {
+        extension_id: String,
+        enabled: bool,
+    },
+    ClickExtensionAction {
+        tab_id: Option<TabId>,
+        extension_id: String,
+    },
+    OpenExtensionPopup {
+        parent_handle: cef::sys::cef_window_handle_t,
+        rect: ViewportRect,
+        popup_url: String,
+    },
+    CloseExtensionPopup,
 }
 
 #[expect(

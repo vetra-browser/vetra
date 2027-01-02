@@ -3,7 +3,8 @@ use crate::events::{EngineError, EngineEvent, EngineHostId, ViewportRect};
 use raw_window_handle::RawWindowHandle;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use vetra_core::{JsDialogResponse, TabId};
+use std::path::Path;
+use vetra_core::{ExtensionActionState, ExtensionInfo, JsDialogResponse, TabId};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StubFindRequest {
@@ -29,6 +30,13 @@ struct StubState {
     find_requests: Vec<StubFindRequest>,
     stop_findings: Vec<(TabId, bool)>,
     standalone_favicon_requests: Vec<(String, Vec<String>)>,
+    extensions_bridge_available: bool,
+    extensions: Vec<ExtensionInfo>,
+    extension_actions: HashMap<Option<TabId>, Vec<ExtensionActionState>>,
+    extension_icons: HashMap<String, Vec<u8>>,
+    clicked_extension_actions: Vec<(Option<TabId>, String)>,
+    reloaded_extensions: Vec<String>,
+    opened_extension_popups: Vec<String>,
 }
 
 impl Default for StubState {
@@ -48,6 +56,13 @@ impl Default for StubState {
             find_requests: Vec::new(),
             stop_findings: Vec::new(),
             standalone_favicon_requests: Vec::new(),
+            extensions_bridge_available: true,
+            extensions: Vec::new(),
+            extension_actions: HashMap::new(),
+            extension_icons: HashMap::new(),
+            clicked_extension_actions: Vec::new(),
+            reloaded_extensions: Vec::new(),
+            opened_extension_popups: Vec::new(),
         }
     }
 }
@@ -102,6 +117,50 @@ impl StubEngine {
 
     pub fn push_event(&self, event: EngineEvent) {
         self.state.borrow_mut().events.push(event);
+    }
+
+    pub fn set_extensions_bridge_available(&self, available: bool) {
+        self.state.borrow_mut().extensions_bridge_available = available;
+    }
+
+    pub fn seed_extensions(&self, extensions: Vec<ExtensionInfo>) {
+        let mut st = self.state.borrow_mut();
+        st.extensions.clone_from(&extensions);
+        let bridge_available = st.extensions_bridge_available;
+        st.events.push(EngineEvent::ExtensionsListUpdated {
+            extensions,
+            bridge_available,
+        });
+    }
+
+    pub fn seed_extension_actions(
+        &self,
+        tab_id: Option<TabId>,
+        actions: Vec<ExtensionActionState>,
+    ) {
+        let mut st = self.state.borrow_mut();
+        st.extension_actions.insert(tab_id, actions.clone());
+        st.events
+            .push(EngineEvent::ExtensionActionsUpdated { tab_id, actions });
+    }
+
+    pub fn seed_extension_icon(&self, extension_id: impl Into<String>, png_bytes: Vec<u8>) {
+        self.state
+            .borrow_mut()
+            .extension_icons
+            .insert(extension_id.into(), png_bytes);
+    }
+
+    pub fn take_clicked_extension_actions(&self) -> Vec<(Option<TabId>, String)> {
+        std::mem::take(&mut self.state.borrow_mut().clicked_extension_actions)
+    }
+
+    pub fn take_reloaded_extensions(&self) -> Vec<String> {
+        std::mem::take(&mut self.state.borrow_mut().reloaded_extensions)
+    }
+
+    pub fn take_opened_extension_popups(&self) -> Vec<String> {
+        std::mem::take(&mut self.state.borrow_mut().opened_extension_popups)
     }
 }
 
@@ -315,6 +374,216 @@ impl WebEngine for StubEngine {
                     deleted_cookies: 0,
                 });
         }
+        Ok(())
+    }
+
+    fn extensions_bridge_available(&self) -> bool {
+        self.state.borrow().extensions_bridge_available
+    }
+
+    fn refresh_extensions(&self) -> Result<(), EngineError> {
+        let mut st = self.state.borrow_mut();
+        let extensions = st.extensions.clone();
+        let bridge_available = st.extensions_bridge_available;
+        st.events.push(EngineEvent::ExtensionsListUpdated {
+            extensions,
+            bridge_available,
+        });
+        Ok(())
+    }
+
+    fn refresh_extension_actions(&self, tab_id: Option<TabId>) -> Result<(), EngineError> {
+        let mut st = self.state.borrow_mut();
+        let actions = st
+            .extension_actions
+            .get(&tab_id)
+            .or_else(|| st.extension_actions.get(&None))
+            .cloned()
+            .unwrap_or_default();
+        st.events
+            .push(EngineEvent::ExtensionActionsUpdated { tab_id, actions });
+        Ok(())
+    }
+
+    fn request_extension_icon(
+        &self,
+        extension_id: &str,
+        tab_id: Option<TabId>,
+    ) -> Result<(), EngineError> {
+        let mut st = self.state.borrow_mut();
+        if let Some(png_bytes) = st.extension_icons.get(extension_id).cloned() {
+            st.events.push(EngineEvent::ExtensionIconUpdated {
+                extension_id: extension_id.to_string(),
+                tab_id,
+                png_bytes,
+            });
+        }
+        Ok(())
+    }
+
+    fn load_unpacked_extension(&self, path: &Path) -> Result<(), EngineError> {
+        let mut st = self.state.borrow_mut();
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("Unpacked Extension")
+            .to_string();
+        let id = format!("stub-unpacked-{}", st.extensions.len() + 1);
+        st.extensions.push(ExtensionInfo {
+            id: id.clone(),
+            name,
+            version: "1.0.0".to_string(),
+            description: String::new(),
+            enabled: true,
+            terminated: false,
+            is_unpacked: true,
+            has_action: true,
+            incognito_enabled: false,
+            options_url: String::new(),
+            install_path: path.to_string_lossy().into_owned(),
+        });
+        let extensions = st.extensions.clone();
+        let bridge_available = st.extensions_bridge_available;
+        st.events.push(EngineEvent::ExtensionInstallCompleted {
+            ok: true,
+            extension_id: Some(id),
+            error: None,
+        });
+        st.events.push(EngineEvent::ExtensionsListUpdated {
+            extensions,
+            bridge_available,
+        });
+        Ok(())
+    }
+
+    fn install_crx_extension(&self, path: &Path) -> Result<(), EngineError> {
+        let mut st = self.state.borrow_mut();
+        let name = path
+            .file_stem()
+            .and_then(|n| n.to_str())
+            .unwrap_or("CRX Extension")
+            .to_string();
+        let id = format!("stub-crx-{}", st.extensions.len() + 1);
+        st.extensions.push(ExtensionInfo {
+            id: id.clone(),
+            name,
+            version: "1.0.0".to_string(),
+            description: String::new(),
+            enabled: true,
+            terminated: false,
+            is_unpacked: false,
+            has_action: true,
+            incognito_enabled: false,
+            options_url: String::new(),
+            install_path: path.to_string_lossy().into_owned(),
+        });
+        let extensions = st.extensions.clone();
+        let bridge_available = st.extensions_bridge_available;
+        st.events.push(EngineEvent::ExtensionInstallCompleted {
+            ok: true,
+            extension_id: Some(id),
+            error: None,
+        });
+        st.events.push(EngineEvent::ExtensionsListUpdated {
+            extensions,
+            bridge_available,
+        });
+        Ok(())
+    }
+
+    fn set_extension_enabled(&self, extension_id: &str, enabled: bool) -> Result<(), EngineError> {
+        let mut st = self.state.borrow_mut();
+        if let Some(ext) = st.extensions.iter_mut().find(|e| e.id == extension_id) {
+            ext.enabled = enabled;
+        }
+        let extensions = st.extensions.clone();
+        let bridge_available = st.extensions_bridge_available;
+        st.events.push(EngineEvent::ExtensionsListUpdated {
+            extensions,
+            bridge_available,
+        });
+        Ok(())
+    }
+
+    fn reload_extension(&self, extension_id: &str) -> Result<(), EngineError> {
+        self.state
+            .borrow_mut()
+            .reloaded_extensions
+            .push(extension_id.to_string());
+        Ok(())
+    }
+
+    fn uninstall_extension(&self, extension_id: &str) -> Result<(), EngineError> {
+        let mut st = self.state.borrow_mut();
+        st.extensions.retain(|e| e.id != extension_id);
+        for actions in st.extension_actions.values_mut() {
+            actions.retain(|a| a.extension_id != extension_id);
+        }
+        let extensions = st.extensions.clone();
+        let bridge_available = st.extensions_bridge_available;
+        st.events.push(EngineEvent::ExtensionsListUpdated {
+            extensions,
+            bridge_available,
+        });
+        Ok(())
+    }
+
+    fn set_extension_incognito_enabled(
+        &self,
+        extension_id: &str,
+        enabled: bool,
+    ) -> Result<(), EngineError> {
+        let mut st = self.state.borrow_mut();
+        if let Some(ext) = st.extensions.iter_mut().find(|e| e.id == extension_id) {
+            ext.incognito_enabled = enabled;
+        }
+        let extensions = st.extensions.clone();
+        let bridge_available = st.extensions_bridge_available;
+        st.events.push(EngineEvent::ExtensionsListUpdated {
+            extensions,
+            bridge_available,
+        });
+        Ok(())
+    }
+
+    fn click_extension_action(
+        &self,
+        tab_id: Option<TabId>,
+        extension_id: &str,
+    ) -> Result<(), EngineError> {
+        let mut st = self.state.borrow_mut();
+        st.clicked_extension_actions
+            .push((tab_id, extension_id.to_string()));
+        let popup_url = st
+            .extension_actions
+            .get(&tab_id)
+            .or_else(|| st.extension_actions.get(&None))
+            .and_then(|list| list.iter().find(|a| a.extension_id == extension_id))
+            .map_or_default(|a| a.popup_url.clone());
+        if !popup_url.is_empty() {
+            st.events.push(EngineEvent::ExtensionActionPopupRequested {
+                extension_id: extension_id.to_string(),
+                tab_id,
+                popup_url,
+            });
+        }
+        Ok(())
+    }
+
+    fn open_extension_popup(
+        &self,
+        _parent_handle: RawWindowHandle,
+        _rect: ViewportRect,
+        popup_url: &str,
+    ) -> Result<(), EngineError> {
+        self.state
+            .borrow_mut()
+            .opened_extension_popups
+            .push(popup_url.to_string());
+        Ok(())
+    }
+
+    fn close_extension_popup(&self) -> Result<(), EngineError> {
         Ok(())
     }
 

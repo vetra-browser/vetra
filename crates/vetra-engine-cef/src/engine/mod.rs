@@ -424,6 +424,7 @@ impl CefRuntime {
     }
 
     fn begin_shutdown_on_ui_thread(self: &Arc<Self>) {
+        crate::extensions_bridge::shutdown_extensions_bridge();
         crate::win32::uninstall_mouse_gesture_hook();
         self.drain_and_close_for_shutdown();
         self.poll_shutdown_on_ui_thread();
