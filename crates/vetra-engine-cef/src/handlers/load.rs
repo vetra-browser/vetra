@@ -122,6 +122,7 @@ wrap_load_handler! {
                         Some(b),
                         url,
                     );
+                    super::webstore::maybe_inject_webstore_branding(frame.as_deref(), url);
                 }
             }
         }
@@ -184,6 +185,7 @@ wrap_load_handler! {
                         Some(b),
                         url,
                     );
+                    super::webstore::maybe_inject_webstore_branding(frame.as_deref(), url);
                 }
             }
         }

@@ -21,6 +21,7 @@ pub(crate) mod request;
 pub(crate) mod search_suggest;
 pub(crate) mod security;
 pub(crate) mod url_fetch;
+pub(crate) mod webstore;
 
 use crate::app::{PumpWakeSlot, notify_pump_wake_ui};
 use crate::state::{SharedState, is_current_tab_browser};
